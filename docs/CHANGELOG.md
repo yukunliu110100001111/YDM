@@ -2,6 +2,14 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · Phase 7 进行中：打包、签名说明、国际化、空闲性能
+
+- 用户确认 Phase 7 方案：Safari 用 Xcode 转换 + Swift 转发；自动更新加 `tauri-plugin-updater`；密码存钥匙串加 `keyring`。
+- 打包：`scripts/bundle.sh [--universal]` 构建 YDM.app 和 DMG，原生消息宿主打进 `YDM.app/Contents/MacOS/`（`tauri.bundle.json` 的 `externalBin`）。CI 新增 `bundle` 任务构建通用版未签名 DMG 并上传为 Artifact，同时检查宿主在包里能运行。
+- 文档 `docs/release.md`：签名、公证（Apple ID 或 API 密钥）、CI 里用的 Secret、浏览器商店上架注意事项。
+- 国际化：菜单栏菜单和系统通知跟随语言设置（未设置时跟随系统），改语言后菜单立即更新。
+- 性能：没有下载时界面每 3 秒取一次进度（下载中仍是 0.5 秒），降低空闲 CPU。
+
 ## 2026-12-12 · Phase 6 完成：计划任务、剪贴板、站点抓取、界面接入
 
 - 计划任务：按队列设定开始/停止时间和星期；开始 = 继续队列里暂停的任务，停止 = 暂停（进度保留）；队列完成后可睡眠（`pmset sleepnow`）、关机（AppleScript 控制 System Events，第一次需要用户允许）或退出，执行前 60 秒倒计时可取消。本地时间通过 SQLite 取得，不新增依赖。

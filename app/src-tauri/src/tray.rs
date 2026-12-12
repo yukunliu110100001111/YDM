@@ -9,13 +9,43 @@ use tauri::{
     tray::TrayIconBuilder,
 };
 
-use crate::AppState;
+use crate::{
+    AppState,
+    i18n::{self, Text},
+};
+
+/// Menu items, kept to relabel them when the language changes.
+pub struct TrayItems {
+    items: Vec<(MenuItem<tauri::Wry>, Text)>,
+}
+
+fn lang(app: &AppHandle) -> i18n::Lang {
+    let setting = app
+        .state::<AppState>()
+        .settings
+        .read()
+        .map(|s| s.language.clone())
+        .unwrap_or_default();
+    i18n::resolve(&setting)
+}
+
+/// Re-apply menu texts after the language setting changed.
+pub fn relabel(app: &AppHandle) {
+    let l = lang(app);
+    if let Some(items) = app.try_state::<TrayItems>() {
+        for (item, text) in &items.items {
+            let _ = item.set_text(i18n::tr(l, *text));
+        }
+    }
+}
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show YDM", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause_all", "Pause All", true, None::<&str>)?;
-    let resume = MenuItem::with_id(app, "resume_all", "Resume All", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit YDM", true, Some("CmdOrCtrl+Q"))?;
+    let l = lang(app);
+    let tr = |t| i18n::tr(l, t);
+    let show = MenuItem::with_id(app, "show", tr(Text::Show), true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause_all", tr(Text::PauseAll), true, None::<&str>)?;
+    let resume = MenuItem::with_id(app, "resume_all", tr(Text::ResumeAll), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr(Text::Quit), true, Some("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
         app,
         &[
@@ -27,6 +57,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+    app.manage(TrayItems {
+        items: vec![
+            (show.clone(), Text::Show),
+            (pause.clone(), Text::PauseAll),
+            (resume.clone(), Text::ResumeAll),
+            (quit.clone(), Text::Quit),
+        ],
+    });
     let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     let tray = TrayIconBuilder::with_id("ydm")
         .icon_templated(icon)

@@ -36,3 +36,31 @@ jobs:
       - run: ./scripts/check.sh
         env:
           YDM_REQUIRE_FFMPEG: "1"
+
+  bundle:
+    name: bundle (unsigned DMG)
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/bundle.sh --universal
+      # The bundled native host must sit next to the app executable.
+      - run: |
+          app=$(find target -maxdepth 5 -path '*/bundle/macos/YDM.app' | head -1)
+          test -x "$app/Contents/MacOS/ydm-native-host"
+          lipo -archs "$app/Contents/MacOS/ydm-native-host"
+          "$app/Contents/MacOS/ydm-native-host" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YDM-dmg
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error

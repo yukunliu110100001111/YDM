@@ -99,7 +99,9 @@ export default function App() {
     return () => clearInterval(timer);
   }, [power]);
 
-  // Poll live progress.
+  // Poll live progress: twice a second while downloading, slowly when idle
+  // (keeps idle CPU low, SPEC §8).
+  const busy = tasks.some((x) => x.status === "downloading");
   useEffect(() => {
     const timer = setInterval(() => {
       api
@@ -109,9 +111,9 @@ export default function App() {
           setSpeeds(tracker.current.update(list));
         })
         .catch(() => {});
-    }, 500);
+    }, busy ? 500 : 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [busy]);
 
   // Theme.
   useEffect(() => {

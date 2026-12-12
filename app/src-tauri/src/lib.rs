@@ -3,6 +3,7 @@
 mod browser;
 mod clipboard;
 mod commands;
+mod i18n;
 mod ipc;
 mod logging;
 mod paths;
@@ -91,12 +92,19 @@ fn notify(
     status: TaskStatus,
     error: Option<&str>,
 ) {
-    let (on_done, on_err) = app
+    let (on_done, on_err, lang) = app
         .state::<AppState>()
         .settings
         .read()
-        .map(|s| (s.notify_on_complete, s.notify_on_error))
-        .unwrap_or((true, true));
+        .map(|s| {
+            (
+                s.notify_on_complete,
+                s.notify_on_error,
+                i18n::resolve(&s.language),
+            )
+        })
+        .unwrap_or((true, true, i18n::Lang::En));
+    let tr = |t| i18n::tr(lang, t);
     let name = manager
         .task(id)
         .ok()
@@ -107,14 +115,14 @@ fn notify(
         })
         .unwrap_or_else(|| format!("#{id}"));
     let (title, body) = match status {
-        TaskStatus::Completed if on_done => ("Download complete", name),
+        TaskStatus::Completed if on_done => (tr(i18n::Text::Completed), name),
         TaskStatus::Failed if on_err => (
-            "Download failed",
+            tr(i18n::Text::Failed),
             format!("{name}: {}", error.unwrap_or_default()),
         ),
         TaskStatus::NeedsRefresh if on_err => (
-            "Download link expired",
-            format!("{name}: refresh the address from the browser"),
+            tr(i18n::Text::Expired),
+            format!("{name}: {}", tr(i18n::Text::ExpiredBody)),
         ),
         _ => return,
     };

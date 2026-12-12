@@ -271,7 +271,11 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 /// Save and apply settings. Global speed limit, categories and the main
 /// queue's concurrency apply immediately; the per-host limit after restart.
 #[tauri::command]
-pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> CmdResult<Settings> {
+pub fn save_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    mut settings: Settings,
+) -> CmdResult<Settings> {
     settings.normalize();
     settings.save(&crate::paths::settings_path()).map_err(err)?;
     let m = &state.manager;
@@ -285,6 +289,7 @@ pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> CmdR
     m.set_ytdlp(settings.ytdlp());
     m.engine().set_proxy(settings.proxy.clone()).map_err(err)?;
     *state.settings.write().map_err(err)? = settings.clone();
+    crate::tray::relabel(&app);
     Ok(settings)
 }
 
