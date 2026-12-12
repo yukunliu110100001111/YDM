@@ -1,0 +1,99 @@
+{
+  "extName": {
+    "message": "YDM Download Manager"
+  },
+  "extDescription": {
+    "message": "Hand downloads to YDM for faster, multi-connection downloading."
+  },
+  "menuLink": {
+    "message": "Download link with YDM"
+  },
+  "menuMedia": {
+    "message": "Download this media with YDM"
+  },
+  "menuAll": {
+    "message": "Download all links on the page with YDM…"
+  },
+  "popupCapture": {
+    "message": "Take over browser downloads"
+  },
+  "popupRetry": {
+    "message": "Reconnect"
+  },
+  "statusOk": {
+    "message": "Connected to YDM $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    },
+    "description": "$1 = app version"
+  },
+  "statusMismatch": {
+    "message": "YDM and this extension are different versions. Please update both."
+  },
+  "statusAppDown": {
+    "message": "YDM is not running and could not be started."
+  },
+  "statusHostMissing": {
+    "message": "YDM is not installed, or browser integration needs repair."
+  },
+  "statusChecking": {
+    "message": "Checking…"
+  },
+  "hintRepair": {
+    "message": "Open YDM → Settings → Browser and click \"Repair browser integration\"."
+  },
+  "linksTitle": {
+    "message": "Download links with YDM"
+  },
+  "linksFilter": {
+    "message": "Filter"
+  },
+  "linksAllTypes": {
+    "message": "All types"
+  },
+  "linksSelectAll": {
+    "message": "Select all"
+  },
+  "linksSelectNone": {
+    "message": "Select none"
+  },
+  "linksSelected": {
+    "message": "$P1$ of $P2$ selected",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "linksDownload": {
+    "message": "Download"
+  },
+  "linksAdded": {
+    "message": "Added $P1$ downloads to YDM.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "videoButton": {
+    "message": "Download this video with YDM"
+  },
+  "videoSent": {
+    "message": "Sent to YDM"
+  },
+  "videoFailed": {
+    "message": "YDM could not take this video"
+  },
+  "popupMedia": {
+    "message": "Media on this page"
+  },
+  "popupDownload": {
+    "message": "Download"
+  }
+}

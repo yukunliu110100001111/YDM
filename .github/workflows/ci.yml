@@ -8,6 +8,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push supersedes the previous run on the same branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: ${{ matrix.os }}
@@ -17,10 +22,70 @@ jobs:
         # macos-latest is Apple Silicon; macos-15-intel is the Intel (x86_64) image.
         os: [macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
       - uses: Swatinem/rust-cache@v2
-      - run: ./scripts/check.sh
+      # Real-media tests merge HLS/DASH with ffmpeg; fail instead of skipping.
+      # Only on Apple Silicon: Homebrew has no Intel bottles for ffmpeg's
+      # dependency tree any more, so the Intel runner would build it from
+      # source for hours. Intel still runs every test; the ffmpeg-merge
+      # tests skip there.
+      - if: matrix.os == 'macos-latest'
+        run: brew install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      - name: ./scripts/check.sh
+        run: |
+          if [ "${{ matrix.os }}" = macos-latest ]; then export YDM_REQUIRE_FFMPEG=1; fi
+          ./scripts/check.sh
+
+  bundle:
+    name: bundle (unsigned DMG)
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/bundle.sh --universal
+      # The bundled native host must sit next to the app executable.
+      - run: |
+          app=$(find target -maxdepth 5 -path '*/bundle/macos/YDM.app' | head -1)
+          test -x "$app/Contents/MacOS/ydm-native-host"
+          lipo -archs "$app/Contents/MacOS/ydm-native-host"
+          "$app/Contents/MacOS/ydm-native-host" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YDM-dmg
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  safari:
+    name: safari extension (unsigned)
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/safari.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YDM-for-Safari
+          path: target/safari/build/Build/Products/Release/*.app
+          if-no-files-found: error

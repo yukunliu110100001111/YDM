@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extName__",
+  "short_name": "YDM",
+  "description": "__MSG_extDescription__",
+  "version": "0.1.0",
+  "default_locale": "en",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "YDM",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "src/content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArEaUh2DZsJNlqMpe13nAt63UKI09YiSFfLQf368+reVUvjRiLjWUXu5LD3lYjMec05m6ZEQQAi2qDMYzOh8U1g2+nAPwuM4/8bPwXw4W4m862sRZz8uMaVcPRDcRnoyoNhUh7YKGvMYzW0DxouTzRSwCLMd5uqdm4ZjoK9Nwg0jVU2EFfdLEIVPaMUvdDKa/pCDgjIv3pEF2gQhltCJ3w/Jc4CITcupuaOftbhLJjgyKozXOn9I/QRq4/rG5cZwarNq1ugxbZHLQzb1E9/DoJ4WiusjiINLB6LlnvIUx5DxLkZzrCVkx8Ve/kdVpkLsrItf+MFOIUj2zqkw67AlY4wIDAQAB",
+  "minimum_chrome_version": "116",
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  }
+}

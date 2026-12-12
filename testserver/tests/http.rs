@@ -252,3 +252,150 @@ async fn bad_parameters_are_rejected() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn if_range_matching_etag_serves_partial() {
+    let s = server().await;
+    let resp = reqwest::Client::new()
+        .get(format!("{}/file?size=1K&seed=6", s.url()))
+        .header(header::RANGE, "bytes=10-19")
+        .header(header::IF_RANGE, format!("\"6-{:x}\"", 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+}
+
+#[tokio::test]
+async fn if_range_stale_validator_serves_full_body() {
+    let s = server().await;
+    // Validator from seed 6, but the file is now seed 7 (content changed).
+    let resp = reqwest::Client::new()
+        .get(format!("{}/file?size=1K&seed=7", s.url()))
+        .header(header::RANGE, "bytes=10-19")
+        .header(header::IF_RANGE, format!("\"6-{:x}\"", 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap().len(), 1024);
+}
+
+#[tokio::test]
+async fn drop_aborts_body_after_n_bytes() {
+    let s = server().await;
+    let resp = reqwest::get(format!("{}/file?size=100K&drop=10K", s.url()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.bytes().await.is_err(), "body should be cut off");
+}
+
+#[tokio::test]
+async fn fail_returns_errors_then_succeeds_and_stats_count() {
+    let s = server().await;
+    let url = format!("{}/file?size=1K&key=k1&fail=2", s.url());
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+    let n = reqwest::get(format!("{}/stats?key=k1", s.url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(n, "3");
+}
+
+#[tokio::test]
+async fn fail_after_lets_first_requests_through() {
+    let s = server().await;
+    let url = format!("{}/file?size=1K&key=k2&fail=1&fail_after=1", s.url());
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn head_without_length_has_no_content_length() {
+    let s = server().await;
+    let resp = reqwest::Client::new()
+        .head(format!("{}/file?size=1K&length=0", s.url()))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+}
+
+#[tokio::test]
+async fn head_can_be_disabled() {
+    let s = server().await;
+    let resp = reqwest::Client::new()
+        .head(format!("{}/file?size=1K&head=0", s.url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn slow_first_limits_only_first_requests() {
+    let s = server().await;
+    let url = format!(
+        "{}/file?size=64K&key=sf&slow_first=1&slow_rate=64K",
+        s.url()
+    );
+    let t = Instant::now();
+    reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+    let slow = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+    let fast = t.elapsed().as_secs_f64();
+    assert!(slow >= 0.9, "first request too fast: {slow:.2}");
+    assert!(fast < 0.3, "second request too slow: {fast:.2}");
+}
+
+#[tokio::test]
+async fn concurrency_gauge_tracks_parallel_bodies() {
+    let s = server().await;
+    let url = format!("{}/file?size=64K&rate=256K&key=cc", s.url());
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            reqwest::get(url).await.unwrap().bytes().await.unwrap()
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let max = reqwest::get(format!("{}/stats/concurrent?key=cc", s.url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(max, "3");
+}
+
+#[tokio::test]
+async fn fail_can_send_retry_after() {
+    let s = server().await;
+    let resp = reqwest::get(format!(
+        "{}/file?size=1K&key=ra&fail=1&fail_status=429&retry_after=2",
+        s.url()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "2");
+}

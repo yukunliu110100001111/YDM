@@ -1,0 +1,12 @@
+body { width: 260px; padding: 12px; }
+header { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+header .muted { margin-left: auto; font-size: 11px; }
+.switch { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+p { margin: 8px 0; line-height: 1.4; }
+footer { display: flex; justify-content: flex-end; }
+h2 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); font-weight: 600; }
+ul { list-style: none; margin: 0 0 8px; padding: 0; max-height: 220px; overflow-y: auto; }
+li { display: flex; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+li .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li .tag { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+li button { padding: 2px 8px; font-size: 12px; }

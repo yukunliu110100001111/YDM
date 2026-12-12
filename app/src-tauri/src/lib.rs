@@ -1,0 +1,235 @@
+//! YDM desktop app: Tauri 2 shell around the engine's task manager.
+
+mod browser;
+mod clipboard;
+mod commands;
+mod i18n;
+mod ipc;
+mod keychain;
+mod logging;
+mod paths;
+mod power;
+mod scheduler;
+mod tray;
+mod updater;
+
+use std::sync::{Mutex, RwLock};
+
+use engine::{
+    DEFAULT_QUEUE, Engine, EngineConfig, Event, Manager, ManagerConfig, RetryPolicy, TaskStatus,
+    settings::Settings,
+};
+use tauri::{Emitter, Manager as _, RunEvent, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+
+/// Shared app state, available to commands via `State<AppState>`.
+pub struct AppState {
+    pub manager: Manager,
+    pub settings: RwLock<Settings>,
+    /// Browser captures waiting for the "new download" dialog.
+    pub captures: Mutex<Vec<browser::Capture>>,
+}
+
+fn build_manager(settings: &Settings) -> engine::Result<Manager> {
+    let engine = Engine::new(EngineConfig {
+        max_connections_per_host: settings.max_connections_per_host,
+        global_rate_limit: settings.global_rate_limit,
+        proxy: settings.proxy.clone(),
+        ..EngineConfig::default()
+    })
+    .or_else(|e| {
+        // A bad manual proxy must not keep the app from starting.
+        tracing::warn!(error = %e, "invalid proxy settings, using the system proxy");
+        Engine::new(EngineConfig {
+            max_connections_per_host: settings.max_connections_per_host,
+            global_rate_limit: settings.global_rate_limit,
+            ..EngineConfig::default()
+        })
+    })?;
+    let cfg = ManagerConfig {
+        retry: RetryPolicy {
+            max_retries: settings.max_retries,
+            ..RetryPolicy::default()
+        },
+        ..ManagerConfig::default()
+    };
+    let m = Manager::open(&paths::db_path(), engine, cfg)?;
+    m.set_categories(settings.categories.clone());
+    m.set_ffmpeg(settings.ffmpeg());
+    m.set_ytdlp(settings.ytdlp());
+    m.set_secret_store(keychain::store());
+    m.set_queue_limit(DEFAULT_QUEUE, settings.max_concurrent_downloads)?;
+    Ok(m)
+}
+
+pub fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Forward manager events to the UI and post system notifications.
+fn forward_events(app: tauri::AppHandle, manager: Manager) {
+    let mut rx = manager.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            let _ = app.emit("task-event", &ev);
+            if let Event::Status { id, status, error } = &ev {
+                notify(&app, &manager, *id, *status, error.as_deref());
+            }
+        }
+    });
+}
+
+fn notify(
+    app: &tauri::AppHandle,
+    manager: &Manager,
+    id: engine::TaskId,
+    status: TaskStatus,
+    error: Option<&str>,
+) {
+    let (on_done, on_err, lang) = app
+        .state::<AppState>()
+        .settings
+        .read()
+        .map(|s| {
+            (
+                s.notify_on_complete,
+                s.notify_on_error,
+                i18n::resolve(&s.language),
+            )
+        })
+        .unwrap_or((true, true, i18n::Lang::En));
+    let tr = |t| i18n::tr(lang, t);
+    let name = manager
+        .task(id)
+        .ok()
+        .flatten()
+        .and_then(|t| {
+            t.target
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| format!("#{id}"));
+    let (title, body) = match status {
+        TaskStatus::Completed if on_done => (tr(i18n::Text::Completed), name),
+        TaskStatus::Failed if on_err => (
+            tr(i18n::Text::Failed),
+            format!("{name}: {}", error.unwrap_or_default()),
+        ),
+        TaskStatus::NeedsRefresh if on_err => (
+            tr(i18n::Text::Expired),
+            format!("{name}: {}", tr(i18n::Text::ExpiredBody)),
+        ),
+        _ => return,
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+pub fn run() {
+    let _log_guard = logging::init();
+    tracing::info!(version = engine::VERSION, "YDM starting");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(updater::plugin())
+        .setup(|app| {
+            let settings = Settings::load(&paths::settings_path()).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "bad settings file, using defaults");
+                Settings::default()
+            });
+            // Manager::open spawns tasks: run it inside the async runtime.
+            let manager = tauri::async_runtime::block_on(async { build_manager(&settings) })?;
+            app.manage(AppState {
+                manager: manager.clone(),
+                settings: RwLock::new(settings),
+                captures: Mutex::new(Vec::new()),
+            });
+            app.manage(scheduler::Pending::default());
+            if let Err(e) = browser::repair() {
+                tracing::warn!(error = %e, "could not install browser integration");
+            }
+            browser::start_ipc(app.handle());
+            tray::create(app.handle())?;
+            forward_events(app.handle().clone(), manager.clone());
+            power::spawn(manager);
+            scheduler::spawn(app.handle().clone());
+            clipboard::spawn(app.handle().clone());
+            updater::check_on_startup(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps YDM running in the menu bar.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_tasks,
+            commands::get_progress,
+            commands::probe_url,
+            commands::add_task,
+            commands::pause_task,
+            commands::resume_task,
+            commands::remove_task,
+            commands::refresh_task_url,
+            commands::set_task_rate_limit,
+            commands::set_task_category,
+            commands::move_task,
+            commands::pause_all,
+            commands::resume_all,
+            commands::get_queues,
+            commands::create_queue,
+            commands::set_queue_limit,
+            commands::get_settings,
+            commands::save_settings,
+            commands::find_duplicates,
+            commands::open_file,
+            commands::reveal_file,
+            commands::default_categories,
+            browser::browser_integration_status,
+            browser::repair_browser_integration,
+            browser::take_captures,
+            commands::inspect_media,
+            commands::ffmpeg_status,
+            commands::expand_batch,
+            commands::add_batch,
+            commands::grab_site,
+            commands::file_exists,
+            scheduler::cancel_power_action,
+            updater::check_update,
+            updater::install_update,
+        ])
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to start");
+            eprintln!("YDM failed to start: {e}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| match event {
+        // Clicking the Dock icon brings the window back.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main_window(handle),
+        RunEvent::Exit => {
+            let m = handle.state::<AppState>().manager.clone();
+            tauri::async_runtime::block_on(m.shutdown());
+            tracing::info!("YDM stopped");
+        }
+        _ => {}
+    });
+}

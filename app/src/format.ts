@@ -1,0 +1,234 @@
+// Pure helpers (unit-tested in format.test.ts).
+import type { TaskInfo, TaskProgress } from "./api";
+
+export function formatBytes(n: number | null | undefined): string {
+  if (n == null) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return u === 0 ? `${n} B` : `${v.toFixed(v >= 100 ? 0 : 1)} ${units[u]}`;
+}
+
+export function formatSpeed(bps: number): string {
+  return bps > 0 ? `${formatBytes(Math.round(bps))}/s` : "";
+}
+
+export function formatDuration(secs: number): string {
+  if (!isFinite(secs) || secs < 0) return "";
+  const s = Math.round(secs);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(s / 3600);
+  return `${h}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+export function formatDate(epochSecs: number): string {
+  const d = new Date(epochSecs * 1000);
+  const pad = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Parse "512K", "2M", "1.5 MB", "0" into bytes per second. */
+export function parseRate(s: string): number | null {
+  const m = s.trim().match(/^(\d+(?:\.\d+)?)\s*([kmg]?)b?(?:\/s)?$/i);
+  if (!m) return null;
+  const mult = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase()] ?? 1;
+  return Math.round(parseFloat(m[1]) * mult);
+}
+
+export function displayName(t: TaskInfo): string {
+  if (t.target) return t.target.split("/").pop() || t.target;
+  if (t.file_name) return t.file_name;
+  try {
+    const u = new URL(t.url);
+    const last = u.pathname.split("/").filter(Boolean).pop();
+    return last ? decodeURIComponent(last) : u.host;
+  } catch {
+    return t.url;
+  }
+}
+
+/** Moving-window speed per task from successive progress samples. */
+export class SpeedTracker {
+  private samples = new Map<number, { t: number; b: number }[]>();
+  constructor(private windowMs = 3000) {}
+
+  update(progress: TaskProgress[], now = Date.now()): Map<number, number> {
+    const speeds = new Map<number, number>();
+    const live = new Set<number>();
+    for (const p of progress) {
+      live.add(p.id);
+      const list = this.samples.get(p.id) ?? [];
+      list.push({ t: now, b: p.downloaded });
+      while (list.length > 2 && now - list[0].t > this.windowMs) list.shift();
+      this.samples.set(p.id, list);
+      const first = list[0];
+      const last = list[list.length - 1];
+      const dt = (last.t - first.t) / 1000;
+      speeds.set(p.id, dt > 0 ? Math.max(0, (last.b - first.b) / dt) : 0);
+    }
+    for (const id of [...this.samples.keys()]) if (!live.has(id)) this.samples.delete(id);
+    return speeds;
+  }
+}
+
+export type SortKey = "name" | "size" | "progress" | "speed" | "eta" | "status" | "added";
+
+export interface Row {
+  task: TaskInfo;
+  name: string;
+  downloaded: number;
+  total: number | null;
+  speed: number;
+  eta: number;
+}
+
+const statusOrder: Record<string, number> = {
+  downloading: 0,
+  queued: 1,
+  needs_refresh: 2,
+  failed: 3,
+  paused: 4,
+  completed: 5,
+};
+
+export function sortRows(rows: Row[], key: SortKey, asc: boolean): Row[] {
+  const pct = (r: Row) => (r.total ? r.downloaded / r.total : r.task.status === "completed" ? 1 : 0);
+  const val = (r: Row): number | string => {
+    switch (key) {
+      case "name":
+        return r.name.toLowerCase();
+      case "size":
+        return r.total ?? -1;
+      case "progress":
+        return pct(r);
+      case "speed":
+        return r.speed;
+      case "eta":
+        return isFinite(r.eta) ? r.eta : Number.MAX_SAFE_INTEGER;
+      case "status":
+        return statusOrder[r.task.status] ?? 9;
+      case "added":
+        return r.task.created_at;
+    }
+  };
+  const sorted = [...rows].sort((a, b) => {
+    const x = val(a);
+    const y = val(b);
+    const c = x < y ? -1 : x > y ? 1 : a.task.id - b.task.id;
+    return asc ? c : -c;
+  });
+  return sorted;
+}
+
+/** Sidebar view filter. */
+export type View =
+  | { kind: "all" }
+  | { kind: "unfinished" }
+  | { kind: "finished" }
+  | { kind: "category"; id: string }
+  | { kind: "queue"; id: number };
+
+export function matchesView(t: TaskInfo, v: View): boolean {
+  switch (v.kind) {
+    case "all":
+      return true;
+    case "unfinished":
+      return t.status !== "completed";
+    case "finished":
+      return t.status === "completed";
+    case "category":
+      return t.category === v.id;
+    case "queue":
+      return t.queue === v.id;
+  }
+}
+
+/** Extract downloadable links from dropped/pasted text. */
+export function extractUrls(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split(/[\r\n\s]+/)) {
+    const s = line.trim();
+    if (!s || s.startsWith("#")) continue;
+    try {
+      const u = new URL(s);
+      if (u.protocol === "http:" || u.protocol === "https:") out.push(u.toString());
+    } catch {
+      /* not a URL */
+    }
+  }
+  return [...new Set(out)];
+}
+
+/** "1080p · 4.5 Mbps" / "English · en". */
+export function streamLabel(o: {
+  height: number | null;
+  bandwidth: number;
+  name: string | null;
+  language: string | null;
+}): string {
+  const parts: string[] = [];
+  if (o.height) parts.push(`${o.height}p`);
+  if (o.name) parts.push(o.name);
+  else if (o.language) parts.push(o.language);
+  if (o.bandwidth > 0) parts.push(`${(o.bandwidth / 1e6).toFixed(1)} Mbps`);
+  return parts.join(" · ") || "—";
+}
+
+/** File name for a video: page title or URL stem, with .mp4. */
+export function videoFileName(title: string | null | undefined, url: string): string {
+  const clean = (s: string) =>
+    s.replace(/[/\\:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 150);
+  let base = title ? clean(title) : "";
+  if (!base) {
+    try {
+      const last = decodeURIComponent(new URL(url).pathname.split("/").pop() || "");
+      base = clean(last.replace(/\.[^.]*$/, ""));
+    } catch {
+      base = "";
+    }
+  }
+  if (!base || base === "index" || base === "master" || base === "playlist" || base === "manifest") {
+    base = base ? `video-${base}` : "video";
+  }
+  return `${base}.mp4`;
+}
+
+/** Does the URL contain a batch range like `[001-120]` or `[a-z]`? */
+export function isBatchTemplate(url: string): boolean {
+  return /\[(\d+-\d+|[a-zA-Z]-[a-zA-Z])(:\d+)?\]/.test(url);
+}
+
+/** Lower-case extensions from "zip, .PDF  mp4" (comma/space separated). */
+export function parseExtensions(s: string): string[] {
+  return Array.from(
+    new Set(
+      s
+        .split(/[\s,;]+/)
+        .map((e) => e.trim().replace(/^\./, "").toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+}
+
+/** "HH:MM" validation for schedule times ("" = not set). */
+export function validTime(s: string): boolean {
+  if (s === "") return true;
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  return !!m && Number(m[1]) < 24 && Number(m[2]) < 60;
+}
+
+/** Recognisable checksum: md5/sha256 hex with optional "algo:" prefix. */
+export function validChecksum(s: string): boolean {
+  const v = s.trim();
+  if (v === "") return true;
+  const m = v.match(/^(?:(md5|sha-?256):)?([0-9a-f]+)$/i);
+  if (!m) return false;
+  const algo = m[1]?.toLowerCase().replace("-", "");
+  const len = m[2].length;
+  return algo === "md5" ? len === 32 : algo === "sha256" ? len === 64 : len === 32 || len === 64;
+}

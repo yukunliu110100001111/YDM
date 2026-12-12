@@ -1,6 +1,222 @@
 # PROGRESS
 
-当前阶段：**Phase 0 完成**，下一阶段 Phase 1（引擎核心），开始前需先提计划并等确认。
+当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。前端框架 React（用户已确认）。
+
+> 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 7 打磨与发布（2026-12-12）
+
+### 做了什么
+- 打包：`scripts/bundle.sh [--universal]` 构建 YDM.app + DMG，原生消息宿主打进 `YDM.app/Contents/MacOS/`；CI `bundle` 任务构建通用版未签名 DMG 并上传。
+- 签名与公证：`docs/release.md` 写明证书、公证（Apple ID 或 API 密钥）、CI Secret、扩展商店上架步骤。
+- 自动更新：`tauri-plugin-updater`，从 GitHub Releases 的 `latest.json` 检查；启动时自动检查（可关），设置里"立即检查"，有新版时顶部横幅"安装并重启"。公钥编译时由 `YDM_UPDATER_PUBKEY` 注入。
+- 钥匙串：任务密码经 `keyring` 存入 macOS 钥匙串（服务名 `YDM`，账号 `task-<id>`），数据库只留用户名；删除任务时一并删除。
+- 国际化：菜单栏菜单和系统通知跟随语言设置。
+- 性能：空闲时界面每 3 秒取进度，下载中 0.5 秒。
+- Safari：`extension/manifest.safari.json`；Safari 没有下载 API，改由内容脚本接管文件链接点击（按住 Option 点击交给 Safari）；`safari/SafariWebExtensionHandler.swift` 把消息转发到 YDM 的本地 socket；`scripts/safari.sh` 用 `safari-web-extension-converter` 生成并构建 "YDM for Safari.app"；CI `safari` 任务构建未签名版。
+
+### 演示
+```sh
+./scripts/bundle.sh --universal                 # 生成 DMG（macOS）
+open app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/
+./scripts/safari.sh                             # 生成 YDM for Safari.app（需要 Xcode）
+./scripts/extension.sh                          # dist/{chrome,firefox,safari}
+cargo test -p ydm-engine --test manager passwords_go_to_the_secret_store
+```
+
+### 没做什么
+- 实际签名、公证、上架和发布更新：需要你的 Apple 开发者账号、证书和更新签名密钥（步骤见 `docs/release.md`）。
+- 自动更新要求仓库（或 Release 资源）公开可访问。
+- 内置 ffmpeg：许可和体积问题，仍提示 `brew install ffmpeg`。
+- 拖到 Dock 图标打开链接。
+
+### 已知问题
+- Safari 版是独立的 "YDM for Safari.app"，未签名时需要在 Safari"开发"菜单里允许未签名扩展。
+- 钥匙串、更新、Swift 代码只能在 macOS 上编译验证，靠 CI。
+
+## Phase 6 高级功能（2026-12-12）
+
+### 做了什么
+- engine：`auth`（Basic/Digest）、`proxy`（系统/无/手动 HTTP/HTTPS/SOCKS5，运行中可切换）、`checksum`（MD5/SHA-256）、`ftp`（多连接 + 续传，复用分段下载）、`batch`（编号模板）、`schedule`（定时开始/停止队列 + 完成后动作判断，本地时间取自 SQLite）、`clipboard`（链接识别）、`grabber`（站点抓取）。
+- 任务管理器：任务保存账号（密码不出现在 `TaskInfo`）和校验值（数据库加 `auth`、`checksum` 列）；`start_queue` / `stop_queue`。
+- 设置：`proxy`、`schedules`、`on_conflict`；剪贴板监视开关有了界面。
+- 桌面应用：新建对话框支持批量模板、登录（401 时自动提示）、校验值、"文件已存在"询问；工具栏"站点抓取"；设置新增"网络""计划任务"页；睡眠/关机/退出前 60 秒倒计时横幅可取消；剪贴板监视（`pbpaste` 轮询）。
+- CLI：`ydm expand`、`ydm grab`；`download`/`probe` 加 `--proxy --user --password`，`download` 加 `--checksum`；`task add` 自动展开模板并支持认证和校验。
+- testserver：`/file?auth=...`、`/stats/proxied`（兼作 HTTP 代理）、`/dl/{name}`、`/site/*.html`；新增 SOCKS5 代理和 FTP 服务器。
+- 新依赖（用户已确认）：reqwest `socks` 特性、`md-5`、`sha2`、`suppaftp`。详见 `docs/advanced.md`。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- expand 'http://127.0.0.1:8080/dl/img[001-003].jpg?size=10K'
+cargo run -p ydm-cli -- download 'http://127.0.0.1:8080/file?size=1M&auth=digest&name=a.bin' \
+    --user ydm --password secret --proxy none -d /tmp
+cargo run -p ydm-cli -- grab 'http://127.0.0.1:8080/site/index.html' -e zip,pdf --depth 2 --proxy none
+cargo run -p ydm-cli -- download 'ftp://ftp.example.org/pub/file.iso' -n 4 -d /tmp   # 真实 FTP
+cargo test -p ydm-engine --test features      # 认证/代理/校验/FTP/抓取
+```
+
+### 没做什么
+- FTPS、FTP 主动模式。
+- 站点抓取不执行 JavaScript；不支持登录后的网页（可以手动加 Cookie 头，界面暂未提供）。
+- 账号密码存在本机 SQLite（明文）→ Phase 7 已改存钥匙串（macOS）。
+
+### 已知问题
+- 关机依赖 AppleScript 控制 System Events，第一次需要用户在系统弹窗里允许；被拒绝后关机会失败（日志里有记录）。
+- 剪贴板监视只在 macOS 上工作（`pbpaste`）。
+- 改了代理后，正在下载的连接要等重连才走新代理。
+
+## Phase 5 视频（2026-12-12）
+
+### 做了什么
+- `engine::media`：`hls`（播放列表解析、DRM 识别）、`dash`（mpd 解析）、`crypt`（流式 AES-128-CBC）、`fetch`（分片并发下载/续传）、`ffmpeg`（检测、合并）、`ytdlp`（可选）；`inspect` 列清晰度，`download_media` 下载合并。
+- 任务管理器视频任务（`NewTask::media` / `MediaSpec`，数据库加 `media` 列）；`ydm video` 命令。
+- 桌面应用：清晰度/音轨选择、"视频"设置页、分片进度；浏览器接管的 m3u8/mpd 自动成为视频任务。
+- 扩展：`webRequest` 嗅探、视频浮动按钮、弹窗媒体列表（真实 Chromium 端到端测试覆盖）。
+- testserver：`/hls/...`、`/dash/manifest.mpd`、`/static/...`。
+- 新依赖：`aes`、`cbc`、`roxmltree`（用户已确认）。详见 `docs/video.md`。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- video 'http://127.0.0.1:8080/hls/master.m3u8?audio=1&aes=1&segments=20' --list
+# testserver 的流是合成字节，只适合 --list；真实地址可以直接下载合并：
+cargo run -p ydm-cli -- video 'https://<真实站点>/master.m3u8' -d /tmp
+# 用 ffmpeg 现场生成真实 HLS/DASH 跑完整流程：
+cargo test -p ydm-engine --test media real_ffmpeg
+```
+
+### 没做什么
+- 直播流、多 Period 的 DASH、HLS 中途切换 init 段：报"不支持"。
+- 内置 ffmpeg：Phase 7 打包时再定（现在提示 `brew install ffmpeg`）。
+- 扩展弹窗里只列出嗅探到的地址，清晰度在 YDM 的对话框里选（SPEC 说的"点开可选清晰度"由 YDM 对话框实现）。
+
+### 已知问题
+- `blob:` 播放器按"页面加载的第一个 m3u8/mpd"对应，一个页面有多个视频时可能选错，可以改从弹窗的媒体列表里选。
+- 视频任务没有分段条（分片数代替），总大小是按码率估计的，下载完成后更新为真实大小。
+- yt-dlp 只用假的脚本测过（环境里没有 yt-dlp，也不能访问视频网站）。
+
+## Phase 4 浏览器集成（2026-12-12）
+
+### 做了什么
+- `native-host`：带版本号的消息协议（`protocol`）、原生消息帧（`framing`）、宿主清单安装/检查/修复/卸载（`install`，Chrome、Chromium、Edge、Brave、Vivaldi、Firefox，只写已安装的浏览器）；宿主程序把消息转发到主程序 Unix socket，主程序没运行时后台启动并等待。
+- `app/src-tauri`：`ipc`（socket 服务、处理 hello/get_rules/download/download_many）、`browser`（启动时安装清单、"修复浏览器集成"、接管排队）。
+- 前端：接管弹窗（带浏览器请求头探测和下载、"用这个链接刷新"过期任务）、设置 → 浏览器 显示各浏览器状态和修复按钮。
+- `extension/`：MV3 扩展（接管、Option 跳过、右键菜单 3 项、链接勾选页、弹窗、中英文），Chrome 和 Firefox 两份清单，`build.sh`。
+- 测试：Rust 新增 16 个（宿主 12、app IPC 4）；扩展 12 个（node --test）；Chromium 端到端测试脚本通过。
+- 详细说明：`docs/browser-integration.md`。
+
+### 演示
+```sh
+cargo build -p ydm-native-host -p ydm-app && ./scripts/extension.sh
+cd app && npx tauri dev          # 启动时自动安装宿主清单
+# Chrome: chrome://extensions → 开发者模式 → 加载 extension/dist/chrome
+# 然后在网页上点一个 .zip 链接 → YDM 弹出新建下载对话框
+target/debug/ydm-native-host --check   # 查看各浏览器清单状态
+./scripts/extension.sh --e2e     # Linux 上用真实 Chromium 跑端到端测试
+```
+
+### 没做什么
+- 视频嗅探、"下载此视频"浮动按钮、弹窗里的媒体列表：SPEC 归 Phase 5。
+- 把 `ydm-native-host` 打进 `YDM.app`（Tauri `externalBin`）放到 Phase 7 打包；现在开发模式下宿主在 `target/debug/`，和 `ydm-app` 同目录即可。
+- 扩展商店上架 / Firefox 签名：Phase 7（需要你的开发者账号）。
+- Safari：Phase 7，开始前先和你确认方案。
+
+### 已知问题
+- Firefox 版本只做了静态检查，没有在真实 Firefox 里跑过（环境里只有 Chromium）；Firefox 需要在 about:addons 手动允许"在所有网站上运行"才能拿到 Cookie。
+- Chrome 在下载刚创建时还不知道 Content-Disposition 的文件名，只能按 URL/类型判断；URL 没有扩展名的下载要等到拿到文件名后才接管（浏览器那边已开始的少量数据会被丢弃）。
+- 端到端测试是 Linux 专用（Chromium 在 Linux 上从配置目录找宿主清单），没放进 macOS CI。
+- 和 Phase 3 一样，真实 macOS 上的整体联调需要你本机验证。
+
+## Phase 3 桌面应用（2026-12-12）
+
+### 做了什么
+- engine：`category`、`settings`、重复检测、全局暂停/继续、数据库迁移。
+- `app/src-tauri`：命令、事件、通知、菜单栏总速度、关窗驻留、单实例、睡眠唤醒检测、日志滚动。
+- `app/src`（React）：主窗口（分类/队列/虚拟列表/详情分段条）、新建对话框、设置、拖放、快捷键、中英文、深色模式。
+- 测试：Rust 共 112 个（含 tray 速度格式化），前端 vitest 7 个。
+
+### 演示
+```sh
+./scripts/frontend.sh                      # 构建前端
+cd app && npx tauri dev                    # 开发模式运行桌面应用（macOS）
+cd app && npx tauri build --bundles app    # 打包 YDM.app
+```
+
+### 没做什么
+- 拖到 Dock 图标：需要在 Info.plist 注册 URL/文档类型，放到 Phase 7 打包时做；拖到窗口已支持。
+- 菜单栏标题在 macOS 上显示总速度；其他平台托盘不显示文字。
+- 系统睡眠/唤醒用"墙钟跳变"检测（无需原生 API）；网络切换靠引擎自动重试。
+- 计划任务、剪贴板监视等按 SPEC 在 Phase 6。
+- UI 只在浏览器里用模拟数据截图检查过；真实 macOS 上的运行要你本机 `npx tauri dev` 验证（云端环境不是 macOS）。
+
+### 已知问题
+- "每服务器最大连接数"设置修改后需重启应用生效（其余设置即时生效）。
+- 开发环境是 Linux，没有在 macOS 上实际启动过应用窗口；CI 在 macOS 上编译和测试。
+
+## Phase 2 引擎进阶（2026-12-12）
+
+### 做了什么
+- 动态分段（`Progress::claim_work`）：空闲连接领取未认领段，否则把剩余最多的段从中点切开；`Segment.end` 原子收缩，写入前重读。
+- 慢连接检测（`SlowPolicy`，默认低于参考速度 30% 持续 5 秒 → 重连）。
+- `limit::HostLimiter`：每主机共享连接上限，429/503/连接被拒时降并发 + `Retry-After` 退避，30 秒无事后逐步恢复。
+- `limit::RateLimiter`：令牌桶，全局 + 单任务，实时可调。
+- `store::StateStore` 抽象；`FileStore`（`.ydm`）和 SQLite 的 `TaskStore`。
+- `manager`：`Manager`（SQLite 持久化、多队列并发、排序、暂停/继续/删除、单任务限速、事件、自动重试、崩溃恢复、`refresh_url`）。
+- `ydm task ...` 命令。
+- 测试共 108 个。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+export YDM_DB=/tmp/ydm-demo.db
+cargo run -p ydm-cli -- task add 'http://127.0.0.1:8080/file?size=64M&rate=1M&name=a.bin' -d /tmp
+cargo run -p ydm-cli -- task add 'http://127.0.0.1:8080/file?size=16M&rate=1M&name=b.bin' -d /tmp
+cargo run -p ydm-cli -- task run      # 中途 Ctrl-C，再 run 会续传
+cargo run -p ydm-cli -- task list
+```
+
+### 没做什么
+- 系统睡眠/唤醒、网络切换的监听要用 macOS API（NSWorkspace / NWPathMonitor），放到 Phase 3 桌面应用里，调用 `Manager::retry_failed()`；引擎层已有临时错误自动重试兜底。
+- 分类、计划任务、批量下载、重复下载检测等任务管理功能按 SPEC 在 Phase 3/6。
+- CLI 没有守护进程：`ydm task pause` 等命令只改数据库，正在运行的 `ydm task run` 不会感知（桌面应用将作为常驻进程）。
+
+### 已知问题
+- 慢连接重连只在服务器换连接后会变快时有效；否则靠动态分段把它的剩余部分分给别的连接。
+- 主机并发下调后的"恢复"是在成功请求时逐步加回，长时间没有新请求时不会主动恢复。
+
+## Phase 1 引擎核心（2026-12-12）
+
+### 做了什么
+- `engine::probe`：HEAD 探测，失败或未明确声明 Range 时用 `GET Range: bytes=0-0` 验证；大小、Range、ETag、Last-Modified、文件名（Content-Disposition / URL）、最终地址。
+- `engine::Engine::download`：静态多段（默认 8，1–32，最小段 1 MiB）、预分配 `.part`、`write_all_at` 定位写、HTTP/1.1 一段一连接。
+- 续传：`<目标>.ydm` 状态文件（JSON，原子写），每秒 `sync_data` + 保存；`If-Range`；远端变化 → `Error::RemoteChanged`；`restart` 选项。
+- 重试：`RetryPolicy` 指数退避，`Error::is_retryable()` 区分错误类型；探测、每段请求、单流下载都会重试。
+- 单连接回退（不支持 Range / 大小未知）。
+- 文件名冲突加序号，文件名清洗；0 字节文件。
+- `Progress`（每段进度快照，供 UI 画分段条）、`CancelToken`（暂停）。
+- `ydm download` / `ydm probe`，进度条 + 分段图，Ctrl-C 暂停。
+- testserver：If-Range、`drop`、`fail`/`fail_after`/`fail_status`、`head=0`、`/stats`。
+- 测试共 75 个（engine 集成 24、cli 含 SIGKILL 续传测试）。
+- 基准写入 `docs/benchmarks.md`：限速 1 MiB/s，8 连接 8.0 MiB/s，16 连接 15.9 MiB/s，和 aria2c 持平。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- download 'http://127.0.0.1:8080/file?size=64M&rate=1M&name=demo.bin' -n 8 -d /tmp
+# 中途按 Ctrl-C，再运行同一条命令即续传
+cargo run -p ydm-cli -- probe 'http://127.0.0.1:8080/redirect/2/file?size=10M&name=a.zip'
+```
+
+### 没做什么
+- 动态分段、慢连接、按主机限连、限速、SQLite、任务/队列管理、链接刷新：Phase 2。
+- 磁盘满、目录不可写目前作为不可重试的 `Io` 错误直接报错，还没有专门的提示和处理（Phase 2 任务管理器里做）。
+- 日志按天滚动写到 `~/Library/Logs/YDM/`：等桌面应用（Phase 3）一起做；CLI 用 `RUST_LOG` 打到 stderr。
+
+### 已知问题
+- 状态文件按目标路径识别任务；目录模式下要求 URL 相同才会续传，换了 URL 会当成新任务（链接刷新在 Phase 2 做）。
+- 单流下载（服务器不支持 Range）中断后只能从头开始，这是协议限制。
+
 
 ## Phase 0 脚手架（2026-12-12）
 

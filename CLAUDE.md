@@ -12,7 +12,7 @@
 | `cli/` | `ydm-cli`，可执行文件 `ydm` |
 | `native-host/` | `ydm-native-host`，浏览器原生消息宿主 |
 | `testserver/` | 本地 HTTP 测试服务器（lib + bin），集成测试用 |
-| `app/` | Tauri 2 应用（Phase 3） |
+| `app/` | Tauri 2 应用：`app/src`（React 前端）、`app/src-tauri`（crate `ydm-app`） |
 | `extension/` | MV3 浏览器扩展（Phase 4） |
 | `docs/` | 文档、基准结果 |
 | `scripts/` | 格式化 / lint / 测试脚本 |
@@ -26,9 +26,42 @@
 ./scripts/test.sh           # cargo test --workspace（额外参数透传）
 cargo run -p testserver -- --port 8080
 cargo run -p ydm-cli -- info
+cargo run -p ydm-cli -- download URL -n 8 -d /tmp   # 下载；Ctrl-C 暂停，重跑续传
+cargo run -p ydm-cli -- probe URL
+cargo run -p ydm-cli -- task --db /tmp/t.db add URL -d /tmp && cargo run -p ydm-cli -- task --db /tmp/t.db run
+cargo run -p ydm-cli -- video URL.m3u8 --list      # 视频：HLS/DASH/--ytdlp，需要 ffmpeg
+cargo run -p ydm-cli -- expand 'URL[001-120]'      # 批量模板；task add 会自动展开
+cargo run -p ydm-cli -- grab URL -e zip,pdf --depth 1   # 站点抓取
+# download/probe 通用：--proxy system|none|URL --user U --password P；download 还有 --checksum
 ```
 
-CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。
+前端（`app/`，React + TS + Vite）：
+
+```sh
+./scripts/frontend.sh       # npm ci（首次）+ vitest + vite build（编译 ydm-app 前必须有 app/dist）
+cd app && npx tauri dev     # 运行桌面应用（需要 macOS 或装好 webkit2gtk 的 Linux）
+```
+
+浏览器集成（`native-host/` + `extension/`，详见 `docs/browser-integration.md`）：
+
+```sh
+./scripts/extension.sh          # 扩展单元测试 + 构建 extension/dist/{chrome,firefox,safari}
+./scripts/extension.sh --e2e    # 另跑真实 Chromium 端到端测试（Linux）
+target/debug/ydm-native-host --install | --check | --uninstall
+./scripts/safari.sh             # macOS + Xcode：生成并构建 YDM for Safari.app（safari/ 里的 Swift 转发代码）
+```
+
+发布（Phase 7，详见 `docs/release.md`）：
+
+```sh
+./scripts/bundle.sh [--universal]   # YDM.app + DMG，原生宿主打进包内；设置签名/公证/更新密钥环境变量后即签名版
+```
+
+- 扩展 ID 由 `extension/manifest.json` 的 `key` 决定，必须和 `native-host/src/install.rs` 的 `CHROME_EXTENSION_ID` 一致（有测试检查）。协议版本 `PROTOCOL_VERSION` 在 Rust 和 `extension/src/rules.js` 两处，改一处必须改另一处。
+
+CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`；另有 `bundle`（未签名 DMG）和 `safari` 任务。
+
+- 钥匙串（`app/src-tauri/src/keychain.rs`）、更新（`updater.rs`）和 Swift 代码只在 macOS 编译，Linux 上改了要靠 CI 验证。
 
 ## 代码约定
 
@@ -41,3 +74,16 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - 测试失败就修代码，不删测试、不改断言。
 - 日志用 `tracing`。
 - 每个阶段结束：测试全过、clippy 无警告、给出演示命令、更新 PROGRESS.md、git commit。
+- 每次提交都在 `docs/CHANGELOG.md` 顶部记一笔（用户要求）。用户已允许连续推进各阶段，只在需要抉择时停下问。
+- 下载必须用 HTTP/1.1（`http1_only`），保证一段一条连接。
+
+## 引擎结构速览
+
+- `engine::download`：`Engine`（共享 HTTP 客户端、主机限连、全局限速）、`download_with(req, progress, cancel, store, on_started)`。
+- `engine::progress`：段表与快照；`claim_work` 负责动态切分。
+- `engine::limit`：`RateLimiter`、`HostLimiter`。
+- `engine::store` / `engine::state`：续传状态（`.ydm` 文件或 SQLite）。
+- `engine::manager`：`Manager` 任务/队列、SQLite（`manager::db`）。
+- `engine::media`：视频（`hls`、`dash`、`crypt` AES-128、`fetch` 分片下载、`ffmpeg`、`ytdlp`），见 `docs/video.md`。遇到 DRM 一律 `Error::Drm`，绝不尝试绕过。
+- Phase 6：`engine::auth`（Basic/Digest）、`proxy`、`checksum`、`ftp`（复用 `download::segmented`，`Ctx.ftp` 决定走 FTP）、`batch`、`schedule`（`Runner`，本地时间取自 SQLite）、`clipboard`、`grabber`，见 `docs/advanced.md`。testserver 另有 `ftp::FtpServer`、`socks::Socks5Server`。
+- 测试在 `engine/tests/{download,advanced,manager,media,features}.rs`，公共工具 `engine/tests/common/mod.rs`。
