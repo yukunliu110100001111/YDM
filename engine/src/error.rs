@@ -53,6 +53,10 @@ pub enum Error {
     #[error("the server ignored the Range request")]
     RangeIgnored,
 
+    /// Internal: a slow connection is being dropped and reopened.
+    #[error("slow connection, reconnecting")]
+    SlowConnection,
+
     /// The download was cancelled (paused) by the caller.
     #[error("download cancelled")]
     Cancelled,
@@ -80,7 +84,7 @@ impl Error {
         match self {
             Error::Network(e) => !(e.is_builder() || e.is_redirect()),
             Error::Http { status, .. } => is_retryable_status(*status),
-            Error::InvalidResponse(_) => true,
+            Error::InvalidResponse(_) | Error::SlowConnection => true,
             Error::Io(_)
             | Error::InvalidUrl(_)
             | Error::InvalidHeader(_)

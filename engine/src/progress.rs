@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,10 @@ pub struct Segment {
     pub start: u64,
     pos: AtomicU64,
     end: AtomicU64,
+    /// A connection is working on this segment.
+    claimed: AtomicBool,
+    /// Ask the owning connection to drop and reconnect (slow connection).
+    restart: AtomicBool,
 }
 
 impl Segment {
@@ -27,11 +31,14 @@ impl Segment {
             start,
             pos: AtomicU64::new(pos),
             end: AtomicU64::new(end),
+            claimed: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
         }
     }
 
+    /// Next byte to download (never beyond `end`).
     pub fn pos(&self) -> u64 {
-        self.pos.load(Ordering::Acquire)
+        self.pos.load(Ordering::Acquire).min(self.end())
     }
 
     pub fn end(&self) -> u64 {
@@ -40,6 +47,22 @@ impl Segment {
 
     pub(crate) fn set_pos(&self, pos: u64) {
         self.pos.store(pos, Ordering::Release);
+    }
+
+    pub fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn release(&self) {
+        self.claimed.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn request_restart(&self) {
+        self.restart.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_restart(&self) -> bool {
+        self.restart.swap(false, Ordering::AcqRel)
     }
 
     pub fn remaining(&self) -> u64 {
@@ -154,6 +177,50 @@ impl Progress {
         }
     }
 
+    pub(crate) fn segments(&self) -> Vec<Arc<Segment>> {
+        self.segments.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Give an idle connection something to do (SPEC §3.2):
+    ///
+    /// 1. an unfinished segment nobody is working on, else
+    /// 2. split the segment with the most bytes left at the midpoint of its
+    ///    remaining range, if that remainder exceeds `min_split`; the
+    ///    original connection keeps the first half, the caller gets the
+    ///    second half.
+    ///
+    /// Returns `None` when there is nothing worth taking.
+    pub(crate) fn claim_work(&self, min_split: u64) -> Option<Arc<Segment>> {
+        let mut segs = self.segments.write().ok()?;
+        for s in segs.iter() {
+            if !s.is_done()
+                && s.claimed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Some(s.clone());
+            }
+        }
+        let (idx, victim) = segs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_claimed())
+            .max_by_key(|(_, s)| s.remaining())?;
+        let remaining = victim.remaining();
+        if remaining <= min_split.max(1) {
+            return None;
+        }
+        let old_end = victim.end();
+        let mid = victim.pos() + remaining / 2;
+        // Shrink the victim first; its connection re-reads `end` before
+        // every write and stops at `mid`.
+        victim.end.fetch_min(mid, Ordering::AcqRel);
+        let new = Arc::new(Segment::new(mid, mid, old_end));
+        new.claimed.store(true, Ordering::Release);
+        segs.insert(idx + 1, new.clone());
+        Some(new)
+    }
+
     pub(crate) fn set_stream_bytes(&self, n: u64) {
         self.stream_bytes.store(n, Ordering::Release);
     }
@@ -195,6 +262,35 @@ mod tests {
     fn plan_respects_min_segment() {
         assert_eq!(plan_segments(3 << 20, 8, 1 << 20).len(), 3);
         assert_eq!(plan_segments(100, 8, 1 << 20).len(), 1);
+    }
+
+    #[test]
+    fn claim_prefers_unclaimed_then_splits_largest() {
+        let p = Progress::new();
+        p.set_segments(vec![
+            Arc::new(Segment::new(0, 0, 100)),
+            Arc::new(Segment::new(100, 100, 1000)),
+        ]);
+        let a = p.claim_work(10).unwrap();
+        let b = p.claim_work(10).unwrap();
+        assert_eq!((a.start, b.start), (0, 100));
+        // Both claimed: next call splits the larger one (900 left) at 550.
+        let c = p.claim_work(10).unwrap();
+        assert_eq!((c.start, c.end()), (550, 1000));
+        assert_eq!(b.end(), 550);
+        let snap = p.snapshot();
+        assert_eq!(snap.segments.len(), 3);
+        assert_eq!(snap.segments[1].end, snap.segments[2].start);
+        // Nothing worth splitting below the threshold.
+        assert!(p.claim_work(10_000).is_none());
+    }
+
+    #[test]
+    fn position_is_clamped_to_end() {
+        let s = Segment::new(0, 0, 100);
+        s.set_pos(150);
+        assert_eq!(s.pos(), 100);
+        assert!(s.is_done());
     }
 
     #[test]

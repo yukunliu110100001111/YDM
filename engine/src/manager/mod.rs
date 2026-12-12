@@ -1,0 +1,764 @@
+//! Task and queue manager (SPEC §4, Phase 2 part): persistent tasks in
+//! SQLite, multiple queues with concurrency limits, pause/resume/remove,
+//! automatic retry of temporary failures, crash recovery and "refresh
+//! download address" for expired links.
+
+pub mod db;
+
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{Notify, broadcast},
+    task::JoinHandle,
+};
+
+pub use self::db::Db;
+use self::db::{NewRow, TaskStore, now};
+use crate::{
+    CancelToken, DownloadRequest, Engine, Error, Output, Progress, ProgressSnapshot, RateLimiter,
+    Result, RetryPolicy, SegmentState, filename::part_path,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaskId(pub i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct QueueId(pub i64);
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Display for QueueId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The queue every database starts with.
+pub const DEFAULT_QUEUE: QueueId = QueueId(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Waiting for a free slot in its queue.
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    /// Stopped by an error. Temporary errors are retried automatically.
+    Failed,
+    /// The link expired (403/410/401): needs a fresh URL from the browser.
+    NeedsRefresh,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Queued => "queued",
+            TaskStatus::Downloading => "downloading",
+            TaskStatus::Paused => "paused",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Failed => "failed",
+            TaskStatus::NeedsRefresh => "needs_refresh",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => TaskStatus::Queued,
+            "downloading" => TaskStatus::Downloading,
+            "paused" => TaskStatus::Paused,
+            "completed" => TaskStatus::Completed,
+            "failed" => TaskStatus::Failed,
+            "needs_refresh" => TaskStatus::NeedsRefresh,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A task as stored in the database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    pub id: TaskId,
+    pub url: String,
+    /// Directory to save into.
+    pub dir: PathBuf,
+    /// File name chosen by the user (else the server's).
+    pub file_name: Option<String>,
+    /// Resolved destination, known once the download started.
+    pub target: Option<PathBuf>,
+    pub queue: QueueId,
+    pub position: f64,
+    pub status: TaskStatus,
+    pub connections: usize,
+    pub headers: Vec<(String, String)>,
+    /// Per-task speed limit in bytes/s (0 = none).
+    pub rate_limit: u64,
+    pub size: Option<u64>,
+    /// Bytes downloaded as of the last save (live value: [`Manager::progress`]).
+    pub downloaded: u64,
+    pub resumable: Option<bool>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueInfo {
+    pub id: QueueId,
+    pub name: String,
+    pub max_concurrent: usize,
+}
+
+/// Parameters for [`Manager::add`].
+#[derive(Debug, Clone)]
+pub struct NewTask {
+    pub url: String,
+    pub dir: PathBuf,
+    pub file_name: Option<String>,
+    pub queue: QueueId,
+    pub connections: usize,
+    pub headers: Vec<(String, String)>,
+    /// Add without starting.
+    pub paused: bool,
+}
+
+impl NewTask {
+    pub fn new(url: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            url: url.into(),
+            dir: dir.into(),
+            file_name: None,
+            queue: DEFAULT_QUEUE,
+            connections: 8,
+            headers: Vec::new(),
+            paused: false,
+        }
+    }
+}
+
+/// Notifications for UIs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Added(TaskId),
+    Status {
+        id: TaskId,
+        status: TaskStatus,
+        error: Option<String>,
+    },
+    Removed(TaskId),
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    /// Retry policy inside one run of a task.
+    pub retry: RetryPolicy,
+    /// After a run fails with a temporary error, start it again after this
+    /// delay (e.g. network down, server overloaded).
+    pub auto_retry_delay: Duration,
+    /// Give up automatic retries after this many runs.
+    pub max_auto_retries: u32,
+    pub min_segment: u64,
+    pub min_split: u64,
+    /// Start the scheduler (false: only edit the database, download nothing).
+    pub autostart: bool,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            retry: RetryPolicy::default(),
+            auto_retry_delay: Duration::from_secs(30),
+            max_auto_retries: 10,
+            min_segment: 1 << 20,
+            min_split: 1 << 20,
+            autostart: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Pause,
+    Remove { delete_file: bool },
+    Shutdown,
+}
+
+struct Running {
+    queue: QueueId,
+    cancel: CancelToken,
+    progress: Arc<Progress>,
+    rate: Arc<RateLimiter>,
+    stop: Arc<Mutex<Option<StopReason>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct Inner {
+    db: Arc<Db>,
+    engine: Engine,
+    cfg: ManagerConfig,
+    running: Mutex<HashMap<TaskId, Running>>,
+    events: broadcast::Sender<Event>,
+    wake: Notify,
+    shutdown: CancelToken,
+}
+
+/// The download manager. Cheap to clone.
+#[derive(Clone)]
+pub struct Manager {
+    inner: Arc<Inner>,
+}
+
+impl Manager {
+    /// Open (or create) the database at `path`, recover tasks interrupted by
+    /// a crash and start the scheduler.
+    pub fn open(path: &Path, engine: Engine, cfg: ManagerConfig) -> Result<Self> {
+        Self::with_db(Db::open(path)?, engine, cfg)
+    }
+
+    pub fn with_db(db: Arc<Db>, engine: Engine, cfg: ManagerConfig) -> Result<Self> {
+        let recovered = db.recover()?;
+        if recovered > 0 {
+            tracing::info!(recovered, "re-queued tasks interrupted by a crash");
+        }
+        let (events, _) = broadcast::channel(1024);
+        let inner = Arc::new(Inner {
+            db,
+            engine,
+            cfg,
+            running: Mutex::new(HashMap::new()),
+            events,
+            wake: Notify::new(),
+            shutdown: CancelToken::new(),
+        });
+        let autostart = inner.cfg.autostart;
+        let m = Self { inner };
+        if autostart {
+            let sched = m.clone();
+            tokio::spawn(async move { sched.scheduler().await });
+        }
+        Ok(m)
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.inner.engine
+    }
+
+    pub fn db(&self) -> &Arc<Db> {
+        &self.inner.db
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<TaskId, Running>> {
+        self.inner.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.inner.events.send(e);
+    }
+
+    fn set_status(&self, id: TaskId, status: TaskStatus, error: Option<&str>) -> Result<()> {
+        self.inner.db.set_status(id, status, error)?;
+        self.emit(Event::Status {
+            id,
+            status,
+            error: error.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    // ---- public API ------------------------------------------------------
+
+    pub fn add(&self, t: NewTask) -> Result<TaskId> {
+        if !self.inner.db.queue_exists(t.queue)? {
+            return Err(Error::State(format!("no such queue {}", t.queue)));
+        }
+        reqwest::Url::parse(&t.url).map_err(|e| Error::InvalidUrl(format!("{}: {e}", t.url)))?;
+        let status = if t.paused {
+            TaskStatus::Paused
+        } else {
+            TaskStatus::Queued
+        };
+        let id = self.inner.db.insert_task(&NewRow {
+            url: &t.url,
+            dir: &t.dir,
+            file_name: t.file_name.as_deref(),
+            queue: t.queue,
+            status,
+            connections: t.connections.clamp(1, crate::MAX_CONNECTIONS),
+            headers: &t.headers,
+        })?;
+        self.emit(Event::Added(id));
+        self.inner.wake.notify_one();
+        Ok(id)
+    }
+
+    pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {
+        self.inner.db.task(id)
+    }
+
+    pub fn tasks(&self) -> Result<Vec<TaskInfo>> {
+        self.inner.db.tasks()
+    }
+
+    pub fn queues(&self) -> Result<Vec<QueueInfo>> {
+        self.inner.db.queues()
+    }
+
+    pub fn create_queue(&self, name: &str, max_concurrent: usize) -> Result<QueueId> {
+        self.inner.db.create_queue(name, max_concurrent.max(1))
+    }
+
+    pub fn set_queue_limit(&self, id: QueueId, max_concurrent: usize) -> Result<()> {
+        self.inner.db.set_queue_limit(id, max_concurrent)?;
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
+    /// Live progress of a running task.
+    pub fn progress(&self, id: TaskId) -> Option<ProgressSnapshot> {
+        self.running().get(&id).map(|r| r.progress.snapshot())
+    }
+
+    /// Saved per-segment progress (for tasks that are not running).
+    pub fn saved_segments(&self, id: TaskId) -> Result<Vec<SegmentState>> {
+        self.inner.db.segments(id)
+    }
+
+    /// Pause a task. A running task saves its progress first.
+    pub async fn pause(&self, id: TaskId) -> Result<()> {
+        if self.stop_running(id, StopReason::Pause).await {
+            return Ok(());
+        }
+        match self.task(id)?.map(|t| t.status) {
+            Some(TaskStatus::Queued | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
+                self.inner.db.set_retry(id, None, 0)?;
+                self.set_status(id, TaskStatus::Paused, None)
+            }
+            Some(_) => Ok(()),
+            None => Err(Error::State(format!("no such task {id}"))),
+        }
+    }
+
+    /// Put a paused/failed task back into its queue.
+    pub fn resume(&self, id: TaskId) -> Result<()> {
+        match self.task(id)?.map(|t| t.status) {
+            Some(TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
+                self.inner.db.set_retry(id, None, 0)?;
+                self.set_status(id, TaskStatus::Queued, None)?;
+                self.inner.wake.notify_one();
+                Ok(())
+            }
+            Some(_) => Ok(()),
+            None => Err(Error::State(format!("no such task {id}"))),
+        }
+    }
+
+    /// Retry every failed task now (e.g. after wake from sleep or when the
+    /// network comes back).
+    pub fn retry_failed(&self) -> Result<usize> {
+        let ids: Vec<TaskId> = self
+            .tasks()?
+            .into_iter()
+            .filter(|t| t.status == TaskStatus::Failed)
+            .map(|t| t.id)
+            .collect();
+        for id in &ids {
+            self.resume(*id)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Remove a task. Partial data is always deleted; the finished file only
+    /// if `delete_file`.
+    pub async fn remove(&self, id: TaskId, delete_file: bool) -> Result<()> {
+        if self
+            .stop_running(id, StopReason::Remove { delete_file })
+            .await
+        {
+            return Ok(());
+        }
+        self.remove_now(id, delete_file)
+    }
+
+    fn remove_now(&self, id: TaskId, delete_file: bool) -> Result<()> {
+        if let Some(t) = self.task(id)? {
+            if let Some(target) = &t.target {
+                crate::download::remove_if_exists(&part_path(target))?;
+                if delete_file && t.status == TaskStatus::Completed {
+                    crate::download::remove_if_exists(target)?;
+                }
+            }
+        }
+        self.inner.db.delete_task(id)?;
+        self.emit(Event::Removed(id));
+        Ok(())
+    }
+
+    /// "Refresh download address": continue an expired download from a new
+    /// URL, keeping the data. The engine checks that the new URL serves the
+    /// same file (size and ETag/Last-Modified); otherwise the task fails
+    /// with "remote file changed".
+    pub async fn refresh_url(&self, id: TaskId, url: &str) -> Result<()> {
+        reqwest::Url::parse(url).map_err(|e| Error::InvalidUrl(format!("{url}: {e}")))?;
+        self.stop_running(id, StopReason::Pause).await;
+        self.inner.db.set_url(id, url)?;
+        self.inner.db.set_retry(id, None, 0)?;
+        self.set_status(id, TaskStatus::Queued, None)?;
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
+    /// Change a task's speed limit (0 = none); applies immediately.
+    pub fn set_task_rate_limit(&self, id: TaskId, bytes_per_sec: u64) -> Result<()> {
+        self.inner.db.set_rate_limit(id, bytes_per_sec)?;
+        if let Some(r) = self.running().get(&id) {
+            r.rate.set_rate(bytes_per_sec);
+        }
+        Ok(())
+    }
+
+    /// Move a task to `index` (0-based) within `queue`.
+    pub fn move_task(&self, id: TaskId, queue: QueueId, index: usize) -> Result<()> {
+        if !self.inner.db.queue_exists(queue)? {
+            return Err(Error::State(format!("no such queue {queue}")));
+        }
+        let mut ids: Vec<TaskId> = self
+            .tasks()?
+            .into_iter()
+            .filter(|t| t.queue == queue && t.id != id)
+            .map(|t| t.id)
+            .collect();
+        ids.insert(index.min(ids.len()), id);
+        for (i, tid) in ids.iter().enumerate() {
+            self.inner.db.set_position(*tid, queue, (i + 1) as f64)?;
+        }
+        if let Some(r) = self.running().get_mut(&id) {
+            r.queue = queue;
+        }
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
+    /// Resolves once nothing is running or waiting (failed tasks with a
+    /// pending automatic retry count as waiting).
+    pub async fn wait_idle(&self) -> Result<()> {
+        loop {
+            let busy = !self.running().is_empty()
+                || self.tasks()?.iter().any(|t| {
+                    t.status == TaskStatus::Queued
+                        || (t.status == TaskStatus::Failed
+                            && self.inner.db.auto_retries(t.id).unwrap_or(0) > 0
+                            && self.inner.db.auto_retries(t.id).unwrap_or(0)
+                                < self.inner.cfg.max_auto_retries)
+                });
+            if !busy {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Stop the scheduler and all running tasks (saving progress). Running
+    /// tasks stay queued and continue on the next start.
+    pub async fn shutdown(&self) {
+        self.inner.shutdown.cancel();
+        let ids: Vec<TaskId> = self.running().keys().copied().collect();
+        for id in ids {
+            self.stop_running(id, StopReason::Shutdown).await;
+        }
+    }
+
+    // ---- internals -------------------------------------------------------
+
+    /// Stop a running task for `reason` and wait for it to wind down.
+    /// Returns false if it was not running.
+    async fn stop_running(&self, id: TaskId, reason: StopReason) -> bool {
+        let handle = {
+            let mut running = self.running();
+            let Some(r) = running.get_mut(&id) else {
+                return false;
+            };
+            if let Ok(mut s) = r.stop.lock() {
+                *s = Some(reason);
+            }
+            r.cancel.cancel();
+            r.handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        true
+    }
+
+    async fn scheduler(self) {
+        loop {
+            if let Err(e) = self.schedule() {
+                tracing::error!(error = %e, "scheduler error");
+            }
+            tokio::select! {
+                _ = self.inner.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = self.inner.shutdown.cancelled() => return,
+            }
+        }
+    }
+
+    fn schedule(&self) -> Result<()> {
+        if self.inner.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        for id in self.inner.db.due_retries(now())? {
+            self.inner
+                .db
+                .set_retry(id, None, self.inner.db.auto_retries(id)?)?;
+            self.set_status(id, TaskStatus::Queued, None)?;
+        }
+        for q in self.inner.db.queues()? {
+            let active = self.running().values().filter(|r| r.queue == q.id).count();
+            let free = q.max_concurrent.saturating_sub(active);
+            for id in self.inner.db.queued(q.id)?.into_iter().take(free) {
+                self.start(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start(&self, id: TaskId) -> Result<()> {
+        let Some(task) = self.task(id)? else {
+            return Ok(());
+        };
+        self.set_status(id, TaskStatus::Downloading, None)?;
+        let cancel = CancelToken::new();
+        let progress = Progress::new();
+        let rate = RateLimiter::new(task.rate_limit);
+        let stop = Arc::new(Mutex::new(None));
+        // Register before spawning so the task can remove itself.
+        let mut running = self.running();
+        running.insert(
+            id,
+            Running {
+                queue: task.queue,
+                cancel: cancel.clone(),
+                progress: progress.clone(),
+                rate: rate.clone(),
+                stop: stop.clone(),
+                handle: None,
+            },
+        );
+        let me = self.clone();
+        let handle = tokio::spawn(async move {
+            me.run(task, cancel, progress, rate, stop).await;
+        });
+        if let Some(r) = running.get_mut(&id) {
+            r.handle = Some(handle);
+        }
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        task: TaskInfo,
+        cancel: CancelToken,
+        progress: Arc<Progress>,
+        rate: Arc<RateLimiter>,
+        stop: Arc<Mutex<Option<StopReason>>>,
+    ) {
+        let id = task.id;
+        let output = match (&task.target, &task.file_name) {
+            (Some(t), _) => Output::File(t.clone()),
+            (None, Some(name)) => Output::File(task.dir.join(crate::filename::sanitize(name))),
+            (None, None) => Output::Dir(task.dir.clone()),
+        };
+        let mut req = DownloadRequest::new(task.url.clone(), output);
+        req.connections = task.connections;
+        req.headers = task.headers.clone();
+        req.retry = self.inner.cfg.retry.clone();
+        req.min_segment = self.inner.cfg.min_segment;
+        req.min_split = self.inner.cfg.min_split;
+        req.rate_limit = Some(rate);
+
+        let store = Arc::new(TaskStore {
+            db: self.inner.db.clone(),
+            id,
+        });
+        let db = self.inner.db.clone();
+        let on_started: crate::OnStarted = Box::new(move |s| {
+            if let Err(e) = db.set_started(id, &s.target, s.info.size, s.info.resumable()) {
+                tracing::warn!(error = %e, "failed to record task start");
+            }
+        });
+        let result = self
+            .inner
+            .engine
+            .download_with(req, progress, cancel, store, Some(on_started))
+            .await;
+
+        let reason = stop.lock().ok().and_then(|s| *s);
+        self.running().remove(&id);
+        if let Err(e) = self.finish(id, result, reason) {
+            tracing::error!(task = %id, error = %e, "failed to record task result");
+        }
+        self.inner.wake.notify_one();
+    }
+
+    fn finish(
+        &self,
+        id: TaskId,
+        result: Result<crate::Completed>,
+        reason: Option<StopReason>,
+    ) -> Result<()> {
+        match result {
+            Ok(done) => {
+                tracing::info!(task = %id, path = %done.path.display(), "completed");
+                self.inner.db.set_completed(id, &done.path, done.size)?;
+                self.inner.db.clear_state(id)?;
+                self.emit(Event::Status {
+                    id,
+                    status: TaskStatus::Completed,
+                    error: None,
+                });
+                if let Some(StopReason::Remove { delete_file }) = reason {
+                    self.remove_now(id, delete_file)?;
+                }
+                Ok(())
+            }
+            Err(Error::Cancelled) => match reason {
+                Some(StopReason::Pause) | None => self.set_status(id, TaskStatus::Paused, None),
+                Some(StopReason::Shutdown) => {
+                    // Silent: continue on next start.
+                    self.inner.db.set_status(id, TaskStatus::Queued, None)
+                }
+                Some(StopReason::Remove { delete_file }) => self.remove_now(id, delete_file),
+            },
+            Err(e) => {
+                if let Some(StopReason::Remove { delete_file }) = reason {
+                    return self.remove_now(id, delete_file);
+                }
+                let msg = e.to_string();
+                tracing::warn!(task = %id, error = %msg, "task stopped with error");
+                if let Some(401 | 403 | 410) = e.http_status() {
+                    return self.set_status(id, TaskStatus::NeedsRefresh, Some(&msg));
+                }
+                if e.is_retryable() {
+                    let n = self.inner.db.auto_retries(id)? + 1;
+                    if n <= self.inner.cfg.max_auto_retries {
+                        let at = now() + self.inner.cfg.auto_retry_delay.as_secs() as i64;
+                        self.inner.db.set_retry(id, Some(at), n)?;
+                    }
+                }
+                self.set_status(id, TaskStatus::Failed, Some(&msg))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_roundtrip() {
+        for s in [
+            TaskStatus::Queued,
+            TaskStatus::Downloading,
+            TaskStatus::Paused,
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+            TaskStatus::NeedsRefresh,
+        ] {
+            assert_eq!(TaskStatus::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(TaskStatus::parse("bogus"), None);
+    }
+
+    #[test]
+    fn db_tasks_and_queues() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.queues().unwrap()[0].name, "main");
+        let q = db.create_queue("night", 1).unwrap();
+        let id = db
+            .insert_task(&NewRow {
+                url: "http://x/a",
+                dir: Path::new("/tmp"),
+                file_name: None,
+                queue: q,
+                status: TaskStatus::Queued,
+                connections: 4,
+                headers: &[("Cookie".into(), "a=b".into())],
+            })
+            .unwrap();
+        let t = db.task(id).unwrap().unwrap();
+        assert_eq!(t.queue, q);
+        assert_eq!(t.headers, vec![("Cookie".to_string(), "a=b".to_string())]);
+        assert_eq!(db.queued(q).unwrap(), vec![id]);
+        db.set_status(id, TaskStatus::Downloading, None).unwrap();
+        assert_eq!(db.recover().unwrap(), 1);
+        assert_eq!(db.task(id).unwrap().unwrap().status, TaskStatus::Queued);
+    }
+
+    #[test]
+    fn db_state_roundtrip() {
+        use crate::state::{STATE_VERSION, SavedState};
+        use crate::store::StateStore;
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .insert_task(&NewRow {
+                url: "http://x/a",
+                dir: Path::new("/tmp"),
+                file_name: None,
+                queue: DEFAULT_QUEUE,
+                status: TaskStatus::Queued,
+                connections: 4,
+                headers: &[],
+            })
+            .unwrap();
+        let store = TaskStore { db: db.clone(), id };
+        assert_eq!(store.load(Path::new("/tmp/a")).unwrap(), None);
+        let st = SavedState {
+            version: STATE_VERSION,
+            url: "http://x/a".into(),
+            size: 100,
+            etag: Some("\"e\"".into()),
+            last_modified: None,
+            segments: vec![
+                SegmentState {
+                    start: 0,
+                    pos: 30,
+                    end: 60,
+                },
+                SegmentState {
+                    start: 60,
+                    pos: 70,
+                    end: 100,
+                },
+            ],
+        };
+        store.save(Path::new("/tmp/a"), &st).unwrap();
+        assert_eq!(store.load(Path::new("/ignored")).unwrap(), Some(st));
+        let t = db.task(id).unwrap().unwrap();
+        assert_eq!(t.downloaded, 40);
+        assert_eq!(t.target, Some(PathBuf::from("/tmp/a")));
+        store.clear(Path::new("/tmp/a")).unwrap();
+        assert_eq!(store.load(Path::new("/tmp/a")).unwrap(), None);
+    }
+}

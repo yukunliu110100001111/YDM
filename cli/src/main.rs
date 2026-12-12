@@ -2,6 +2,7 @@
 //! and debugging.
 
 mod format;
+mod tasks;
 
 use std::{io::Write, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
@@ -33,6 +34,8 @@ enum Command {
     },
     /// Download a URL (resumes automatically if a previous run was interrupted).
     Download(DownloadArgs),
+    /// Manage persistent download tasks and queues (SQLite).
+    Task(tasks::TaskArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -62,7 +65,7 @@ struct DownloadArgs {
     quiet: bool,
 }
 
-fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
     raw.iter()
         .map(|h| {
             h.split_once(':')
@@ -87,6 +90,7 @@ async fn main() -> ExitCode {
         }
         Command::Probe { url, headers } => probe(url, headers).await,
         Command::Download(args) => download(args).await,
+        Command::Task(args) => tasks::run(args).await,
     }
 }
 

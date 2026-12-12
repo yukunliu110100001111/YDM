@@ -1,8 +1,39 @@
 # PROGRESS
 
-当前阶段：**Phase 1 完成**，下一阶段 Phase 2（引擎进阶）。
+当前阶段：**Phase 2 完成**，下一阶段 Phase 3（桌面应用）。前端框架（React / Svelte）已问用户，等回复。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 2 引擎进阶（2026-12-12）
+
+### 做了什么
+- 动态分段（`Progress::claim_work`）：空闲连接领取未认领段，否则把剩余最多的段从中点切开；`Segment.end` 原子收缩，写入前重读。
+- 慢连接检测（`SlowPolicy`，默认低于参考速度 30% 持续 5 秒 → 重连）。
+- `limit::HostLimiter`：每主机共享连接上限，429/503/连接被拒时降并发 + `Retry-After` 退避，30 秒无事后逐步恢复。
+- `limit::RateLimiter`：令牌桶，全局 + 单任务，实时可调。
+- `store::StateStore` 抽象；`FileStore`（`.ydm`）和 SQLite 的 `TaskStore`。
+- `manager`：`Manager`（SQLite 持久化、多队列并发、排序、暂停/继续/删除、单任务限速、事件、自动重试、崩溃恢复、`refresh_url`）。
+- `ydm task ...` 命令。
+- 测试共 108 个。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+export YDM_DB=/tmp/ydm-demo.db
+cargo run -p ydm-cli -- task add 'http://127.0.0.1:8080/file?size=64M&rate=1M&name=a.bin' -d /tmp
+cargo run -p ydm-cli -- task add 'http://127.0.0.1:8080/file?size=16M&rate=1M&name=b.bin' -d /tmp
+cargo run -p ydm-cli -- task run      # 中途 Ctrl-C，再 run 会续传
+cargo run -p ydm-cli -- task list
+```
+
+### 没做什么
+- 系统睡眠/唤醒、网络切换的监听要用 macOS API（NSWorkspace / NWPathMonitor），放到 Phase 3 桌面应用里，调用 `Manager::retry_failed()`；引擎层已有临时错误自动重试兜底。
+- 分类、计划任务、批量下载、重复下载检测等任务管理功能按 SPEC 在 Phase 3/6。
+- CLI 没有守护进程：`ydm task pause` 等命令只改数据库，正在运行的 `ydm task run` 不会感知（桌面应用将作为常驻进程）。
+
+### 已知问题
+- 慢连接重连只在服务器换连接后会变快时有效；否则靠动态分段把它的剩余部分分给别的连接。
+- 主机并发下调后的"恢复"是在成功请求时逐步加回，长时间没有新请求时不会主动恢复。
 
 ## Phase 1 引擎核心（2026-12-12）
 

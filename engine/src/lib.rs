@@ -20,17 +20,29 @@ pub mod cancel;
 pub mod download;
 pub mod error;
 pub mod filename;
+pub mod limit;
+pub mod manager;
 pub mod probe;
 pub mod progress;
 pub mod retry;
 pub mod state;
+pub mod store;
 
 pub use cancel::CancelToken;
-pub use download::{Completed, DownloadRequest, Engine, EngineConfig, MAX_CONNECTIONS, Output};
+pub use download::{
+    Completed, DownloadRequest, Engine, EngineConfig, MAX_CONNECTIONS, OnStarted, Output,
+    SlowPolicy, Started,
+};
 pub use error::{Error, Result};
+pub use limit::RateLimiter;
+pub use manager::{
+    DEFAULT_QUEUE, Event, Manager, ManagerConfig, NewTask, QueueId, QueueInfo, TaskId, TaskInfo,
+    TaskStatus,
+};
 pub use probe::RemoteInfo;
 pub use progress::{Progress, ProgressSnapshot, SegmentState};
 pub use retry::RetryPolicy;
+pub use store::{FileStore, StateStore};
 
 /// Engine version, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,8 +1,10 @@
 //! The download itself: target selection, segmented (multi-connection)
-//! download with positioned writes, single-stream fallback, retries, saved
-//! state for resume (SPEC §3.1, §3.3).
+//! download with positioned writes and dynamic splitting, single-stream
+//! fallback, retries, slow-connection handling, per-host limits, speed
+//! limits and saved state for resume (SPEC §3).
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::FileExt,
@@ -13,18 +15,20 @@ use std::{
 
 use futures_util::StreamExt;
 use reqwest::{
-    Client, StatusCode, Url,
+    Client, Response, StatusCode, Url,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use tokio::task::JoinSet;
 
 use crate::{
     CancelToken, Error, Result,
-    filename::{self, part_path, state_path},
+    filename::{self, part_path},
+    limit::{HostLimiter, HostSlot, RateLimiter},
     probe::{self, RemoteInfo, parse_content_range},
     progress::{Progress, Segment, SegmentState, plan_segments},
     retry::RetryPolicy,
     state::{STATE_VERSION, SavedState},
+    store::{FileStore, StateStore},
 };
 
 /// Data is buffered per connection up to this size before a positioned write.
@@ -33,6 +37,9 @@ const WRITE_BUF: usize = 256 * 1024;
 /// Flush buffered data at least this often so progress stays live on slow
 /// connections.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Slow connections are only reconnected if this much is left in their range.
+const SLOW_MIN_REMAINING: u64 = 512 * 1024;
 
 /// How often progress is persisted (SPEC §3.3: at least once per second).
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -44,6 +51,12 @@ pub struct EngineConfig {
     pub connect_timeout: Duration,
     /// Maximum time without receiving any data on a connection.
     pub read_timeout: Duration,
+    /// Maximum simultaneous connections to one host, across all downloads.
+    pub max_connections_per_host: usize,
+    /// Global speed limit in bytes/s (0 = unlimited). Adjustable later via
+    /// [`Engine::global_limit`].
+    pub global_rate_limit: u64,
+    pub slow: SlowPolicy,
 }
 
 impl Default for EngineConfig {
@@ -52,6 +65,28 @@ impl Default for EngineConfig {
             user_agent: format!("YDM/{}", crate::VERSION),
             connect_timeout: Duration::from_secs(15),
             read_timeout: Duration::from_secs(30),
+            max_connections_per_host: 16,
+            global_rate_limit: 0,
+            slow: SlowPolicy::default(),
+        }
+    }
+}
+
+/// Slow-connection detection (SPEC §3.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlowPolicy {
+    /// A connection is "slow" when its speed is below this fraction of the
+    /// average of all active connections.
+    pub ratio: f64,
+    /// ... for this many consecutive seconds; then it is reconnected.
+    pub seconds: u32,
+}
+
+impl Default for SlowPolicy {
+    fn default() -> Self {
+        Self {
+            ratio: 0.3,
+            seconds: 5,
         }
     }
 }
@@ -73,13 +108,18 @@ pub struct DownloadRequest {
     pub output: Output,
     /// Parallel connections (1–32, SPEC §3.2). Default 8.
     pub connections: usize,
-    /// Do not create segments smaller than this. Default 1 MiB.
+    /// Initial segments are at least this big. Default 1 MiB.
     pub min_segment: u64,
+    /// An idle connection splits another segment only if more than this is
+    /// left in it. Default 1 MiB.
+    pub min_split: u64,
     /// Extra request headers (Cookie, Referer, User-Agent, ...).
     pub headers: Vec<(String, String)>,
     pub retry: RetryPolicy,
     /// Ignore any saved state and start from scratch.
     pub restart: bool,
+    /// Per-download speed limit; shared so it can be changed while running.
+    pub rate_limit: Option<Arc<RateLimiter>>,
 }
 
 impl DownloadRequest {
@@ -89,9 +129,11 @@ impl DownloadRequest {
             output,
             connections: 8,
             min_segment: 1 << 20,
+            min_split: 1 << 20,
             headers: Vec::new(),
             retry: RetryPolicy::default(),
             restart: false,
+            rate_limit: None,
         }
     }
 }
@@ -109,13 +151,29 @@ pub struct Completed {
     pub connections: usize,
 }
 
-/// The download engine. Cheap to clone; share one per application.
+/// Information reported once the target file is known (before any data
+/// is transferred).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub info: RemoteInfo,
+    pub target: PathBuf,
+    pub resumed_from: u64,
+}
+
+/// The download engine. Cheap to clone; share one per application so that
+/// per-host limits and the global speed limit apply to all downloads.
 #[derive(Debug, Clone)]
 pub struct Engine {
     client: Client,
+    hosts: Arc<HostLimiter>,
+    global: Arc<RateLimiter>,
+    slow: SlowPolicy,
 }
 
 pub const MAX_CONNECTIONS: usize = 32;
+
+/// Callback invoked once the target is known.
+pub type OnStarted = Box<dyn FnOnce(&Started) + Send>;
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Result<Self> {
@@ -128,7 +186,23 @@ impl Engine {
             .read_timeout(config.read_timeout)
             .build()
             .map_err(Error::Network)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            hosts: HostLimiter::new(config.max_connections_per_host),
+            global: RateLimiter::new(config.global_rate_limit),
+            slow: config.slow,
+        })
+    }
+
+    /// The global speed limiter; call `set_rate` on it to change the limit
+    /// immediately for all running downloads.
+    pub fn global_limit(&self) -> &Arc<RateLimiter> {
+        &self.global
+    }
+
+    /// Per-host connection limits.
+    pub fn host_limits(&self) -> &Arc<HostLimiter> {
+        &self.hosts
     }
 
     /// Probe a URL without downloading it.
@@ -165,14 +239,28 @@ impl Engine {
         }
     }
 
-    /// Download (or resume) `req`, reporting into `progress`. Returns
-    /// [`Error::Cancelled`] after `cancel` fires; the state is saved and the
-    /// same request resumes later.
+    /// Download (or resume) `req`, keeping resume state in a `.ydm` file next
+    /// to the target. Returns [`Error::Cancelled`] after `cancel` fires; the
+    /// state is saved and the same request resumes later.
     pub async fn download(
         &self,
         req: DownloadRequest,
         progress: Arc<Progress>,
         cancel: CancelToken,
+    ) -> Result<Completed> {
+        self.download_with(req, progress, cancel, Arc::new(FileStore), None)
+            .await
+    }
+
+    /// Like [`download`](Self::download) with a custom state store and an
+    /// optional callback once the target file is known.
+    pub async fn download_with(
+        &self,
+        req: DownloadRequest,
+        progress: Arc<Progress>,
+        cancel: CancelToken,
+        store: Arc<dyn StateStore>,
+        on_started: Option<OnStarted>,
     ) -> Result<Completed> {
         let url = parse_url(&req.url)?;
         let headers = header_map(&req.headers)?;
@@ -187,12 +275,40 @@ impl Engine {
         );
         progress.set_total(info.size);
 
-        let (target, saved) = resolve_target(&req, &info)?;
+        let (target, saved) = resolve_target(&req, &info, store.as_ref())?;
         tracing::info!(target = %target.display(), resume = saved.is_some(), "target");
 
+        let host = self
+            .hosts
+            .slot(info.final_url.host_str().unwrap_or_default());
+        let mut limiters = vec![self.global.clone()];
+        if let Some(l) = &req.rate_limit {
+            limiters.push(l.clone());
+        }
+        let ctx = Ctx {
+            client: self.client.clone(),
+            url: info.final_url.clone(),
+            headers,
+            retry: req.retry.clone(),
+            progress,
+            cancel,
+            host,
+            limiters,
+            store,
+            slow: self.slow.clone(),
+            min_split: req.min_split.max(64 * 1024),
+        };
+
         if info.size == Some(0) {
+            if let Some(cb) = on_started {
+                cb(&Started {
+                    info: info.clone(),
+                    target: target.clone(),
+                    resumed_from: 0,
+                });
+            }
             File::create(&target)?;
-            remove_if_exists(&state_path(&target))?;
+            ctx.store.clear(&target)?;
             return Ok(Completed {
                 path: target,
                 size: 0,
@@ -202,20 +318,21 @@ impl Engine {
             });
         }
 
-        let ctx = Ctx {
-            client: self.client.clone(),
-            url: info.final_url.clone(),
-            headers,
-            retry: req.retry.clone(),
-            progress,
-            cancel,
-        };
-
         match info.size {
             Some(size) if info.accepts_ranges => {
-                segmented(ctx, &req, &info, size, connections, target, saved).await
+                segmented(
+                    ctx,
+                    &req,
+                    &info,
+                    size,
+                    connections,
+                    target,
+                    saved,
+                    on_started,
+                )
+                .await
             }
-            _ => single_stream(ctx, &info, target, &req.output).await,
+            _ => single_stream(ctx, &info, target, &req.output, on_started).await,
         }
     }
 }
@@ -240,7 +357,7 @@ fn header_map(headers: &[(String, String)]) -> Result<HeaderMap> {
     Ok(map)
 }
 
-fn remove_if_exists(p: &Path) -> Result<()> {
+pub(crate) fn remove_if_exists(p: &Path) -> Result<()> {
     match fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -248,11 +365,11 @@ fn remove_if_exists(p: &Path) -> Result<()> {
     }
 }
 
-fn load_state_lenient(p: &Path) -> Option<SavedState> {
-    match SavedState::load(p) {
+fn load_state_lenient(store: &dyn StateStore, target: &Path) -> Option<SavedState> {
+    match store.load(target) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(error = %e, "ignoring unreadable state file");
+            tracing::warn!(error = %e, "ignoring unreadable saved state");
             None
         }
     }
@@ -262,36 +379,37 @@ fn load_state_lenient(p: &Path) -> Option<SavedState> {
 fn resolve_target(
     req: &DownloadRequest,
     info: &RemoteInfo,
+    store: &dyn StateStore,
 ) -> Result<(PathBuf, Option<SavedState>)> {
     match &req.output {
         Output::File(path) => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 fs::create_dir_all(dir)?;
             }
-            let state = state_path(path);
             if req.restart {
-                remove_if_exists(&state)?;
+                store.clear(path)?;
                 remove_if_exists(&part_path(path))?;
                 return Ok((path.clone(), None));
             }
-            Ok((path.clone(), load_state_lenient(&state)))
+            Ok((path.clone(), load_state_lenient(store, path)))
         }
         Output::Dir(dir) => {
             fs::create_dir_all(dir)?;
             for n in 0..10_000 {
                 let cand = dir.join(filename::numbered(&info.filename, n));
-                let state = state_path(&cand);
-                if let Ok(Some(s)) = SavedState::load(&state) {
+                let saved = store.load(&cand);
+                if let Ok(Some(s)) = &saved {
                     if s.url == req.url {
                         if req.restart {
-                            remove_if_exists(&state)?;
+                            store.clear(&cand)?;
                             remove_if_exists(&part_path(&cand))?;
                             return Ok((cand, None));
                         }
-                        return Ok((cand, Some(s)));
+                        return Ok((cand, saved.ok().flatten()));
                     }
                 }
-                if !cand.exists() && !part_path(&cand).exists() && !state.exists() {
+                let state_free = matches!(saved, Ok(None));
+                if state_free && !cand.exists() && !part_path(&cand).exists() {
                     return Ok((cand, None));
                 }
             }
@@ -311,6 +429,11 @@ struct Ctx {
     retry: RetryPolicy,
     progress: Arc<Progress>,
     cancel: CancelToken,
+    host: Arc<HostSlot>,
+    limiters: Vec<Arc<RateLimiter>>,
+    store: Arc<dyn StateStore>,
+    slow: SlowPolicy,
+    min_split: u64,
 }
 
 /// Check that saved state still describes the remote file.
@@ -335,6 +458,22 @@ fn check_resume(saved: &SavedState, info: &RemoteInfo, size: u64, part: &Path) -
     }
 }
 
+/// Map local I/O errors to clearer messages where we can.
+fn io_context(e: io::Error, what: &Path) -> Error {
+    let msg = match e.kind() {
+        io::ErrorKind::StorageFull => format!("disk full while writing {}", what.display()),
+        io::ErrorKind::PermissionDenied => {
+            format!("no permission to write {}", what.display())
+        }
+        io::ErrorKind::ReadOnlyFilesystem => {
+            format!("read-only file system: {}", what.display())
+        }
+        _ => return Error::Io(e),
+    };
+    Error::Io(io::Error::new(e.kind(), msg))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn segmented(
     ctx: Ctx,
     req: &DownloadRequest,
@@ -343,9 +482,9 @@ async fn segmented(
     connections: usize,
     target: PathBuf,
     saved: Option<SavedState>,
+    on_started: Option<OnStarted>,
 ) -> Result<Completed> {
     let part = part_path(&target);
-    let state_file = state_path(&target);
 
     let resume = match &saved {
         Some(s) => check_resume(s, info, size, &part)?,
@@ -363,16 +502,24 @@ async fn segmented(
     if resume {
         tracing::info!(resumed_from, "resuming");
     }
+    if let Some(cb) = on_started {
+        cb(&Started {
+            info: info.clone(),
+            target: target.clone(),
+            resumed_from,
+        });
+    }
 
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(!resume)
-        .open(&part)?;
+        .open(&part)
+        .map_err(|e| io_context(e, &part))?;
     if !resume {
         // Preallocate: every connection writes at its own offset.
-        file.set_len(size)?;
+        file.set_len(size).map_err(|e| io_context(e, &part))?;
     }
     let file = Arc::new(file);
 
@@ -380,7 +527,7 @@ async fn segmented(
         .iter()
         .map(|s| Arc::new(Segment::new(s.start, s.pos, s.end)))
         .collect();
-    ctx.progress.set_segments(segments.clone());
+    ctx.progress.set_segments(segments);
 
     // Prefer a strong ETag as the If-Range validator, else Last-Modified.
     let validator = etag
@@ -397,39 +544,47 @@ async fn segmented(
         segments: Vec::new(),
     };
     let snapshot_state = {
-        let segments = segments.clone();
+        let progress = ctx.progress.clone();
         let base = base_state.clone();
         move || SavedState {
-            segments: segments.iter().map(|s| s.snapshot()).collect(),
+            segments: progress.snapshot().segments,
             ..base.clone()
         }
     };
-    snapshot_state().save(&state_file)?;
+    ctx.store.save(&target, &snapshot_state())?;
 
     let ctx = Arc::new(ctx);
     let mut set = JoinSet::new();
-    let used = segments.iter().filter(|s| !s.is_done()).count();
-    for seg in segments.iter().filter(|s| !s.is_done()) {
-        let (ctx, seg, file, validator) =
-            (ctx.clone(), seg.clone(), file.clone(), validator.clone());
-        set.spawn(async move { run_segment(&ctx, &seg, &file, validator.as_deref()).await });
+    for _ in 0..connections {
+        let (ctx, file, validator) = (ctx.clone(), file.clone(), validator.clone());
+        set.spawn(async move { worker(&ctx, &file, validator.as_deref()).await });
     }
 
-    // Persist progress periodically.
+    // Persist progress periodically and watch for slow connections.
     let saver = {
-        let file = file.clone();
-        let state_file = state_file.clone();
-        let snapshot_state = snapshot_state.clone();
+        let (ctx, file, target, snapshot_state) = (
+            ctx.clone(),
+            file.clone(),
+            target.clone(),
+            snapshot_state.clone(),
+        );
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(SAVE_INTERVAL);
             tick.tick().await;
+            let mut slow = SlowDetector::default();
             loop {
                 tick.tick().await;
-                let (file, state_file, st) = (file.clone(), state_file.clone(), snapshot_state());
+                slow.tick(&ctx);
+                let (file, target, st, store) = (
+                    file.clone(),
+                    target.clone(),
+                    snapshot_state(),
+                    ctx.store.clone(),
+                );
                 let res = tokio::task::spawn_blocking(move || -> Result<()> {
                     // Data first, then the state that refers to it.
                     file.sync_data()?;
-                    st.save(&state_file)
+                    store.save(&target, &st)
                 })
                 .await;
                 if let Ok(Err(e)) = res {
@@ -440,9 +595,13 @@ async fn segmented(
     };
 
     let mut first_err: Option<Error> = None;
+    let mut used = 0;
     while let Some(res) = set.join_next().await {
         let err = match res {
-            Ok(Ok(())) => continue,
+            Ok(Ok(worked)) => {
+                used += usize::from(worked);
+                continue;
+            }
             Ok(Err(e)) => e,
             Err(e) if e.is_cancelled() => continue,
             Err(e) => Error::State(format!("worker panicked: {e}")),
@@ -463,11 +622,10 @@ async fn segmented(
 
     let finish_state = snapshot_state();
     if let Some(e) = first_err {
-        let f = file.clone();
-        let sf = state_file.clone();
+        let (f, store, t) = (file.clone(), ctx.store.clone(), target.clone());
         tokio::task::spawn_blocking(move || -> Result<()> {
             f.sync_data()?;
-            finish_state.save(&sf)
+            store.save(&t, &finish_state)
         })
         .await
         .map_err(|e| Error::State(e.to_string()))??;
@@ -493,14 +651,75 @@ async fn segmented(
     }
     drop(file);
     let path = finalize(&part, &target, &req.output, &info.filename)?;
-    remove_if_exists(&state_file)?;
+    ctx.store.clear(&target)?;
     Ok(Completed {
         path,
         size,
         resumed_from,
         resumable: true,
-        connections: used,
+        connections: used.max(1),
     })
+}
+
+/// Tracks per-segment speed between saver ticks (1 s apart).
+#[derive(Default)]
+struct SlowDetector {
+    /// segment start → (pos at last tick, consecutive slow ticks)
+    seen: HashMap<u64, (u64, u32)>,
+    /// Best per-connection speed seen recently (decays 10% per tick), so a
+    /// slow connection is still noticed after the fast ones have finished.
+    peak: f64,
+}
+
+impl SlowDetector {
+    fn tick(&mut self, ctx: &Ctx) {
+        let active: Vec<Arc<Segment>> = ctx
+            .progress
+            .segments()
+            .into_iter()
+            .filter(|s| s.is_claimed() && !s.is_done())
+            .collect();
+        let mut deltas = Vec::with_capacity(active.len());
+        for s in &active {
+            let pos = s.pos();
+            let entry = self.seen.entry(s.start).or_insert((pos, 0));
+            deltas.push(pos.saturating_sub(entry.0));
+            entry.0 = pos;
+        }
+        let max = deltas.iter().copied().max().unwrap_or(0) as f64;
+        self.peak = (self.peak * 0.9).max(max);
+        if active.is_empty() {
+            return;
+        }
+        let avg = deltas.iter().sum::<u64>() as f64 / deltas.len() as f64;
+        // Compare against the active average and the recent peak; with a
+        // single connection that has always been slow nothing triggers.
+        let reference = avg.max(self.peak);
+        if reference <= 0.0 {
+            return;
+        }
+        for (s, d) in active.iter().zip(deltas) {
+            let Some(entry) = self.seen.get_mut(&s.start) else {
+                continue;
+            };
+            if (d as f64) < reference * ctx.slow.ratio {
+                entry.1 += 1;
+            } else {
+                entry.1 = 0;
+            }
+            // Not worth reconnecting for the last few hundred KiB.
+            if entry.1 >= ctx.slow.seconds && s.remaining() > SLOW_MIN_REMAINING {
+                tracing::info!(
+                    start = s.start,
+                    speed = d,
+                    avg,
+                    "slow connection, reconnecting"
+                );
+                s.request_restart();
+                entry.1 = 0;
+            }
+        }
+    }
 }
 
 /// Rename `.part` to the final name. In directory mode, if the name was taken
@@ -516,6 +735,19 @@ fn finalize(part: &Path, target: &Path, output: &Output, name: &str) -> Result<P
     }
     fs::rename(part, &dest)?;
     Ok(dest)
+}
+
+/// One connection: keep taking work (own segment, then splits of others)
+/// until nothing is left. Returns whether it downloaded anything.
+async fn worker(ctx: &Ctx, file: &Arc<File>, validator: Option<&str>) -> Result<bool> {
+    let mut worked = false;
+    while let Some(seg) = ctx.progress.claim_work(ctx.min_split) {
+        worked = true;
+        let res = run_segment(ctx, &seg, file, validator).await;
+        seg.release();
+        res?;
+    }
+    Ok(worked)
 }
 
 /// Download one segment to completion, retrying retryable errors.
@@ -538,6 +770,8 @@ async fn run_segment(
         let err = match res {
             Ok(()) => continue,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
+            // Deliberate reconnect of a slow connection: no back-off.
+            Err(Error::SlowConnection) => continue,
             Err(e) => e,
         };
         if seg.pos() > before {
@@ -577,8 +811,27 @@ async fn write_at(file: &Arc<File>, buf: Vec<u8>, offset: u64) -> Result<()> {
     let file = file.clone();
     tokio::task::spawn_blocking(move || file.write_all_at(&buf, offset))
         .await
-        .map_err(|e| Error::State(format!("write task failed: {e}")))??;
+        .map_err(|e| Error::State(format!("write task failed: {e}")))?
+        .map_err(|e| io_context(e, Path::new("the download file")))?;
     Ok(())
+}
+
+fn retry_after(resp: &Response) -> Option<Duration> {
+    resp.headers()
+        .get(header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Apply all speed limits to `n` bytes.
+async fn throttle(ctx: &Ctx, n: usize) {
+    for l in &ctx.limiters {
+        l.acquire(n).await;
+    }
 }
 
 /// One HTTP request for the remaining part of `seg`.
@@ -590,6 +843,10 @@ async fn fetch_range(
     file: &Arc<File>,
     validator: Option<&str>,
 ) -> Result<()> {
+    let _permit = tokio::select! {
+        p = ctx.host.acquire() => p,
+        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+    };
     let pos = seg.pos();
     let end = seg.end();
     if pos >= end {
@@ -604,7 +861,15 @@ async fn fetch_range(
         rb = rb.header(header::IF_RANGE, v);
     }
     let resp = tokio::select! {
-        r = rb.send() => r?,
+        r = rb.send() => match r {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_connect() {
+                    ctx.host.throttle(None);
+                }
+                return Err(e.into());
+            }
+        },
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
 
@@ -625,6 +890,9 @@ async fn fetch_range(
         StatusCode::OK if validator.is_some() => return Err(Error::RemoteChanged),
         StatusCode::OK => return Err(Error::RangeIgnored),
         s => {
+            if s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::SERVICE_UNAVAILABLE {
+                ctx.host.throttle(retry_after(&resp));
+            }
             return Err(Error::Http {
                 status: s.as_u16(),
                 url: resp.url().to_string(),
@@ -665,14 +933,20 @@ async fn fetch_range(
         };
         match next {
             Some(Ok(chunk)) => {
+                throttle(ctx, chunk.len()).await;
                 buf.extend_from_slice(&chunk);
                 let reached_end = write_pos + buf.len() as u64 >= seg.end();
                 if buf.len() >= WRITE_BUF || reached_end || last_flush.elapsed() >= FLUSH_INTERVAL {
                     flush!();
                 }
                 if write_pos >= seg.end() {
-                    // Done (or the range was shortened); drop the rest.
+                    // Done (or the range was shortened by a split).
+                    ctx.host.success();
                     return Ok(());
+                }
+                if seg.take_restart() {
+                    flush!();
+                    return Err(Error::SlowConnection);
                 }
             }
             Some(Err(e)) => {
@@ -682,6 +956,7 @@ async fn fetch_range(
             None => {
                 flush!();
                 return if write_pos >= seg.end() {
+                    ctx.host.success();
                     Ok(())
                 } else {
                     Err(Error::InvalidResponse(format!(
@@ -701,12 +976,20 @@ async fn single_stream(
     info: &RemoteInfo,
     target: PathBuf,
     output: &Output,
+    on_started: Option<OnStarted>,
 ) -> Result<Completed> {
     let part = part_path(&target);
-    remove_if_exists(&state_path(&target))?;
+    ctx.store.clear(&target)?;
+    if let Some(cb) = on_started {
+        cb(&Started {
+            info: info.clone(),
+            target: target.clone(),
+            resumed_from: 0,
+        });
+    }
     let mut attempt = 0u32;
     let written = loop {
-        let file = Arc::new(File::create(&part)?);
+        let file = Arc::new(File::create(&part).map_err(|e| io_context(e, &part))?);
         ctx.progress.set_stream_bytes(0);
         match stream_once(&ctx, &file).await {
             Ok(n) => break n,
@@ -748,13 +1031,21 @@ async fn single_stream(
 }
 
 async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
+    let _permit = tokio::select! {
+        p = ctx.host.acquire() => p,
+        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+    };
     let resp = tokio::select! {
         r = ctx.client.get(ctx.url.clone()).headers(ctx.headers.clone()).send() => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
     if !resp.status().is_success() {
+        let s = resp.status();
+        if s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::SERVICE_UNAVAILABLE {
+            ctx.host.throttle(retry_after(&resp));
+        }
         return Err(Error::Http {
-            status: resp.status().as_u16(),
+            status: s.as_u16(),
             url: resp.url().to_string(),
         });
     }
@@ -771,6 +1062,7 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
         };
         let done = match next {
             Some(Ok(chunk)) => {
+                throttle(ctx, chunk.len()).await;
                 buf.extend_from_slice(&chunk);
                 false
             }
@@ -797,5 +1089,6 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
             )));
         }
     }
+    ctx.host.success();
     Ok(written)
 }

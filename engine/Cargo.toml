@@ -13,6 +13,7 @@ name = "engine"
 [dependencies]
 futures-util.workspace = true
 reqwest = { workspace = true, features = ["default-tls", "stream", "system-proxy"] }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

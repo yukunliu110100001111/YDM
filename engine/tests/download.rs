@@ -45,8 +45,8 @@ async fn multi_connection_download_is_correct() {
     assert_eq!(done.connections, 8);
     assert!(done.resumable);
     assert_eq!(file_sha(&done.path), expected_sha(11, size));
-    // HEAD probe + one GET per segment.
-    assert_eq!(stats(&s, "multi").await, 1 + 8);
+    // HEAD probe + at least one GET per segment (dynamic splitting may add more).
+    assert!(stats(&s, "multi").await > 8);
     // No leftovers.
     assert!(!dir.join("big.bin.part").exists());
     assert!(!dir.join("big.bin.ydm").exists());

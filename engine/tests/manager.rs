@@ -1,0 +1,415 @@
+//! Task/queue manager: persistence, queues, pause/resume, crash recovery,
+//! link refresh.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use engine::{Event, Manager, ManagerConfig, NewTask, TaskId, TaskStatus, manager::Db};
+use testserver::TestServer;
+
+fn cfg() -> ManagerConfig {
+    ManagerConfig {
+        retry: fast_retry(),
+        auto_retry_delay: Duration::from_secs(1),
+        max_auto_retries: 3,
+        min_segment: 64 * 1024,
+        min_split: 128 * 1024,
+        autostart: true,
+    }
+}
+
+async fn wait_status(m: &Manager, id: TaskId, want: TaskStatus) {
+    for _ in 0..400 {
+        if m.task(id).unwrap().unwrap().status == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "task {id} never reached {want}, is {:?}",
+        m.task(id).unwrap().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn tasks_download_and_complete() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-basic");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut events = m.subscribe();
+    let a = m
+        .add(NewTask::new(
+            format!("{}/file?size=1M&seed=40&name=a.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    let mut nt = NewTask::new(format!("{}/file?size=300K&seed=41", s.url()), &dir);
+    nt.file_name = Some("chosen.dat".into());
+    let b = m.add(nt).unwrap();
+    m.wait_idle().await.unwrap();
+    let ta = m.task(a).unwrap().unwrap();
+    let tb = m.task(b).unwrap().unwrap();
+    assert_eq!(ta.status, TaskStatus::Completed);
+    assert_eq!(tb.status, TaskStatus::Completed);
+    assert_eq!(ta.target, Some(dir.join("a.bin")));
+    assert_eq!(tb.target, Some(dir.join("chosen.dat")));
+    assert_eq!(ta.size, Some(1 << 20));
+    assert!(ta.completed_at.is_some());
+    assert_eq!(file_sha(&dir.join("a.bin")), expected_sha(40, 1 << 20));
+    assert_eq!(
+        file_sha(&dir.join("chosen.dat")),
+        expected_sha(41, 300 * 1024)
+    );
+    // Saved segment progress is cleared after completion.
+    assert!(m.saved_segments(a).unwrap().is_empty());
+    // Events were sent.
+    let mut saw_completed = 0;
+    while let Ok(e) = events.try_recv() {
+        if matches!(
+            e,
+            Event::Status {
+                status: TaskStatus::Completed,
+                ..
+            }
+        ) {
+            saw_completed += 1;
+        }
+    }
+    assert_eq!(saw_completed, 2);
+}
+
+#[tokio::test]
+async fn queue_concurrency_limit_and_order() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-queue");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let q = m.create_queue("one-at-a-time", 1).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let mut nt = NewTask::new(
+            format!(
+                "{}/file?size=256K&seed={}&rate=512K&name=q{i}.bin",
+                s.url(),
+                50 + i
+            ),
+            &dir,
+        );
+        nt.queue = q;
+        nt.paused = true;
+        ids.push(m.add(nt).unwrap());
+    }
+    // Reorder: last task first.
+    m.move_task(ids[2], q, 0).unwrap();
+    for id in &ids {
+        m.resume(*id).unwrap();
+    }
+    // Never more than one downloading in this queue, and q2 starts first.
+    let mut first = None;
+    for _ in 0..200 {
+        let downloading: Vec<_> = m
+            .tasks()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.status == TaskStatus::Downloading)
+            .collect();
+        assert!(downloading.len() <= 1);
+        if first.is_none() {
+            first = downloading.first().map(|t| t.id);
+        }
+        if m.tasks()
+            .unwrap()
+            .iter()
+            .all(|t| t.status == TaskStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(first, Some(ids[2]));
+    m.wait_idle().await.unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(m.task(*id).unwrap().unwrap().status, TaskStatus::Completed);
+        assert_eq!(
+            file_sha(&dir.join(format!("q{i}.bin"))),
+            expected_sha(50 + i as u64, 256 * 1024)
+        );
+    }
+}
+
+#[tokio::test]
+async fn pause_and_resume_keep_progress() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-pause");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 2 * 1024 * 1024;
+    let mut nt = NewTask::new(
+        format!("{}/file?size={size}&seed=60&rate=256K&name=p.bin", s.url()),
+        &dir,
+    );
+    nt.connections = 4;
+    let id = m.add(nt).unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(m.progress(id).unwrap().downloaded > 0);
+    m.pause(id).await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Paused);
+    assert!(t.downloaded > 0 && t.downloaded < size, "{}", t.downloaded);
+    assert!(!m.saved_segments(id).unwrap().is_empty());
+    assert!(m.progress(id).is_none());
+    // Change the URL's rate by refreshing to an unthrottled URL for the same file.
+    m.refresh_url(
+        id,
+        &format!("{}/file?size={size}&seed=60&name=p.bin", s.url()),
+    )
+    .await
+    .unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Completed);
+    assert_eq!(file_sha(&dir.join("p.bin")), expected_sha(60, size));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_recovery_resumes_from_database() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-crash");
+    let db_path = dir.join("ydm.db");
+    let size = 2 * 1024 * 1024;
+    let url = format!("{}/file?size={size}&seed=61&rate=128K&name=c.bin", s.url());
+
+    // First "process": run in a separate runtime and kill it mid-download
+    // without any shutdown (simulates a crash / force quit).
+    let id = {
+        let db_path = db_path.clone();
+        let dir = dir.clone();
+        let url = url.clone();
+        tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let id = rt.block_on(async {
+                let m = Manager::open(&db_path, engine(), cfg()).unwrap();
+                let mut nt = NewTask::new(url, &dir);
+                nt.connections = 4;
+                let id = m.add(nt).unwrap();
+                // Wait until some progress is in the database.
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if m.task(id).unwrap().unwrap().downloaded > 0 {
+                        break;
+                    }
+                }
+                id
+            });
+            rt.shutdown_background(); // abrupt: tasks are dropped mid-flight
+            id
+        })
+        .await
+        .unwrap()
+    };
+
+    let before = {
+        let db = Db::open(&db_path).unwrap();
+        let t = db.task(id).unwrap().unwrap();
+        assert_eq!(
+            t.status,
+            TaskStatus::Downloading,
+            "left as downloading by the crash"
+        );
+        assert!(t.downloaded > 0 && t.downloaded < size, "{t:?}");
+        t.downloaded
+    };
+
+    // Second "process": reopening recovers and finishes the task.
+    let m = Manager::open(&db_path, engine(), cfg()).unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{t:?}");
+    assert!(before > 0);
+    assert_eq!(file_sha(&dir.join("c.bin")), expected_sha(61, size));
+}
+
+#[tokio::test]
+async fn expired_link_needs_refresh_then_continues() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-refresh");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 1024 * 1024;
+    // HEAD + first segment requests succeed partly: every response is cut
+    // after 100 KiB, and from request 4 on the link returns 403.
+    let expired = format!(
+        "{}/file?size={size}&seed=62&name=r.bin&drop=100K&key=exp&fail_after=3&fail=1000&fail_status=403",
+        s.url()
+    );
+    let mut nt = NewTask::new(expired, &dir);
+    nt.connections = 2;
+    let id = m.add(nt).unwrap();
+    wait_status(&m, id, TaskStatus::NeedsRefresh).await;
+    let t = m.task(id).unwrap().unwrap();
+    assert!(t.error.unwrap().contains("403"));
+    assert!(t.downloaded > 0, "kept partial data");
+
+    // Fresh link for the same file.
+    m.refresh_url(id, &format!("{}/file?size={size}&seed=62", s.url()))
+        .await
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed);
+    assert_eq!(t.target, Some(dir.join("r.bin")));
+    assert_eq!(file_sha(&dir.join("r.bin")), expected_sha(62, size));
+}
+
+#[tokio::test]
+async fn refresh_to_different_file_is_rejected() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-refresh-bad");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 1024 * 1024;
+    let mut nt = NewTask::new(
+        format!("{}/file?size={size}&seed=63&rate=256K&name=x.bin", s.url()),
+        &dir,
+    );
+    nt.connections = 2;
+    let id = m.add(nt).unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    m.pause(id).await.unwrap();
+    // A different file (other seed → other ETag) at the "new" link.
+    m.refresh_url(id, &format!("{}/file?size={size}&seed=64", s.url()))
+        .await
+        .unwrap();
+    wait_status(&m, id, TaskStatus::Failed).await;
+    let t = m.task(id).unwrap().unwrap();
+    assert!(t.error.unwrap().contains("changed"));
+}
+
+#[tokio::test]
+async fn temporary_failures_are_retried_automatically() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-autoretry");
+    let mut c = cfg();
+    c.retry.max_retries = 0; // fail the run on the first error
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), c).unwrap();
+    // First 2 requests 503 → first run fails; automatic retry 1 s later works.
+    let id = m
+        .add(NewTask::new(
+            format!(
+                "{}/file?size=100K&seed=65&name=ar.bin&key=ar&fail=2",
+                s.url()
+            ),
+            &dir,
+        ))
+        .unwrap();
+    wait_status(&m, id, TaskStatus::Failed).await;
+    m.wait_idle().await.unwrap();
+    assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Completed);
+    assert_eq!(file_sha(&dir.join("ar.bin")), expected_sha(65, 100 * 1024));
+}
+
+#[tokio::test]
+async fn permanent_failure_is_not_retried() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-404");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let id = m
+        .add(NewTask::new(format!("{}/missing", s.url()), &dir))
+        .unwrap();
+    wait_status(&m, id, TaskStatus::Failed).await;
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Failed);
+    assert!(t.error.unwrap().contains("404"));
+}
+
+#[tokio::test]
+async fn remove_running_task_deletes_partial_data() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-remove");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let id = m
+        .add(NewTask::new(
+            format!("{}/file?size=2M&seed=66&rate=256K&name=rm.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(dir.join("rm.bin.part").exists());
+    m.remove(id, false).await.unwrap();
+    assert!(m.task(id).unwrap().is_none());
+    assert!(!dir.join("rm.bin.part").exists());
+}
+
+#[tokio::test]
+async fn remove_completed_task_optionally_deletes_file() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-remove-done");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let a = m
+        .add(NewTask::new(
+            format!("{}/file?size=10K&name=keep.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    let b = m
+        .add(NewTask::new(
+            format!("{}/file?size=10K&name=del.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    m.remove(a, false).await.unwrap();
+    m.remove(b, true).await.unwrap();
+    assert!(dir.join("keep.bin").exists());
+    assert!(!dir.join("del.bin").exists());
+    assert!(m.tasks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn task_speed_limit_changes_live() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-rate");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut nt = NewTask::new(
+        format!("{}/file?size=2M&seed=67&name=rl.bin", s.url()),
+        &dir,
+    );
+    nt.paused = true;
+    let id = m.add(nt).unwrap();
+    m.set_task_rate_limit(id, 128 * 1024).unwrap();
+    m.resume(id).unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let slow = m.progress(id).map(|p| p.downloaded).unwrap_or(0);
+    assert!(slow < 512 * 1024, "limit not applied: {slow}");
+    m.set_task_rate_limit(id, 0).unwrap();
+    let started = std::time::Instant::now();
+    m.wait_idle().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(file_sha(&dir.join("rl.bin")), expected_sha(67, 2 << 20));
+}
+
+#[tokio::test]
+async fn shutdown_keeps_tasks_queued_for_next_start() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-shutdown");
+    let db_path = dir.join("ydm.db");
+    let size = 2 * 1024 * 1024;
+    let m = Manager::open(&db_path, engine(), cfg()).unwrap();
+    let id = m
+        .add(NewTask::new(
+            format!("{}/file?size={size}&seed=68&rate=128K&name=sd.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    m.shutdown().await;
+    assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Queued);
+    drop(m);
+    let m2 = Manager::open(&db_path, engine(), cfg()).unwrap();
+    m2.wait_idle().await.unwrap();
+    assert_eq!(m2.task(id).unwrap().unwrap().status, TaskStatus::Completed);
+    assert_eq!(file_sha(&dir.join("sd.bin")), expected_sha(68, size));
+}

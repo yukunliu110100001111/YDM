@@ -17,12 +17,17 @@
 //! | `fail`     | the first N requests for `key` get `fail_status`          | `0`     |
 //! | `fail_status` | status code used by `fail`                             | `503`   |
 //! | `fail_after` | let this many requests for `key` through before `fail` starts | `0` |
+//! | `slow_first` | the first N requests for `key` are limited to `slow_rate` | `0`    |
+//! | `slow_rate`  | rate for `slow_first` requests                         | `16K`   |
+//! | `retry_after` | `Retry-After` seconds sent with `fail` responses       | none    |
 //! | `head`     | `0` answers HEAD with 405 (tests the GET probe fallback)  | `1`     |
 //!
 //! `If-Range` is honoured: a Range is served only if the validator matches
 //! the current ETag or Last-Modified, otherwise the full body is sent (200).
 //!
-//! `/stats?key=K` returns the number of `/file` requests seen for `key`.
+//! `/stats?key=K` returns the number of `/file` requests seen for `key`;
+//! `/stats/concurrent?key=K` returns the highest number of bodies that were
+//! being streamed at the same time for `key`.
 //!
 //! `/redirect/{n}/{rest}` answers `302` to `/redirect/{n-1}/{rest}`, and
 //! `/redirect/0/{rest}` redirects to `/{rest}`; the query string is kept.
@@ -89,6 +94,9 @@ pub struct FileOptions {
     pub fail: u32,
     pub fail_status: u16,
     pub fail_after: u32,
+    pub slow_first: u32,
+    pub slow_rate: u64,
+    pub retry_after: Option<u32>,
     pub head: bool,
 }
 
@@ -108,6 +116,9 @@ impl Default for FileOptions {
             fail: 0,
             fail_status: 503,
             fail_after: 0,
+            slow_first: 0,
+            slow_rate: 16 * 1024,
+            retry_after: None,
             head: true,
         }
     }
@@ -148,6 +159,15 @@ impl FileOptions {
         }
         if let Some(v) = q.get("fail_after") {
             o.fail_after = v.parse().map_err(|_| format!("bad fail_after: {v}"))?;
+        }
+        if let Some(v) = q.get("slow_first") {
+            o.slow_first = v.parse().map_err(|_| format!("bad slow_first: {v}"))?;
+        }
+        if let Some(v) = q.get("slow_rate") {
+            o.slow_rate = parse_size(v).ok_or(format!("bad slow_rate: {v}"))?;
+        }
+        if let Some(v) = q.get("retry_after") {
+            o.retry_after = Some(v.parse().map_err(|_| format!("bad retry_after: {v}"))?);
         }
         o.head = flag("head", o.head)?;
         o.name = q.get("name").cloned();
@@ -215,28 +235,40 @@ fn parse_range(value: &str, size: u64) -> RangeReq {
 }
 
 /// Stream bytes `start..start+len` of file `seed`, paced to `rate` bytes/s.
-fn body_stream(seed: u64, start: u64, len: u64, rate: u64, drop_after: Option<u64>) -> Body {
+fn body_stream(
+    seed: u64,
+    start: u64,
+    len: u64,
+    rate: u64,
+    drop_after: Option<u64>,
+    guard: Option<ActiveGuard>,
+) -> Body {
     let began = Instant::now();
-    let stream = futures_util::stream::unfold(0u64, move |sent| async move {
-        if sent >= len {
-            return None;
-        }
-        let mut n = (len - sent).min(CHUNK as u64) as usize;
-        if let Some(limit) = drop_after {
-            if sent >= limit {
-                // Let hyper flush what was sent, then abort the connection.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                return Some((Err(std::io::Error::other("injected disconnect")), u64::MAX));
+    let guard = Arc::new(guard);
+    let stream = futures_util::stream::unfold(0u64, move |sent| {
+        // Keep the concurrency guard alive as long as the body is streaming.
+        let _g = guard.clone();
+        async move {
+            if sent >= len {
+                return None;
             }
-            n = n.min((limit - sent) as usize);
+            let mut n = (len - sent).min(CHUNK as u64) as usize;
+            if let Some(limit) = drop_after {
+                if sent >= limit {
+                    // Let hyper flush what was sent, then abort the connection.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return Some((Err(std::io::Error::other("injected disconnect")), u64::MAX));
+                }
+                n = n.min((limit - sent) as usize);
+            }
+            if rate > 0 {
+                // Wait until sending this chunk keeps us at or under `rate`.
+                let due = began + Duration::from_secs_f64((sent + n as u64) as f64 / rate as f64);
+                tokio::time::sleep_until(due).await;
+            }
+            let chunk = Bytes::from(content::bytes(seed, start + sent, n));
+            Some((Ok::<_, std::io::Error>(chunk), sent + n as u64))
         }
-        if rate > 0 {
-            // Wait until sending this chunk keeps us at or under `rate`.
-            let due = began + Duration::from_secs_f64((sent + n as u64) as f64 / rate as f64);
-            tokio::time::sleep_until(due).await;
-        }
-        let chunk = Bytes::from(content::bytes(seed, start + sent, n));
-        Some((Ok::<_, std::io::Error>(chunk), sent + n as u64))
     });
     Body::from_stream(stream)
 }
@@ -245,10 +277,45 @@ fn bad_request(msg: String) -> Response {
     (StatusCode::BAD_REQUEST, msg).into_response()
 }
 
-/// Shared server state: per-key request counters.
+/// Shared server state: per-key request counters and concurrency gauges.
 #[derive(Clone, Default)]
 struct AppState {
     counters: Arc<Mutex<HashMap<String, u32>>>,
+    /// key → (currently streaming, max seen)
+    concurrent: Arc<Mutex<HashMap<String, (u32, u32)>>>,
+}
+
+/// Counts a streaming body for `/stats/concurrent`; decrements on drop.
+struct ActiveGuard {
+    state: AppState,
+    key: String,
+}
+
+impl ActiveGuard {
+    fn new(state: &AppState, key: &str) -> Self {
+        let mut map = state.concurrent.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.entry(key.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.max(e.0);
+        drop(map);
+        Self {
+            state: state.clone(),
+            key: key.to_string(),
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .state
+            .concurrent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&self.key) {
+            e.0 = e.0.saturating_sub(1);
+        }
+    }
 }
 
 impl AppState {
@@ -287,12 +354,20 @@ async fn file_handler(
     };
     let size = opts.size;
 
+    let mut rate = opts.rate;
     if let Some(key) = &opts.key {
         let n = state.hit(key);
         if n > opts.fail_after && n <= opts.fail_after + opts.fail {
             let status =
                 StatusCode::from_u16(opts.fail_status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return (status, "injected failure").into_response();
+            let mut h = HeaderMap::new();
+            if let Some(ra) = opts.retry_after {
+                h.insert(header::RETRY_AFTER, HeaderValue::from(ra));
+            }
+            return (status, h, "injected failure").into_response();
+        }
+        if n <= opts.slow_first && method != Method::HEAD {
+            rate = opts.slow_rate;
         }
     }
     if method == Method::HEAD && !opts.head {
@@ -365,7 +440,8 @@ async fn file_handler(
             Body::from_stream(futures_util::stream::empty::<Result<Bytes, std::io::Error>>())
         }
     } else {
-        body_stream(opts.seed, start, len, opts.rate, opts.drop_after)
+        let guard = opts.key.as_deref().map(|k| ActiveGuard::new(&state, k));
+        body_stream(opts.seed, start, len, rate, opts.drop_after, guard)
     };
     (status, resp_headers, body).into_response()
 }
@@ -391,9 +467,22 @@ async fn stats_handler(
     q.get("key").map(|k| state.get(k)).unwrap_or(0).to_string()
 }
 
+async fn concurrent_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> String {
+    let map = state.concurrent.lock().unwrap_or_else(|e| e.into_inner());
+    q.get("key")
+        .and_then(|k| map.get(k))
+        .map(|e| e.1)
+        .unwrap_or(0)
+        .to_string()
+}
+
 pub fn router() -> Router {
     Router::new()
         .route("/stats", get(stats_handler))
+        .route("/stats/concurrent", get(concurrent_handler))
         .route("/file", get(file_handler).head(file_handler))
         .route(
             "/redirect/{n}/{*rest}",

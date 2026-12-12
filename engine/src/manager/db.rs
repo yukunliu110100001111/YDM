@@ -1,0 +1,466 @@
+//! SQLite persistence for tasks, queues and per-segment progress
+//! (SPEC §3.3: progress is written about once per second, not per chunk).
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::{QueueId, QueueInfo, TaskId, TaskInfo, TaskStatus};
+use crate::{
+    Error, Result,
+    progress::SegmentState,
+    state::{STATE_VERSION, SavedState},
+    store::StateStore,
+};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS queues (
+    id             INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE,
+    max_concurrent INTEGER NOT NULL DEFAULT 3
+);
+INSERT OR IGNORE INTO queues (id, name, max_concurrent) VALUES (1, 'main', 3);
+CREATE TABLE IF NOT EXISTS tasks (
+    id            INTEGER PRIMARY KEY,
+    url           TEXT NOT NULL,
+    dir           TEXT NOT NULL,
+    file_name     TEXT,
+    target        TEXT,
+    queue_id      INTEGER NOT NULL REFERENCES queues(id),
+    position      REAL NOT NULL,
+    status        TEXT NOT NULL,
+    connections   INTEGER NOT NULL,
+    headers       TEXT NOT NULL DEFAULT '[]',
+    rate_limit    INTEGER NOT NULL DEFAULT 0,
+    size          INTEGER,
+    downloaded    INTEGER NOT NULL DEFAULT 0,
+    resumable     INTEGER,
+    state_url     TEXT,
+    etag          TEXT,
+    last_modified TEXT,
+    error         TEXT,
+    retry_at      INTEGER,
+    auto_retries  INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL,
+    completed_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (queue_id, position);
+CREATE TABLE IF NOT EXISTS segments (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    start   INTEGER NOT NULL,
+    pos     INTEGER NOT NULL,
+    end     INTEGER NOT NULL,
+    PRIMARY KEY (task_id, start)
+);
+"#;
+
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn db_err(e: rusqlite::Error) -> Error {
+    Error::State(format!("database: {e}"))
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        db_err(e)
+    }
+}
+
+/// Fields for a new task row.
+pub(crate) struct NewRow<'a> {
+    pub url: &'a str,
+    pub dir: &'a Path,
+    pub file_name: Option<&'a str>,
+    pub queue: QueueId,
+    pub status: TaskStatus,
+    pub connections: usize,
+    pub headers: &'a [(String, String)],
+}
+
+/// Thread-safe handle to the database.
+#[derive(Debug)]
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Arc<Self>> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Arc<Self>> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Arc<Self>> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')",
+            [],
+        )?;
+        Ok(Arc::new(Self {
+            conn: Mutex::new(conn),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ---- queues ----------------------------------------------------------
+
+    pub fn create_queue(&self, name: &str, max_concurrent: usize) -> Result<QueueId> {
+        let c = self.lock();
+        c.execute(
+            "INSERT INTO queues (name, max_concurrent) VALUES (?1, ?2)",
+            params![name, max_concurrent as i64],
+        )?;
+        Ok(QueueId(c.last_insert_rowid()))
+    }
+
+    pub fn set_queue_limit(&self, id: QueueId, max_concurrent: usize) -> Result<()> {
+        self.lock().execute(
+            "UPDATE queues SET max_concurrent = ?2 WHERE id = ?1",
+            params![id.0, max_concurrent.max(1) as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn queues(&self) -> Result<Vec<QueueInfo>> {
+        let c = self.lock();
+        let mut st = c.prepare("SELECT id, name, max_concurrent FROM queues ORDER BY id")?;
+        let rows = st.query_map([], |r| {
+            Ok(QueueInfo {
+                id: QueueId(r.get(0)?),
+                name: r.get(1)?,
+                max_concurrent: r.get::<_, i64>(2)? as usize,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    pub fn queue_exists(&self, id: QueueId) -> Result<bool> {
+        Ok(self
+            .lock()
+            .query_row("SELECT 1 FROM queues WHERE id = ?1", [id.0], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    // ---- tasks -----------------------------------------------------------
+
+    pub(crate) fn insert_task(&self, t: &NewRow<'_>) -> Result<TaskId> {
+        let headers = serde_json::to_string(t.headers).map_err(|e| Error::State(e.to_string()))?;
+        let c = self.lock();
+        let pos: f64 = c.query_row(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE queue_id = ?1",
+            [t.queue.0],
+            |r| r.get(0),
+        )?;
+        c.execute(
+            "INSERT INTO tasks (url, dir, file_name, queue_id, position, status, connections,
+                                headers, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                t.url,
+                t.dir.to_string_lossy(),
+                t.file_name,
+                t.queue.0,
+                pos,
+                t.status.as_str(),
+                t.connections as i64,
+                headers,
+                now()
+            ],
+        )?;
+        Ok(TaskId(c.last_insert_rowid()))
+    }
+
+    fn row_to_task(r: &Row<'_>) -> rusqlite::Result<TaskInfo> {
+        let headers: String = r.get("headers")?;
+        let status: String = r.get("status")?;
+        Ok(TaskInfo {
+            id: TaskId(r.get("id")?),
+            url: r.get("url")?,
+            dir: PathBuf::from(r.get::<_, String>("dir")?),
+            file_name: r.get("file_name")?,
+            target: r.get::<_, Option<String>>("target")?.map(PathBuf::from),
+            queue: QueueId(r.get("queue_id")?),
+            position: r.get("position")?,
+            status: TaskStatus::parse(&status).unwrap_or(TaskStatus::Failed),
+            connections: r.get::<_, i64>("connections")? as usize,
+            headers: serde_json::from_str(&headers).unwrap_or_default(),
+            rate_limit: r.get::<_, i64>("rate_limit")? as u64,
+            size: r.get::<_, Option<i64>>("size")?.map(|v| v as u64),
+            downloaded: r.get::<_, i64>("downloaded")? as u64,
+            resumable: r.get::<_, Option<bool>>("resumable")?,
+            error: r.get("error")?,
+            created_at: r.get("created_at")?,
+            completed_at: r.get("completed_at")?,
+        })
+    }
+
+    pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                [id.0],
+                Self::row_to_task,
+            )
+            .optional()?)
+    }
+
+    pub fn tasks(&self) -> Result<Vec<TaskInfo>> {
+        let c = self.lock();
+        let mut st = c.prepare("SELECT * FROM tasks ORDER BY queue_id, position")?;
+        let rows = st.query_map([], Self::row_to_task)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    /// Queued tasks of a queue in order.
+    pub fn queued(&self, queue: QueueId) -> Result<Vec<TaskId>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id FROM tasks WHERE queue_id = ?1 AND status = 'queued' ORDER BY position",
+        )?;
+        let rows = st.query_map([queue.0], |r| Ok(TaskId(r.get(0)?)))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    pub fn set_status(&self, id: TaskId, status: TaskStatus, error: Option<&str>) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET status = ?2, error = ?3 WHERE id = ?1",
+            params![id.0, status.as_str(), error],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_retry(&self, id: TaskId, retry_at: Option<i64>, auto_retries: u32) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET retry_at = ?2, auto_retries = ?3 WHERE id = ?1",
+            params![id.0, retry_at, auto_retries],
+        )?;
+        Ok(())
+    }
+
+    pub fn auto_retries(&self, id: TaskId) -> Result<u32> {
+        Ok(self.lock().query_row(
+            "SELECT auto_retries FROM tasks WHERE id = ?1",
+            [id.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Failed tasks whose automatic retry time has come.
+    pub fn due_retries(&self, now: i64) -> Result<Vec<TaskId>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id FROM tasks WHERE status = 'failed' AND retry_at IS NOT NULL AND retry_at <= ?1",
+        )?;
+        let rows = st.query_map([now], |r| Ok(TaskId(r.get(0)?)))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    pub fn set_started(
+        &self,
+        id: TaskId,
+        target: &Path,
+        size: Option<u64>,
+        resumable: bool,
+    ) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET target = ?2, size = ?3, resumable = ?4 WHERE id = ?1",
+            params![
+                id.0,
+                target.to_string_lossy(),
+                size.map(|s| s as i64),
+                resumable
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_completed(&self, id: TaskId, path: &Path, size: u64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET status = 'completed', target = ?2, size = ?3, downloaded = ?3,
+                    error = NULL, retry_at = NULL, auto_retries = 0, completed_at = ?4
+             WHERE id = ?1",
+            params![id.0, path.to_string_lossy(), size as i64, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_url(&self, id: TaskId, url: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET url = ?2 WHERE id = ?1",
+            params![id.0, url],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_rate_limit(&self, id: TaskId, bps: u64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET rate_limit = ?2 WHERE id = ?1",
+            params![id.0, bps as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_position(&self, id: TaskId, queue: QueueId, position: f64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET queue_id = ?2, position = ?3 WHERE id = ?1",
+            params![id.0, queue.0, position],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_task(&self, id: TaskId) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM tasks WHERE id = ?1", [id.0])?;
+        Ok(())
+    }
+
+    /// Crash recovery: tasks left `downloading` by a crashed process go back
+    /// to the queue. Returns how many were recovered.
+    pub fn recover(&self) -> Result<usize> {
+        Ok(self.lock().execute(
+            "UPDATE tasks SET status = 'queued' WHERE status = 'downloading'",
+            [],
+        )?)
+    }
+
+    // ---- resume state ----------------------------------------------------
+
+    fn load_state(&self, id: TaskId) -> Result<Option<SavedState>> {
+        let c = self.lock();
+        let head = c
+            .query_row(
+                "SELECT state_url, size, etag, last_modified FROM tasks WHERE id = ?1",
+                [id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((Some(url), Some(size), etag, last_modified)) = head else {
+            return Ok(None);
+        };
+        let mut st =
+            c.prepare("SELECT start, pos, end FROM segments WHERE task_id = ?1 ORDER BY start")?;
+        let segments = st
+            .query_map([id.0], |r| {
+                Ok(SegmentState {
+                    start: r.get::<_, i64>(0)? as u64,
+                    pos: r.get::<_, i64>(1)? as u64,
+                    end: r.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SavedState {
+            version: STATE_VERSION,
+            url,
+            size: size as u64,
+            etag,
+            last_modified,
+            segments,
+        }))
+    }
+
+    fn save_state(&self, id: TaskId, target: &Path, s: &SavedState) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET target = ?2, state_url = ?3, size = ?4, etag = ?5,
+                    last_modified = ?6, downloaded = ?7, resumable = 1
+             WHERE id = ?1",
+            params![
+                id.0,
+                target.to_string_lossy(),
+                s.url,
+                s.size as i64,
+                s.etag,
+                s.last_modified,
+                s.downloaded() as i64
+            ],
+        )?;
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO segments (task_id, start, pos, end) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for seg in &s.segments {
+                ins.execute(params![
+                    id.0,
+                    seg.start as i64,
+                    seg.pos as i64,
+                    seg.end as i64
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_state(&self, id: TaskId) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
+        tx.execute(
+            "UPDATE tasks SET state_url = NULL, etag = NULL, last_modified = NULL WHERE id = ?1",
+            [id.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn segments(&self, id: TaskId) -> Result<Vec<SegmentState>> {
+        Ok(self.load_state(id)?.map(|s| s.segments).unwrap_or_default())
+    }
+}
+
+/// [`StateStore`] for one task, backed by the database.
+pub(crate) struct TaskStore {
+    pub db: Arc<Db>,
+    pub id: TaskId,
+}
+
+impl StateStore for TaskStore {
+    fn load(&self, _target: &Path) -> Result<Option<SavedState>> {
+        self.db.load_state(self.id)
+    }
+
+    fn save(&self, target: &Path, state: &SavedState) -> Result<()> {
+        self.db.save_state(self.id, target, state)
+    }
+
+    fn clear(&self, _target: &Path) -> Result<()> {
+        self.db.clear_state(self.id)
+    }
+}

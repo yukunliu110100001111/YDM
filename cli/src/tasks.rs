@@ -1,0 +1,246 @@
+//! `ydm task ...`: drive the persistent task manager (SQLite) from the
+//! command line. There is no daemon yet (the desktop app will be it), so
+//! downloads only progress while `ydm task run` is running.
+
+use std::{path::PathBuf, process::ExitCode, time::Duration};
+
+use clap::Subcommand;
+use engine::{Engine, EngineConfig, Manager, ManagerConfig, NewTask, QueueId, TaskId, TaskStatus};
+
+use crate::format::bytes;
+
+#[derive(Debug, clap::Args)]
+pub struct TaskArgs {
+    /// Database file (default: $YDM_DB, else the per-user data directory).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: TaskCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCmd {
+    /// Add a download task.
+    Add {
+        url: String,
+        #[arg(short = 'd', long, default_value = ".")]
+        dir: PathBuf,
+        /// File name (default: from the server).
+        #[arg(short = 'o', long)]
+        name: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 8,
+              value_parser = clap::value_parser!(u16).range(1..=32))]
+        connections: u16,
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        queue: i64,
+        /// Add without starting.
+        #[arg(long)]
+        paused: bool,
+    },
+    /// List tasks.
+    List,
+    /// Run queued tasks until there is nothing left to do (Ctrl-C stops and
+    /// keeps them queued).
+    Run,
+    Pause {
+        id: i64,
+    },
+    Resume {
+        id: i64,
+    },
+    /// Remove a task (partial data is deleted).
+    Remove {
+        id: i64,
+        /// Also delete the finished file.
+        #[arg(long)]
+        delete_file: bool,
+    },
+    /// Continue an expired download from a new URL.
+    Refresh {
+        id: i64,
+        url: String,
+    },
+    /// Set a task's speed limit in bytes/s (0 = none), e.g. 512K, 2M.
+    Limit {
+        id: i64,
+        rate: String,
+    },
+    /// List queues.
+    Queues,
+    /// Create a queue.
+    QueueAdd {
+        name: String,
+        #[arg(default_value_t = 3)]
+        max_concurrent: usize,
+    },
+}
+
+fn default_db() -> PathBuf {
+    if let Some(p) = std::env::var_os("YDM_DB") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/YDM/ydm.db")
+    } else {
+        home.join(".local/share/YDM/ydm.db")
+    }
+}
+
+fn parse_rate(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last()? {
+        'k' | 'K' => (&s[..s.len() - 1], 1024),
+        'm' | 'M' => (&s[..s.len() - 1], 1024 * 1024),
+        _ => (s, 1),
+    };
+    num.parse::<u64>().ok().map(|n| n * mult)
+}
+
+pub async fn run(args: TaskArgs) -> ExitCode {
+    match run_inner(args).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
+    let db = args.db.unwrap_or_else(default_db);
+    let engine = Engine::new(EngineConfig::default())?;
+    // `run` is the only command that downloads.
+    let cfg = ManagerConfig {
+        autostart: matches!(args.cmd, TaskCmd::Run),
+        ..ManagerConfig::default()
+    };
+    let m = Manager::open(&db, engine, cfg)?;
+    match args.cmd {
+        TaskCmd::Add {
+            url,
+            dir,
+            name,
+            connections,
+            headers,
+            queue,
+            paused,
+        } => {
+            let headers = crate::parse_headers(&headers).map_err(engine::Error::InvalidHeader)?;
+            let dir = std::path::absolute(&dir)?;
+            let mut nt = NewTask::new(url, dir);
+            nt.file_name = name;
+            nt.connections = connections as usize;
+            nt.headers = headers;
+            nt.queue = QueueId(queue);
+            nt.paused = paused;
+            let id = m.add(nt)?;
+            println!("added task {id}");
+        }
+        TaskCmd::List => {
+            let tasks = m.tasks()?;
+            if tasks.is_empty() {
+                println!("no tasks");
+            }
+            for t in tasks {
+                let name = t
+                    .target
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .or(t.file_name.clone())
+                    .unwrap_or_else(|| t.url.clone());
+                let size = t.size.map(bytes).unwrap_or_else(|| "?".into());
+                let pct = t
+                    .size
+                    .filter(|s| *s > 0)
+                    .map(|s| format!("{:5.1}%", t.downloaded as f64 * 100.0 / s as f64))
+                    .unwrap_or_else(|| "     ".into());
+                println!(
+                    "{:>4}  q{:<2} {:<13} {pct} {:>10}  {name}{}",
+                    t.id,
+                    t.queue,
+                    t.status,
+                    size,
+                    t.error.map(|e| format!("  ({e})")).unwrap_or_default()
+                );
+            }
+        }
+        TaskCmd::Run => {
+            {
+                let m = m.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        eprintln!("\nstopping, progress saved");
+                        m.shutdown().await;
+                        std::process::exit(130);
+                    }
+                });
+            }
+            let reporter = {
+                let m = m.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let Ok(tasks) = m.tasks() else { continue };
+                        for t in tasks.iter().filter(|t| t.status == TaskStatus::Downloading) {
+                            if let Some(p) = m.progress(t.id) {
+                                let total = p.total.map(bytes).unwrap_or_else(|| "?".into());
+                                eprintln!(
+                                    "task {}: {} / {total} ({} conn)",
+                                    t.id,
+                                    bytes(p.downloaded),
+                                    p.active_connections
+                                );
+                            }
+                        }
+                    }
+                })
+            };
+            m.wait_idle().await?;
+            reporter.abort();
+            for t in m.tasks()? {
+                println!("{:>4}  {}", t.id, t.status);
+            }
+        }
+        TaskCmd::Pause { id } => m.pause(TaskId(id)).await?,
+        TaskCmd::Resume { id } => m.resume(TaskId(id))?,
+        TaskCmd::Remove { id, delete_file } => m.remove(TaskId(id), delete_file).await?,
+        TaskCmd::Refresh { id, url } => m.refresh_url(TaskId(id), &url).await?,
+        TaskCmd::Limit { id, rate } => {
+            let bps = parse_rate(&rate)
+                .ok_or_else(|| engine::Error::State(format!("bad rate: {rate}")))?;
+            m.set_task_rate_limit(TaskId(id), bps)?;
+        }
+        TaskCmd::Queues => {
+            for q in m.queues()? {
+                println!("{:>3}  {:<20} max {}", q.id, q.name, q.max_concurrent);
+            }
+        }
+        TaskCmd::QueueAdd {
+            name,
+            max_concurrent,
+        } => {
+            let id = m.create_queue(&name, max_concurrent)?;
+            println!("added queue {id}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rates() {
+        assert_eq!(parse_rate("512K"), Some(512 * 1024));
+        assert_eq!(parse_rate("2M"), Some(2 << 20));
+        assert_eq!(parse_rate("100"), Some(100));
+        assert_eq!(parse_rate("x"), None);
+    }
+}

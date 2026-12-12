@@ -346,3 +346,56 @@ async fn head_can_be_disabled() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn slow_first_limits_only_first_requests() {
+    let s = server().await;
+    let url = format!(
+        "{}/file?size=64K&key=sf&slow_first=1&slow_rate=64K",
+        s.url()
+    );
+    let t = Instant::now();
+    reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+    let slow = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+    let fast = t.elapsed().as_secs_f64();
+    assert!(slow >= 0.9, "first request too fast: {slow:.2}");
+    assert!(fast < 0.3, "second request too slow: {fast:.2}");
+}
+
+#[tokio::test]
+async fn concurrency_gauge_tracks_parallel_bodies() {
+    let s = server().await;
+    let url = format!("{}/file?size=64K&rate=256K&key=cc", s.url());
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            reqwest::get(url).await.unwrap().bytes().await.unwrap()
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let max = reqwest::get(format!("{}/stats/concurrent?key=cc", s.url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(max, "3");
+}
+
+#[tokio::test]
+async fn fail_can_send_retry_after() {
+    let s = server().await;
+    let resp = reqwest::get(format!(
+        "{}/file?size=1K&key=ra&fail=1&fail_status=429&retry_after=2",
+        s.url()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "2");
+}

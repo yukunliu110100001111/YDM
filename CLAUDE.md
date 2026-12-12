@@ -28,6 +28,7 @@ cargo run -p testserver -- --port 8080
 cargo run -p ydm-cli -- info
 cargo run -p ydm-cli -- download URL -n 8 -d /tmp   # 下载；Ctrl-C 暂停，重跑续传
 cargo run -p ydm-cli -- probe URL
+cargo run -p ydm-cli -- task --db /tmp/t.db add URL -d /tmp && cargo run -p ydm-cli -- task --db /tmp/t.db run
 ```
 
 CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。
@@ -45,3 +46,12 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - 每个阶段结束：测试全过、clippy 无警告、给出演示命令、更新 PROGRESS.md、git commit。
 - 每次提交都在 `docs/CHANGELOG.md` 顶部记一笔（用户要求）。用户已允许连续推进各阶段，只在需要抉择时停下问。
 - 下载必须用 HTTP/1.1（`http1_only`），保证一段一条连接。
+
+## 引擎结构速览
+
+- `engine::download`：`Engine`（共享 HTTP 客户端、主机限连、全局限速）、`download_with(req, progress, cancel, store, on_started)`。
+- `engine::progress`：段表与快照；`claim_work` 负责动态切分。
+- `engine::limit`：`RateLimiter`、`HostLimiter`。
+- `engine::store` / `engine::state`：续传状态（`.ydm` 文件或 SQLite）。
+- `engine::manager`：`Manager` 任务/队列、SQLite（`manager::db`）。
+- 测试在 `engine/tests/{download,advanced,manager}.rs`，公共工具 `engine/tests/common/mod.rs`。

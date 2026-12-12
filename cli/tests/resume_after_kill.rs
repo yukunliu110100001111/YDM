@@ -118,3 +118,45 @@ fn cli_probe_and_errors() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid URL"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_commands_add_run_list() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = std::env::temp_dir().join(format!("ydm-cli-tasks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("t.db");
+    let bin = env!("CARGO_BIN_EXE_ydm");
+    let run = move |args: &[&str]| {
+        let out = Command::new(bin)
+            .arg("task")
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let url = format!("{}/file?size=300K&seed=88&name=t.bin", server.url());
+    let d = dir.to_string_lossy().into_owned();
+    let out = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let d = d.clone();
+        move || {
+            assert!(run(&["add", &url, "-d", &d]).contains("added task 1"));
+            assert!(run(&["list"]).contains("queued"));
+            run(&["run"]);
+            run(&["list"])
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.contains("completed"), "{out}");
+    assert_eq!(sha_file(&dir.join("t.bin")), sha_expected(88, 300 * 1024));
+    let _ = std::fs::remove_dir_all(&dir);
+}
