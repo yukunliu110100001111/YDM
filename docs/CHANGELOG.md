@@ -2,6 +2,11 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · CI：Intel 不再从源码编译 ffmpeg
+
+- Intel 运行器上 `brew install ffmpeg` 没有预编译包，要从源码编译，卡了一个多小时，后面的 CI 全部排队。现在只在 Apple Silicon 上装 ffmpeg 并强制跑合并测试；Intel 照样跑全部测试，只是 ffmpeg 合并测试自动跳过。
+- CI 加了 `concurrency`（新推送取消旧的运行）和 60 分钟超时；取消了卡住的旧运行。
+
 ## 2026-12-12 · Phase 7 完成：Safari 扩展
 
 - Safari：新增 `extension/manifest.safari.json`（无下载权限，Safari 16.4+）；因 Safari 没有下载 API，内容脚本接管文件链接点击交给 YDM（按住 Option 点击仍由 Safari 下载，YDM 未运行时回退给浏览器）。
