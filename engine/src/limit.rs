@@ -20,6 +20,8 @@ use tokio::{
 #[derive(Debug)]
 pub struct RateLimiter {
     rate: AtomicU64,
+    /// Bumped on every `set_rate` so sleepers notice the change.
+    generation: AtomicU64,
     bucket: Mutex<Bucket>,
 }
 
@@ -33,6 +35,7 @@ impl RateLimiter {
     pub fn new(bytes_per_sec: u64) -> Arc<Self> {
         Arc::new(Self {
             rate: AtomicU64::new(bytes_per_sec),
+            generation: AtomicU64::new(0),
             bucket: Mutex::new(Bucket {
                 tokens: 0.0,
                 last: Instant::now(),
@@ -50,6 +53,12 @@ impl RateLimiter {
 
     pub fn set_rate(&self, bytes_per_sec: u64) {
         self.rate.store(bytes_per_sec, Ordering::Relaxed);
+        // Forget accumulated debt so the new rate applies right away.
+        if let Ok(mut b) = self.bucket.lock() {
+            b.tokens = 0.0;
+            b.last = Instant::now();
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Account for `n` bytes, sleeping as needed to stay under the rate.
@@ -76,8 +85,19 @@ impl RateLimiter {
                 Some(Duration::from_secs_f64(-b.tokens / rate as f64))
             }
         };
-        if let Some(w) = wait {
-            tokio::time::sleep(w).await;
+        let Some(wait) = wait else {
+            return;
+        };
+        // Sleep in short slices so a rate change (e.g. to unlimited) takes
+        // effect immediately instead of after a long pre-computed wait.
+        let generation = self.generation.load(Ordering::Acquire);
+        let deadline = Instant::now() + wait;
+        loop {
+            let now = Instant::now();
+            if now >= deadline || self.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
         }
     }
 }
@@ -222,6 +242,22 @@ mod tests {
         }
         let secs = t.elapsed().as_secs_f64();
         assert!(secs > 0.35 && secs < 0.8, "{secs}");
+    }
+
+    #[tokio::test]
+    async fn rate_change_wakes_sleepers() {
+        let rl = RateLimiter::new(1024);
+        // Builds a long debt (~10 s at 1 KiB/s)...
+        let rl2 = rl.clone();
+        let t = std::time::Instant::now();
+        let h = tokio::spawn(async move {
+            rl2.acquire(64 * 1024).await;
+            rl2.acquire(10 * 1024).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rl.set_rate(0);
+        h.await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
