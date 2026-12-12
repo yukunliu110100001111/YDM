@@ -30,9 +30,39 @@ handler=$(find "$proj_dir" -name SafariWebExtensionHandler.swift | head -1)
 [[ -n "$handler" ]] || { echo "converter output not found" >&2; exit 1; }
 cp safari/SafariWebExtensionHandler.swift "$handler"
 
-# The extension's entitlements (the app's file has no "Extension" in its path).
-ent=$(find "$proj_dir" -name '*.entitlements' -path '*Extension*' | head -1)
-[[ -n "$ent" ]] || { echo "extension entitlements not found" >&2; exit 1; }
+# The extension's entitlements. Older Xcode templates ship a
+# "<name> Extension.entitlements" next to the handler; newer ones use the
+# ENABLE_APP_SANDBOX build setting and no file, so then we create one and
+# point the extension target's CODE_SIGN_ENTITLEMENTS at it.
+ext_dir=$(dirname "$handler")
+ent=$(find "$ext_dir" -maxdepth 1 -name '*.entitlements' | head -1)
+if [[ -z "$ent" ]]; then
+  ent="$ext_dir/Extension.entitlements"
+  cat >"$ent" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+  pbxproj=$(find "$proj_dir" -maxdepth 2 -name project.pbxproj | head -1)
+  rel="${ent#"$proj_dir"/}"
+  python3 - "$pbxproj" "$rel" <<'PY'
+import re, sys
+path, rel = sys.argv[1], sys.argv[2]
+text = open(path).read()
+# Extension build configurations carry the ".Extension" bundle id.
+pat = re.compile(r'(\n(\s*)PRODUCT_BUNDLE_IDENTIFIER = "?[^;\n]*\.Extension"?;)')
+text, n = pat.subn(lambda m: f'{m.group(1)}\n{m.group(2)}CODE_SIGN_ENTITLEMENTS = "{rel}";', text)
+if n == 0:
+    sys.exit("extension target not found in project.pbxproj")
+open(path, "w").write(text)
+print(f"CODE_SIGN_ENTITLEMENTS set in {n} configurations")
+PY
+fi
 pb=/usr/libexec/PlistBuddy
 key=com.apple.security.temporary-exception.files.home-relative-path.read-write
 $pb -c "Delete :$key" "$ent" 2>/dev/null || true

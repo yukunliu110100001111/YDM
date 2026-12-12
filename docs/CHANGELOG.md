@@ -2,6 +2,11 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · CI：修 Safari 构建
+
+- 新版 Xcode 的转换模板不再生成扩展的 `.entitlements` 文件（改用 `ENABLE_APP_SANDBOX` 构建设置），`scripts/safari.sh` 找不到文件就失败了。现在找不到时自己生成一个（沙盒 + YDM 目录的访问例外），并把扩展目标的 `CODE_SIGN_ENTITLEMENTS` 指向它。
+- Intel CI 去掉 ffmpeg 后已通过。
+
 ## 2026-12-12 · CI：Intel 不再从源码编译 ffmpeg
 
 - Intel 运行器上 `brew install ffmpeg` 没有预编译包，要从源码编译，卡了一个多小时，后面的 CI 全部排队。现在只在 Apple Silicon 上装 ffmpeg 并强制跑合并测试；Intel 照样跑全部测试，只是 ffmpeg 合并测试自动跳过。
