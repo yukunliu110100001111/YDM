@@ -26,6 +26,8 @@
 ./scripts/test.sh           # cargo test --workspace（额外参数透传）
 cargo run -p testserver -- --port 8080
 cargo run -p ydm-cli -- info
+cargo run -p ydm-cli -- download URL -n 8 -d /tmp   # 下载；Ctrl-C 暂停，重跑续传
+cargo run -p ydm-cli -- probe URL
 ```
 
 CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。
@@ -41,3 +43,5 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - 测试失败就修代码，不删测试、不改断言。
 - 日志用 `tracing`。
 - 每个阶段结束：测试全过、clippy 无警告、给出演示命令、更新 PROGRESS.md、git commit。
+- 每次提交都在 `docs/CHANGELOG.md` 顶部记一笔（用户要求）。用户已允许连续推进各阶段，只在需要抉择时停下问。
+- 下载必须用 HTTP/1.1（`http1_only`），保证一段一条连接。

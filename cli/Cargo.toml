@@ -14,6 +14,13 @@ path = "src/main.rs"
 [dependencies]
 ydm-engine.workspace = true
 clap.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+sha2.workspace = true
+testserver.workspace = true
 
 [lints]
 workspace = true

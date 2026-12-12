@@ -1,6 +1,41 @@
 # PROGRESS
 
-当前阶段：**Phase 0 完成**，下一阶段 Phase 1（引擎核心），开始前需先提计划并等确认。
+当前阶段：**Phase 1 完成**，下一阶段 Phase 2（引擎进阶）。
+
+> 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 1 引擎核心（2026-12-12）
+
+### 做了什么
+- `engine::probe`：HEAD 探测，失败或未明确声明 Range 时用 `GET Range: bytes=0-0` 验证；大小、Range、ETag、Last-Modified、文件名（Content-Disposition / URL）、最终地址。
+- `engine::Engine::download`：静态多段（默认 8，1–32，最小段 1 MiB）、预分配 `.part`、`write_all_at` 定位写、HTTP/1.1 一段一连接。
+- 续传：`<目标>.ydm` 状态文件（JSON，原子写），每秒 `sync_data` + 保存；`If-Range`；远端变化 → `Error::RemoteChanged`；`restart` 选项。
+- 重试：`RetryPolicy` 指数退避，`Error::is_retryable()` 区分错误类型；探测、每段请求、单流下载都会重试。
+- 单连接回退（不支持 Range / 大小未知）。
+- 文件名冲突加序号，文件名清洗；0 字节文件。
+- `Progress`（每段进度快照，供 UI 画分段条）、`CancelToken`（暂停）。
+- `ydm download` / `ydm probe`，进度条 + 分段图，Ctrl-C 暂停。
+- testserver：If-Range、`drop`、`fail`/`fail_after`/`fail_status`、`head=0`、`/stats`。
+- 测试共 75 个（engine 集成 24、cli 含 SIGKILL 续传测试）。
+- 基准写入 `docs/benchmarks.md`：限速 1 MiB/s，8 连接 8.0 MiB/s，16 连接 15.9 MiB/s，和 aria2c 持平。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- download 'http://127.0.0.1:8080/file?size=64M&rate=1M&name=demo.bin' -n 8 -d /tmp
+# 中途按 Ctrl-C，再运行同一条命令即续传
+cargo run -p ydm-cli -- probe 'http://127.0.0.1:8080/redirect/2/file?size=10M&name=a.zip'
+```
+
+### 没做什么
+- 动态分段、慢连接、按主机限连、限速、SQLite、任务/队列管理、链接刷新：Phase 2。
+- 磁盘满、目录不可写目前作为不可重试的 `Io` 错误直接报错，还没有专门的提示和处理（Phase 2 任务管理器里做）。
+- 日志按天滚动写到 `~/Library/Logs/YDM/`：等桌面应用（Phase 3）一起做；CLI 用 `RUST_LOG` 打到 stderr。
+
+### 已知问题
+- 状态文件按目标路径识别任务；目录模式下要求 URL 相同才会续传，换了 URL 会当成新任务（链接刷新在 Phase 2 做）。
+- 单流下载（服务器不支持 Range）中断后只能从头开始，这是协议限制。
+
 
 ## Phase 0 脚手架（2026-12-12）
 

@@ -12,21 +12,37 @@
 //! | `etag`     | `1` send `ETag`                                           | `1`     |
 //! | `lastmod`  | `1` send `Last-Modified`                                  | `1`     |
 //! | `name`     | if set, sent as `Content-Disposition` attachment filename | none    |
+//! | `drop`     | abort each response after sending this many body bytes    | none    |
+//! | `key`      | counter key for `fail` and `/stats`                       | none    |
+//! | `fail`     | the first N requests for `key` get `fail_status`          | `0`     |
+//! | `fail_status` | status code used by `fail`                             | `503`   |
+//! | `fail_after` | let this many requests for `key` through before `fail` starts | `0` |
+//! | `head`     | `0` answers HEAD with 405 (tests the GET probe fallback)  | `1`     |
+//!
+//! `If-Range` is honoured: a Range is served only if the validator matches
+//! the current ETag or Last-Modified, otherwise the full body is sent (200).
+//!
+//! `/stats?key=K` returns the number of `/file` requests seen for `key`.
 //!
 //! `/redirect/{n}/{rest}` answers `302` to `/redirect/{n-1}/{rest}`, and
 //! `/redirect/0/{rest}` redirects to `/{rest}`; the query string is kept.
 //!
-//! Later phases add: random disconnects, slow start, wrong Content-Length,
+//! Later phases add: slow start, wrong Content-Length,
 //! mid-download 403 expiry, ETag change, 429 throttling, HLS/DASH.
 
 pub mod content;
 
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Router,
     body::Body,
-    extract::{Path, Query, RawQuery},
+    extract::{Path, Query, RawQuery, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -68,6 +84,12 @@ pub struct FileOptions {
     pub etag: bool,
     pub lastmod: bool,
     pub name: Option<String>,
+    pub drop_after: Option<u64>,
+    pub key: Option<String>,
+    pub fail: u32,
+    pub fail_status: u16,
+    pub fail_after: u32,
+    pub head: bool,
 }
 
 impl Default for FileOptions {
@@ -81,6 +103,12 @@ impl Default for FileOptions {
             etag: true,
             lastmod: true,
             name: None,
+            drop_after: None,
+            key: None,
+            fail: 0,
+            fail_status: 503,
+            fail_after: 0,
+            head: true,
         }
     }
 }
@@ -109,7 +137,21 @@ impl FileOptions {
         o.length = flag("length", o.length)?;
         o.etag = flag("etag", o.etag)?;
         o.lastmod = flag("lastmod", o.lastmod)?;
+        if let Some(v) = q.get("drop") {
+            o.drop_after = Some(parse_size(v).ok_or(format!("bad drop: {v}"))?);
+        }
+        if let Some(v) = q.get("fail") {
+            o.fail = v.parse().map_err(|_| format!("bad fail: {v}"))?;
+        }
+        if let Some(v) = q.get("fail_status") {
+            o.fail_status = v.parse().map_err(|_| format!("bad fail_status: {v}"))?;
+        }
+        if let Some(v) = q.get("fail_after") {
+            o.fail_after = v.parse().map_err(|_| format!("bad fail_after: {v}"))?;
+        }
+        o.head = flag("head", o.head)?;
         o.name = q.get("name").cloned();
+        o.key = q.get("key").cloned();
         Ok(o)
     }
 
@@ -173,20 +215,28 @@ fn parse_range(value: &str, size: u64) -> RangeReq {
 }
 
 /// Stream bytes `start..start+len` of file `seed`, paced to `rate` bytes/s.
-fn body_stream(seed: u64, start: u64, len: u64, rate: u64) -> Body {
+fn body_stream(seed: u64, start: u64, len: u64, rate: u64, drop_after: Option<u64>) -> Body {
     let began = Instant::now();
     let stream = futures_util::stream::unfold(0u64, move |sent| async move {
         if sent >= len {
             return None;
         }
-        let n = (len - sent).min(CHUNK as u64) as usize;
+        let mut n = (len - sent).min(CHUNK as u64) as usize;
+        if let Some(limit) = drop_after {
+            if sent >= limit {
+                // Let hyper flush what was sent, then abort the connection.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                return Some((Err(std::io::Error::other("injected disconnect")), u64::MAX));
+            }
+            n = n.min((limit - sent) as usize);
+        }
         if rate > 0 {
             // Wait until sending this chunk keeps us at or under `rate`.
             let due = began + Duration::from_secs_f64((sent + n as u64) as f64 / rate as f64);
             tokio::time::sleep_until(due).await;
         }
         let chunk = Bytes::from(content::bytes(seed, start + sent, n));
-        Some((Ok::<_, std::convert::Infallible>(chunk), sent + n as u64))
+        Some((Ok::<_, std::io::Error>(chunk), sent + n as u64))
     });
     Body::from_stream(stream)
 }
@@ -195,7 +245,38 @@ fn bad_request(msg: String) -> Response {
     (StatusCode::BAD_REQUEST, msg).into_response()
 }
 
+/// Shared server state: per-key request counters.
+#[derive(Clone, Default)]
+struct AppState {
+    counters: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+impl AppState {
+    /// Increment and return the request count for `key`.
+    fn hit(&self, key: &str) -> u32 {
+        let mut map = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let c = map.entry(key.to_string()).or_insert(0);
+        *c += 1;
+        *c
+    }
+
+    fn get(&self, key: &str) -> u32 {
+        let map = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(key).copied().unwrap_or(0)
+    }
+}
+
+/// Does the `If-Range` validator (if any) still match the current file?
+fn if_range_matches(headers: &HeaderMap, opts: &FileOptions) -> bool {
+    let Some(v) = headers.get(header::IF_RANGE) else {
+        return true;
+    };
+    let v = v.to_str().unwrap_or("").trim();
+    (opts.etag && v == opts.etag_value()) || (opts.lastmod && v == LAST_MODIFIED)
+}
+
 async fn file_handler(
+    State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
@@ -206,8 +287,22 @@ async fn file_handler(
     };
     let size = opts.size;
 
+    if let Some(key) = &opts.key {
+        let n = state.hit(key);
+        if n > opts.fail_after && n <= opts.fail_after + opts.fail {
+            let status =
+                StatusCode::from_u16(opts.fail_status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            return (status, "injected failure").into_response();
+        }
+    }
+    if method == Method::HEAD && !opts.head {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
     let range = match (opts.range, headers.get(header::RANGE)) {
-        (true, Some(v)) => parse_range(v.to_str().unwrap_or(""), size),
+        (true, Some(v)) if if_range_matches(&headers, &opts) => {
+            parse_range(v.to_str().unwrap_or(""), size)
+        }
         _ => RangeReq::Full,
     };
 
@@ -262,9 +357,15 @@ async fn file_handler(
     }
 
     let body = if method == Method::HEAD {
-        Body::empty()
+        if opts.length {
+            Body::empty()
+        } else {
+            // An empty body would make hyper add `Content-Length: 0`; an
+            // empty *stream* keeps the length unknown, like a chunked GET.
+            Body::from_stream(futures_util::stream::empty::<Result<Bytes, std::io::Error>>())
+        }
     } else {
-        body_stream(opts.seed, start, len, opts.rate)
+        body_stream(opts.seed, start, len, opts.rate, opts.drop_after)
     };
     (status, resp_headers, body).into_response()
 }
@@ -283,14 +384,23 @@ async fn redirect_handler(Path((n, rest)): Path<(u32, String)>, RawQuery(q): Raw
 }
 
 /// Build the test server's router.
+async fn stats_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> String {
+    q.get("key").map(|k| state.get(k)).unwrap_or(0).to_string()
+}
+
 pub fn router() -> Router {
     Router::new()
+        .route("/stats", get(stats_handler))
         .route("/file", get(file_handler).head(file_handler))
         .route(
             "/redirect/{n}/{*rest}",
             get(redirect_handler).head(redirect_handler),
         )
         .route("/health", get(|| async { "ok" }))
+        .with_state(AppState::default())
 }
 
 /// A running test server.

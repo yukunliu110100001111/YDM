@@ -252,3 +252,97 @@ async fn bad_parameters_are_rejected() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn if_range_matching_etag_serves_partial() {
+    let s = server().await;
+    let resp = reqwest::Client::new()
+        .get(format!("{}/file?size=1K&seed=6", s.url()))
+        .header(header::RANGE, "bytes=10-19")
+        .header(header::IF_RANGE, format!("\"6-{:x}\"", 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+}
+
+#[tokio::test]
+async fn if_range_stale_validator_serves_full_body() {
+    let s = server().await;
+    // Validator from seed 6, but the file is now seed 7 (content changed).
+    let resp = reqwest::Client::new()
+        .get(format!("{}/file?size=1K&seed=7", s.url()))
+        .header(header::RANGE, "bytes=10-19")
+        .header(header::IF_RANGE, format!("\"6-{:x}\"", 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap().len(), 1024);
+}
+
+#[tokio::test]
+async fn drop_aborts_body_after_n_bytes() {
+    let s = server().await;
+    let resp = reqwest::get(format!("{}/file?size=100K&drop=10K", s.url()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.bytes().await.is_err(), "body should be cut off");
+}
+
+#[tokio::test]
+async fn fail_returns_errors_then_succeeds_and_stats_count() {
+    let s = server().await;
+    let url = format!("{}/file?size=1K&key=k1&fail=2", s.url());
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+    let n = reqwest::get(format!("{}/stats?key=k1", s.url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(n, "3");
+}
+
+#[tokio::test]
+async fn fail_after_lets_first_requests_through() {
+    let s = server().await;
+    let url = format!("{}/file?size=1K&key=k2&fail=1&fail_after=1", s.url());
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn head_without_length_has_no_content_length() {
+    let s = server().await;
+    let resp = reqwest::Client::new()
+        .head(format!("{}/file?size=1K&length=0", s.url()))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+}
+
+#[tokio::test]
+async fn head_can_be_disabled() {
+    let s = server().await;
+    let resp = reqwest::Client::new()
+        .head(format!("{}/file?size=1K&head=0", s.url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}

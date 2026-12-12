@@ -1,0 +1,179 @@
+//! Probing a URL before downloading (SPEC §3.1 step 1).
+
+use reqwest::{
+    Client, Response, StatusCode, Url,
+    header::{self, HeaderMap},
+};
+
+use crate::{
+    Error, Result,
+    filename::{self, FALLBACK_NAME},
+};
+
+/// What we learned about a remote file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteInfo {
+    /// URL after following redirects.
+    pub final_url: Url,
+    /// Size in bytes, if the server told us.
+    pub size: Option<u64>,
+    /// Whether byte ranges are supported (verified, not just advertised).
+    pub accepts_ranges: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Sanitised file name from Content-Disposition or the URL.
+    pub filename: String,
+}
+
+impl RemoteInfo {
+    /// Multi-connection download and resume are possible.
+    pub fn resumable(&self) -> bool {
+        self.accepts_ranges && self.size.is_some()
+    }
+
+    /// Validator to send as `If-Range` when resuming: a strong ETag if we
+    /// have one, otherwise Last-Modified.
+    pub fn validator(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|e| !e.starts_with("W/"))
+            .or(self.last_modified.as_deref())
+    }
+}
+
+fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    h.get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn content_length(h: &HeaderMap) -> Option<u64> {
+    header_str(h, header::CONTENT_LENGTH)?.parse().ok()
+}
+
+/// Parse `bytes START-END/TOTAL` (TOTAL may be `*`).
+pub(crate) fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total))
+}
+
+fn name_for(h: &HeaderMap, url: &Url) -> String {
+    let raw = header_str(h, header::CONTENT_DISPOSITION)
+        .and_then(|cd| filename::from_content_disposition(&cd))
+        .or_else(|| filename::from_url(url))
+        .unwrap_or_else(|| FALLBACK_NAME.to_string());
+    filename::sanitize(&raw)
+}
+
+fn check_status(resp: &Response) -> Result<()> {
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(Error::Http {
+            status: status.as_u16(),
+            url: resp.url().to_string(),
+        })
+    }
+}
+
+/// Probe `url`: HEAD first; if HEAD fails or does not clearly advertise
+/// ranges, verify with `GET` + `Range: bytes=0-0`.
+pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<RemoteInfo> {
+    let head = client
+        .head(url.clone())
+        .headers(headers.clone())
+        .send()
+        .await;
+
+    let mut info = None;
+    match head {
+        Ok(resp) if resp.status().is_success() => {
+            let h = resp.headers();
+            let advertised = header_str(h, header::ACCEPT_RANGES).map(|v| v.to_ascii_lowercase());
+            let i = RemoteInfo {
+                final_url: resp.url().clone(),
+                size: content_length(h),
+                accepts_ranges: advertised.as_deref() == Some("bytes"),
+                etag: header_str(h, header::ETAG),
+                last_modified: header_str(h, header::LAST_MODIFIED),
+                filename: name_for(h, resp.url()),
+            };
+            // Explicit "none" is trusted; anything other than a clear
+            // "bytes" + size gets verified with a range request.
+            if advertised.as_deref() == Some("none") || i.resumable() {
+                return Ok(i);
+            }
+            info = Some(i);
+        }
+        Ok(resp) => {
+            tracing::debug!(status = %resp.status(), "HEAD failed, falling back to GET");
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "HEAD errored, falling back to GET");
+        }
+    }
+
+    let resp = client
+        .get(url.clone())
+        .headers(headers.clone())
+        .header(header::RANGE, "bytes=0-0")
+        .send()
+        .await?;
+    check_status(&resp)?;
+    let h = resp.headers();
+    let final_url = resp.url().clone();
+    let mut got = RemoteInfo {
+        final_url: final_url.clone(),
+        size: None,
+        accepts_ranges: false,
+        etag: header_str(h, header::ETAG),
+        last_modified: header_str(h, header::LAST_MODIFIED),
+        filename: name_for(h, &final_url),
+    };
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
+        let cr = header_str(h, header::CONTENT_RANGE)
+            .and_then(|v| parse_content_range(&v))
+            .ok_or_else(|| Error::InvalidResponse("206 without valid Content-Range".into()))?;
+        got.accepts_ranges = cr.0 == 0;
+        got.size = cr.2;
+    } else {
+        got.size = content_length(h);
+    }
+    // Do not download the body: drop the response (closes the connection
+    // for a 200 that would stream the whole file).
+    drop(resp);
+
+    // Prefer metadata from HEAD where GET is missing it.
+    if let Some(i) = info {
+        got.etag = got.etag.or(i.etag);
+        got.last_modified = got.last_modified.or(i.last_modified);
+        if got.size.is_none() && got.accepts_ranges {
+            got.size = i.size;
+        }
+    }
+    Ok(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_range_parsing() {
+        assert_eq!(
+            parse_content_range("bytes 0-0/100"),
+            Some((0, 0, Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, 9, None)));
+        assert_eq!(parse_content_range("bytes */100"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+    }
+}
