@@ -10,10 +10,11 @@ interface Props {
   onOpen(id: number): void;
   onReveal(id: number): void;
   onRefresh(id: number): void;
+  onRestart(id: number): void;
   onRateLimit(id: number, bps: number): void;
 }
 
-export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh, onRateLimit }: Props) {
+export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh, onRestart, onRateLimit }: Props) {
   const t = useT();
   const [limit, setLimit] = useState("");
   if (!row) return <section className="details empty">{t("noSelection")}</section>;
@@ -32,6 +33,11 @@ export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh
           </>
         )}
         {task.status === "needs_refresh" && <button onClick={() => onRefresh(task.id)}>{t("refreshUrl")}</button>}
+        {(task.status === "failed" || task.status === "needs_refresh" || task.status === "completed") && (
+          <button onClick={() => onRestart(task.id)} title={t("redownloadHint")}>
+            {t("redownload")}
+          </button>
+        )}
       </div>
       <SegmentBar
         segments={progress?.segments ?? []}

@@ -83,7 +83,9 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - `engine::progress`：段表与快照；`claim_work` 负责动态切分。
 - `engine::limit`：`RateLimiter`、`HostLimiter`。
 - `engine::store` / `engine::state`：续传状态（`.ydm` 文件或 SQLite）。
-- `engine::manager`：`Manager` 任务/队列、SQLite（`manager::db`）。
+- `engine::targets`：正在下载的目标文件登记，保证两个下载不写同一文件；`Output::Named` 遇到同名加序号，只有 `Output::File`（任务的 `overwrite`）才替换。
+- `engine::quarantine`：任务完成后加 macOS 隔离标记（`osascript` JavaScript 调 `NSURLQuarantinePropertiesKey`）。
+- `engine::manager`：`Manager` 任务/队列、SQLite（`manager::db`）；`restart` 从头重新下载。
 - `engine::media`：视频（`hls`、`dash`、`crypt` AES-128、`fetch` 分片下载、`ffmpeg`、`ytdlp`），见 `docs/video.md`。遇到 DRM 一律 `Error::Drm`，绝不尝试绕过。
 - Phase 6：`engine::auth`（Basic/Digest）、`proxy`、`checksum`、`ftp`（复用 `download::segmented`，`Ctx.ftp` 决定走 FTP）、`batch`、`schedule`（`Runner`，本地时间取自 SQLite）、`clipboard`、`grabber`，见 `docs/advanced.md`。testserver 另有 `ftp::FtpServer`、`socks::Socks5Server`。
 - 测试在 `engine/tests/{download,advanced,manager,media,features}.rs`，公共工具 `engine/tests/common/mod.rs`。

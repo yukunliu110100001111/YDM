@@ -128,6 +128,10 @@ pub struct TaskInfo {
     /// Expected MD5 / SHA-256 of the finished file.
     #[serde(default)]
     pub checksum: Option<crate::Checksum>,
+    /// Replace an existing file named `file_name` instead of saving under a
+    /// numbered name.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// What to download from an HLS/DASH playlist.
@@ -167,6 +171,9 @@ pub struct NewTask {
     pub auth: Option<crate::Credentials>,
     /// Verify the finished file against this checksum.
     pub checksum: Option<crate::Checksum>,
+    /// With `file_name`: replace an existing file of that name. Otherwise
+    /// (default) the download is saved as `name (1).ext`, `name (2).ext`...
+    pub overwrite: bool,
 }
 
 impl NewTask {
@@ -183,6 +190,7 @@ impl NewTask {
             media: None,
             auth: None,
             checksum: None,
+            overwrite: false,
         }
     }
 }
@@ -260,6 +268,23 @@ struct Inner {
     ffmpeg: Mutex<Option<PathBuf>>,
     ytdlp: Mutex<Option<PathBuf>>,
     secrets: Mutex<Option<Arc<dyn crate::auth::SecretStore>>>,
+}
+
+/// Destinations of the manager's other unfinished tasks (paused, failed,
+/// queued, or a video waiting for its merge): a download never picks them.
+#[derive(Debug)]
+struct OtherTasks {
+    db: Arc<Db>,
+    id: TaskId,
+}
+
+impl crate::TargetCheck for OtherTasks {
+    fn is_taken(&self, path: &Path) -> bool {
+        self.db.target_in_use(path, self.id).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not check other tasks' files");
+            false
+        })
+    }
 }
 
 fn secret_key(id: TaskId) -> String {
@@ -386,6 +411,7 @@ impl Manager {
             media: t.media.as_ref(),
             auth: auth.as_ref(),
             checksum: t.checksum.as_ref(),
+            overwrite: t.overwrite,
         })?;
         if let (Some(store), Some(c)) = (&secrets, &t.auth) {
             if auth.is_some() {
@@ -613,6 +639,36 @@ impl Manager {
         Ok(())
     }
 
+    /// Download a task again from the start ("redownload"), e.g. after the
+    /// remote file changed or the checksum did not match. Partial data is
+    /// deleted. A finished file is kept: the new download gets a free name
+    /// (or replaces it if the task was added with `overwrite`).
+    pub async fn restart(&self, id: TaskId) -> Result<()> {
+        self.stop_running(id, StopReason::Pause).await;
+        let Some(t) = self.task(id)? else {
+            return Err(Error::State(format!("no such task {id}")));
+        };
+        if let Some(target) = &t.target {
+            // Keep data that another task (sharing the name) still needs.
+            if t.status != TaskStatus::Completed && !self.inner.db.target_in_use(target, id)? {
+                crate::download::remove_if_exists(&part_path(target))?;
+                let dir = crate::media::work_dir(target);
+                if t.media.is_some() && dir.exists() {
+                    std::fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
+        self.inner.db.reset(id)?;
+        tracing::info!(task = %id, "restarting from scratch");
+        self.emit(Event::Status {
+            id,
+            status: TaskStatus::Queued,
+            error: None,
+        });
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
     /// "Refresh download address": continue an expired download from a new
     /// URL, keeping the data. The engine checks that the new URL serves the
     /// same file (size and ETag/Last-Modified); otherwise the task fails
@@ -783,22 +839,62 @@ impl Manager {
         stop: Arc<Mutex<Option<StopReason>>>,
     ) {
         let id = task.id;
-        if task.media.is_some() {
-            let result = self.run_media(&task, cancel, progress, rate).await;
-            let reason = stop.lock().ok().and_then(|s| *s);
-            self.running().remove(&id);
-            if let Err(e) = self.finish(id, result, reason) {
-                tracing::error!(task = %id, error = %e, "failed to record task result");
-            }
-            self.inner.wake.notify_one();
-            return;
+        let result = if task.media.is_some() {
+            self.run_media(&task, cancel, progress, rate).await
+        } else {
+            self.run_file(&task, cancel, progress, rate).await
+        };
+        if let Ok(done) = &result {
+            let page = task
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str());
+            crate::quarantine::mark(&done.path, &task.url, page).await;
         }
+        let reason = stop.lock().ok().and_then(|s| *s);
+        self.running().remove(&id);
+        if let Err(e) = self.finish(id, result, reason) {
+            tracing::error!(task = %id, error = %e, "failed to record task result");
+        }
+        self.inner.wake.notify_one();
+    }
+
+    /// Destinations of this manager's other unfinished tasks.
+    fn other_tasks(&self, id: TaskId) -> Arc<OtherTasks> {
+        Arc::new(OtherTasks {
+            db: self.inner.db.clone(),
+            id,
+        })
+    }
+
+    /// Plain (HTTP/FTP) task.
+    async fn run_file(
+        &self,
+        task: &TaskInfo,
+        cancel: CancelToken,
+        progress: Arc<Progress>,
+        rate: Arc<RateLimiter>,
+    ) -> Result<crate::Completed> {
+        let id = task.id;
+        let has_state = !self.inner.db.segments(id)?.is_empty();
         let output = match (&task.target, &task.file_name) {
-            (Some(t), _) => Output::File(t.clone()),
-            (None, Some(name)) => Output::File(task.dir.join(crate::filename::sanitize(name))),
-            (None, None) => Output::Dir(task.dir.clone()),
+            // Partly downloaded: continue in the same file.
+            (Some(t), _) if has_state => Output::File(t.clone()),
+            (_, Some(name)) if task.overwrite => {
+                Output::File(task.dir.join(crate::filename::sanitize(name)))
+            }
+            // Never replace an existing file unless asked to.
+            (_, Some(name)) => Output::Named {
+                dir: task.dir.clone(),
+                name: name.clone(),
+            },
+            // Not started yet, or nothing kept from an earlier attempt (no
+            // range support, restarted): choose the name again.
+            (_, None) => Output::Dir(task.dir.clone()),
         };
         let mut req = DownloadRequest::new(task.url.clone(), output);
+        req.target_check = Some(self.other_tasks(id));
         req.connections = task.connections;
         req.headers = task.headers.clone();
         req.retry = self.inner.cfg.retry.clone();
@@ -818,18 +914,10 @@ impl Manager {
                 tracing::warn!(error = %e, "failed to record task start");
             }
         });
-        let result = self
-            .inner
+        self.inner
             .engine
             .download_with(req, progress, cancel, store, Some(on_started))
-            .await;
-
-        let reason = stop.lock().ok().and_then(|s| *s);
-        self.running().remove(&id);
-        if let Err(e) = self.finish(id, result, reason) {
-            tracing::error!(task = %id, error = %e, "failed to record task result");
-        }
-        self.inner.wake.notify_one();
+            .await
     }
 
     /// HLS/DASH task: segments + ffmpeg merge into `<dir>/<name>.mp4`.
@@ -843,8 +931,11 @@ impl Manager {
         let Some(spec) = &task.media else {
             return Err(Error::State("not a media task".into()));
         };
-        let target = match &task.target {
-            Some(t) => t.clone(),
+        let targets = &self.inner.engine.targets;
+        let check = self.other_tasks(task.id);
+        // Held until the download ends: no other download may use the file.
+        let (target, _claim) = match &task.target {
+            Some(t) => (t.clone(), targets.claim(t, Some(check.as_ref()))?),
             None => {
                 let name = task
                     .file_name
@@ -855,15 +946,18 @@ impl Manager {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "video".to_string());
-                let mut target = task.dir.join(format!("{stem}.mp4"));
-                let mut n = 1;
-                while target.exists() || crate::media::work_dir(&target).exists() {
-                    target = task.dir.join(format!("{stem} ({n}).mp4"));
-                    n += 1;
-                }
                 std::fs::create_dir_all(&task.dir)?;
+                let candidates = (0..10_000).map(|n| {
+                    task.dir
+                        .join(crate::filename::numbered(&format!("{stem}.mp4"), n))
+                });
+                let (target, (), claim) =
+                    targets.claim_first(candidates, Some(check.as_ref()), |c| {
+                        let free = !c.exists() && !crate::media::work_dir(c).exists();
+                        Ok(free.then_some(()))
+                    })?;
                 self.inner.db.set_started(task.id, &target, None, true)?;
-                target
+                (target, claim)
             }
         };
         let mut req = crate::media::MediaRequest::new(task.url.clone(), spec.kind, target);
@@ -1044,6 +1138,7 @@ mod tests {
                 media: None,
                 auth: None,
                 checksum: None,
+                overwrite: false,
             })
             .unwrap();
         let t = db.task(id).unwrap().unwrap();
@@ -1073,6 +1168,7 @@ mod tests {
                 media: None,
                 auth: None,
                 checksum: None,
+                overwrite: false,
             })
             .unwrap();
         let store = TaskStore { db: db.clone(), id };

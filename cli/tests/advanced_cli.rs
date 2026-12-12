@@ -166,3 +166,59 @@ async fn task_add_expands_batch_and_ftp_downloads() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_names_never_replace_files_unless_asked_and_restart() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = tmp("names");
+    let db = dir.join("t.db");
+    std::fs::write(dir.join("report.pdf"), b"mine").unwrap();
+    let add = |seed: u32, extra: &[&str]| {
+        let url = format!("{}/file?size=20K&seed={seed}", server.url());
+        let mut args = vec!["task", "--db", s(&db), "add", &url, "-d", s(&dir)];
+        args.extend_from_slice(extra);
+        let out = ydm(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    add(31, &["-o", "report.pdf"]);
+    add(32, &["-o", "report.pdf"]);
+    assert!(ydm(&["task", "--db", s(&db), "run"]).status.success());
+    assert_eq!(std::fs::read(dir.join("report.pdf")).unwrap(), b"mine");
+    let got = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let mut numbered = [got("report (1).pdf"), got("report (2).pdf")];
+    numbered.sort();
+    let mut want = [
+        content::bytes(31, 0, 20 << 10),
+        content::bytes(32, 0, 20 << 10),
+    ];
+    want.sort();
+    assert_eq!(numbered, want);
+
+    add(33, &["-o", "report.pdf", "--overwrite"]);
+    assert!(ydm(&["task", "--db", s(&db), "run"]).status.success());
+    assert_eq!(got("report.pdf"), content::bytes(33, 0, 20 << 10));
+
+    // Download task 1 again: its finished copy stays, the new one is numbered.
+    let first = ydm(&["task", "--db", s(&db), "list"]);
+    let first_name = String::from_utf8_lossy(&first.stdout)
+        .lines()
+        .find(|l| l.trim_start().starts_with("1 "))
+        .and_then(|l| l.split("  ").last().map(str::to_string))
+        .unwrap();
+    assert!(
+        ydm(&["task", "--db", s(&db), "restart", "1"])
+            .status
+            .success()
+    );
+    assert!(ydm(&["task", "--db", s(&db), "run"]).status.success());
+    assert_eq!(got(&first_name), content::bytes(31, 0, 20 << 10));
+    assert_eq!(got("report (3).pdf"), content::bytes(31, 0, 20 << 10));
+    assert_eq!(got("report.pdf"), content::bytes(33, 0, 20 << 10));
+    let list = String::from_utf8_lossy(&ydm(&["task", "--db", s(&db), "list"]).stdout).to_string();
+    assert_eq!(list.matches("completed").count(), 3, "{list}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

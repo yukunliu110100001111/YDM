@@ -184,6 +184,7 @@ pub fn run() {
             commands::resume_task,
             commands::remove_task,
             commands::refresh_task_url,
+            commands::restart_task,
             commands::set_task_rate_limit,
             commands::set_task_category,
             commands::move_task,

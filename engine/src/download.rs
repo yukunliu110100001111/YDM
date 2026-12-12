@@ -32,6 +32,7 @@ use crate::{
     retry::RetryPolicy,
     state::{STATE_VERSION, SavedState},
     store::{FileStore, StateStore},
+    targets::{TargetCheck, TargetGuard, Targets},
 };
 
 /// Data is buffered per connection up to this size before a positioned write.
@@ -104,6 +105,9 @@ pub enum Output {
     /// Save into this directory under the server-provided name; on a name
     /// conflict append ` (1)`, ` (2)`, ...
     Dir(PathBuf),
+    /// Save into `dir` under `name` (e.g. chosen by the user); on a name
+    /// conflict append ` (1)`, ` (2)`, ... like [`Output::Dir`].
+    Named { dir: PathBuf, name: String },
     /// Save to exactly this path (overwrites an existing file).
     File(PathBuf),
 }
@@ -132,6 +136,9 @@ pub struct DownloadRequest {
     pub auth: Option<Credentials>,
     /// Verify the finished file against this MD5 / SHA-256.
     pub checksum: Option<Checksum>,
+    /// Destinations used by downloads that are not running (e.g. paused
+    /// tasks); never picked for this download.
+    pub target_check: Option<Arc<dyn TargetCheck>>,
 }
 
 impl DownloadRequest {
@@ -148,6 +155,7 @@ impl DownloadRequest {
             rate_limit: None,
             auth: None,
             checksum: None,
+            target_check: None,
         }
     }
 }
@@ -183,6 +191,8 @@ pub struct Engine {
     pub(crate) hosts: Arc<HostLimiter>,
     pub(crate) global: Arc<RateLimiter>,
     pub(crate) slow: SlowPolicy,
+    /// Destinations of running downloads.
+    pub(crate) targets: Arc<Targets>,
 }
 
 pub const MAX_CONNECTIONS: usize = 32;
@@ -198,6 +208,7 @@ impl Engine {
             hosts: HostLimiter::new(config.max_connections_per_host),
             global: RateLimiter::new(config.global_rate_limit),
             slow: config.slow.clone(),
+            targets: Arc::default(),
             config: Arc::new(RwLock::new(config)),
         })
     }
@@ -398,7 +409,8 @@ impl Engine {
         );
         progress.set_total(info.size);
 
-        let (target, saved) = resolve_target(&req, &info, store.as_ref())?;
+        // Held until the download ends: no other download may use the file.
+        let (target, saved, _claim) = resolve_target(&req, &info, store.as_ref(), &self.targets)?;
         tracing::info!(target = %target.display(), resume = saved.is_some(), "target");
 
         let host = self
@@ -422,6 +434,8 @@ impl Engine {
             store,
             slow: self.slow.clone(),
             min_split: req.min_split.max(64 * 1024),
+            targets: self.targets.clone(),
+            target_check: req.target_check.clone(),
         };
 
         if info.size == Some(0) {
@@ -532,50 +546,58 @@ fn load_state_lenient(store: &dyn StateStore, target: &Path) -> Option<SavedStat
     }
 }
 
-/// Pick the final path and any saved state to resume from.
+/// Directory and base file name for the numbered-name outputs.
+fn numbered_base<'a>(output: &'a Output, info: &'a RemoteInfo) -> Option<(&'a Path, String)> {
+    match output {
+        Output::Dir(dir) => Some((dir, info.filename.clone())),
+        Output::Named { dir, name } => Some((dir, filename::sanitize(name))),
+        Output::File(_) => None,
+    }
+}
+
+/// Pick the final path and any saved state to resume from, and claim the
+/// path so that no other download writes to it while this one runs.
 pub(crate) fn resolve_target(
     req: &DownloadRequest,
     info: &RemoteInfo,
     store: &dyn StateStore,
-) -> Result<(PathBuf, Option<SavedState>)> {
-    match &req.output {
-        Output::File(path) => {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                fs::create_dir_all(dir)?;
-            }
-            if req.restart {
-                store.clear(path)?;
-                remove_if_exists(&part_path(path))?;
-                return Ok((path.clone(), None));
-            }
-            Ok((path.clone(), load_state_lenient(store, path)))
-        }
-        Output::Dir(dir) => {
+    targets: &Arc<Targets>,
+) -> Result<(PathBuf, Option<SavedState>, TargetGuard)> {
+    let check = req.target_check.as_deref();
+    let Some((dir, name)) = numbered_base(&req.output, info) else {
+        let Output::File(path) = &req.output else {
+            return Err(Error::State("unexpected output".into()));
+        };
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
-            for n in 0..10_000 {
-                let cand = dir.join(filename::numbered(&info.filename, n));
-                let saved = store.load(&cand);
-                if let Ok(Some(s)) = &saved {
-                    if s.url == req.url {
-                        if req.restart {
-                            store.clear(&cand)?;
-                            remove_if_exists(&part_path(&cand))?;
-                            return Ok((cand, None));
-                        }
-                        return Ok((cand, saved.ok().flatten()));
-                    }
-                }
-                let state_free = matches!(saved, Ok(None));
-                if state_free && !cand.exists() && !part_path(&cand).exists() {
-                    return Ok((cand, None));
-                }
-            }
-            Err(Error::Io(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "no free file name",
-            )))
         }
-    }
+        let guard = targets.claim(path, check)?;
+        if req.restart {
+            store.clear(path)?;
+            remove_if_exists(&part_path(path))?;
+            return Ok((path.clone(), None, guard));
+        }
+        return Ok((path.clone(), load_state_lenient(store, path), guard));
+    };
+    fs::create_dir_all(dir)?;
+    let candidates = (0..10_000).map(|n| dir.join(filename::numbered(&name, n)));
+    let (path, saved, guard) = targets.claim_first(candidates, check, |cand| {
+        let saved = store.load(cand);
+        if let Ok(Some(s)) = &saved {
+            if s.url == req.url {
+                if req.restart {
+                    store.clear(cand)?;
+                    remove_if_exists(&part_path(cand))?;
+                    return Ok(Some(None));
+                }
+                return Ok(Some(saved.ok().flatten()));
+            }
+        }
+        let state_free = matches!(saved, Ok(None));
+        let free = state_free && !cand.exists() && !part_path(cand).exists();
+        Ok(free.then_some(None))
+    })?;
+    Ok((path, saved, guard))
 }
 
 /// Shared per-download context for the connection workers.
@@ -594,6 +616,8 @@ pub(crate) struct Ctx {
     pub(crate) store: Arc<dyn StateStore>,
     pub(crate) slow: SlowPolicy,
     pub(crate) min_split: u64,
+    pub(crate) targets: Arc<Targets>,
+    pub(crate) target_check: Option<Arc<dyn TargetCheck>>,
 }
 
 /// Check that saved state still describes the remote file.
@@ -818,7 +842,7 @@ pub(crate) async fn segmented(
         });
     }
     drop(file);
-    let path = finalize(&part, &target, &req.output, &info.filename)?;
+    let path = finalize(&ctx, &part, &target, &req.output, info)?;
     ctx.store.clear(&target)?;
     Ok(Completed {
         path,
@@ -890,16 +914,36 @@ impl SlowDetector {
     }
 }
 
-/// Rename `.part` to the final name. In directory mode, if the name was taken
-/// meanwhile, pick the next free numbered name.
-fn finalize(part: &Path, target: &Path, output: &Output, name: &str) -> Result<PathBuf> {
+/// Rename `.part` to the final name. With a numbered-name output, if the name
+/// was taken meanwhile, pick the next free numbered name (never replace a
+/// file).
+fn finalize(
+    ctx: &Ctx,
+    part: &Path,
+    target: &Path,
+    output: &Output,
+    info: &RemoteInfo,
+) -> Result<PathBuf> {
+    let Some((dir, name)) = numbered_base(output, info) else {
+        fs::rename(part, target)?;
+        return Ok(target.to_path_buf());
+    };
+    // Choose and rename under the lock so that no download starting right
+    // now can pick the same name.
+    let running = ctx.targets.lock();
+    let check = ctx.target_check.as_deref();
+    let taken = |p: &Path| {
+        p.exists()
+            || (p != target
+                && (part_path(p).exists()
+                    || running.contains(p)
+                    || check.is_some_and(|c| c.is_taken(p))))
+    };
     let mut dest = target.to_path_buf();
-    if let Output::Dir(dir) = output {
-        let mut n = 1;
-        while dest.exists() {
-            dest = dir.join(filename::numbered(name, n));
-            n += 1;
-        }
+    let mut n = 1;
+    while taken(&dest) {
+        dest = dir.join(filename::numbered(&name, n));
+        n += 1;
     }
     fs::rename(part, &dest)?;
     Ok(dest)
@@ -1193,7 +1237,7 @@ pub(crate) async fn single_stream(
             });
         }
     }
-    let path = finalize(&part, &target, output, &info.filename)?;
+    let path = finalize(&ctx, &part, &target, output, info)?;
     Ok(Completed {
         path,
         size: written,

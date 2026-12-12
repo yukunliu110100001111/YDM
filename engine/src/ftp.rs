@@ -221,7 +221,8 @@ pub(crate) async fn download(
     let info = probe_with_retry(&url, &t, req, &cancel).await?;
     tracing::info!(url = %info.final_url, size = ?info.size, name = %info.filename, "probed FTP");
     progress.set_total(info.size);
-    let (target, saved) = resolve_target(req, &info, store.as_ref())?;
+    // Held until the download ends: no other download may use the file.
+    let (target, saved, _claim) = resolve_target(req, &info, store.as_ref(), &engine.targets)?;
 
     let host = engine.hosts.slot(&t.host);
     let mut limiters = vec![engine.global.clone()];
@@ -242,6 +243,8 @@ pub(crate) async fn download(
         store,
         slow: engine.slow.clone(),
         min_split: req.min_split.max(64 * 1024),
+        targets: engine.targets.clone(),
+        target_check: req.target_check.clone(),
     };
 
     match info.size {

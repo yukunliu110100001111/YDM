@@ -645,3 +645,253 @@ async fn passwords_go_to_the_secret_store() {
     m.remove(id, false).await.unwrap();
     assert!(store.0.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn chosen_name_never_replaces_an_existing_file() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-noclobber");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    std::fs::write(dir.join("report.pdf"), b"my own file").unwrap();
+
+    let mut nt = NewTask::new(format!("{}/file?size=200K&seed=90", s.url()), &dir);
+    nt.file_name = Some("report.pdf".into());
+    let id = m.add(nt).unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.target, Some(dir.join("report (1).pdf")));
+    assert_eq!(
+        std::fs::read(dir.join("report.pdf")).unwrap(),
+        b"my own file"
+    );
+    assert_eq!(
+        file_sha(&dir.join("report (1).pdf")),
+        expected_sha(90, 200 << 10)
+    );
+
+    // Replacing is only done when asked for.
+    let mut nt = NewTask::new(format!("{}/file?size=100K&seed=91", s.url()), &dir);
+    nt.file_name = Some("report.pdf".into());
+    nt.overwrite = true;
+    let id = m.add(nt).unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert!(t.overwrite);
+    assert_eq!(t.target, Some(dir.join("report.pdf")));
+    assert_eq!(
+        file_sha(&dir.join("report.pdf")),
+        expected_sha(91, 100 << 10)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_name_tasks_get_separate_files() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-samename");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 1u64 << 20;
+    // Started together, throttled so that they overlap.
+    let ids: Vec<TaskId> = (0..3)
+        .map(|i| {
+            let mut nt = NewTask::new(
+                format!("{}/file?size={size}&seed={}&rate=512K", s.url(), 92 + i),
+                &dir,
+            );
+            nt.file_name = Some("a.bin".into());
+            nt.connections = 2;
+            m.add(nt).unwrap()
+        })
+        .collect();
+    m.wait_idle().await.unwrap();
+    let mut targets = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let t = m.task(*id).unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+        let target = t.target.unwrap();
+        assert_eq!(
+            file_sha(&target),
+            expected_sha(92 + i as u64, size),
+            "{target:?}"
+        );
+        targets.push(target);
+    }
+    targets.sort();
+    targets.dedup();
+    assert_eq!(targets.len(), 3, "{targets:?}");
+}
+
+#[tokio::test]
+async fn paused_task_keeps_its_name_from_new_tasks() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-pausedname");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 2u64 << 20;
+    // Server without range support: pausing deletes the partial data, so
+    // only the database knows the name is in use.
+    let mut nt = NewTask::new(
+        format!(
+            "{}/file?size={size}&seed=95&rate=256K&range=0&name=p.bin",
+            s.url()
+        ),
+        &dir,
+    );
+    nt.connections = 1;
+    let a = m.add(nt).unwrap();
+    wait_status(&m, a, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    m.pause(a).await.unwrap();
+    assert_eq!(m.task(a).unwrap().unwrap().target, Some(dir.join("p.bin")));
+
+    let mut nt = NewTask::new(format!("{}/file?size=100K&seed=96", s.url()), &dir);
+    nt.file_name = Some("p.bin".into());
+    let b = m.add(nt).unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(
+        m.task(b).unwrap().unwrap().target,
+        Some(dir.join("p (1).bin"))
+    );
+
+    m.refresh_url(
+        a,
+        &format!("{}/file?size={size}&seed=95&range=0&name=p.bin", s.url()),
+    )
+    .await
+    .unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(a).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.target, Some(dir.join("p.bin")));
+    assert_eq!(file_sha(&dir.join("p.bin")), expected_sha(95, size));
+    assert_eq!(
+        file_sha(&dir.join("p (1).bin")),
+        expected_sha(96, 100 << 10)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_overwriting_tasks_never_share_a_file() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-overwrite-busy");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 1u64 << 20;
+    let ids: Vec<TaskId> = (0..2)
+        .map(|i| {
+            let mut nt = NewTask::new(
+                format!("{}/file?size={size}&seed={}&rate=256K", s.url(), 97 + i),
+                &dir,
+            );
+            nt.file_name = Some("o.bin".into());
+            nt.overwrite = true;
+            nt.connections = 2;
+            m.add(nt).unwrap()
+        })
+        .collect();
+    m.wait_idle().await.unwrap();
+    let tasks: Vec<_> = ids.iter().map(|id| m.task(*id).unwrap().unwrap()).collect();
+    let done: Vec<_> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.status == TaskStatus::Completed)
+        .collect();
+    let busy: Vec<_> = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Failed)
+        .collect();
+    assert_eq!((done.len(), busy.len()), (1, 1), "{tasks:?}");
+    assert!(
+        busy[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("another download")
+    );
+    let (i, _) = done[0];
+    assert_eq!(
+        file_sha(&dir.join("o.bin")),
+        expected_sha(97 + i as u64, size)
+    );
+}
+
+#[tokio::test]
+async fn restart_downloads_a_changed_file_again() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-restart");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 1024 * 1024;
+    let mut nt = NewTask::new(
+        format!("{}/file?size={size}&seed=65&rate=256K&name=y.bin", s.url()),
+        &dir,
+    );
+    nt.connections = 2;
+    let id = m.add(nt).unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    m.pause(id).await.unwrap();
+    // The file behind the link changed: resuming is refused...
+    m.refresh_url(
+        id,
+        &format!("{}/file?size={size}&seed=66&name=y.bin", s.url()),
+    )
+    .await
+    .unwrap();
+    wait_status(&m, id, TaskStatus::Failed).await;
+    m.resume(id).unwrap();
+    wait_status(&m, id, TaskStatus::Failed).await;
+    assert!(
+        m.task(id)
+            .unwrap()
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("changed")
+    );
+
+    // ... and "download again" starts over with the new file.
+    m.restart(id).await.unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.target, Some(dir.join("y.bin")));
+    assert_eq!(t.downloaded, size);
+    assert_eq!(file_sha(&dir.join("y.bin")), expected_sha(66, size));
+    assert!(!dir.join("y.bin.part").exists());
+}
+
+#[tokio::test]
+async fn restart_after_checksum_mismatch_and_of_finished_task() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-restart-done");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut nt = NewTask::new(
+        format!("{}/file?size=50K&seed=67&name=z.bin", s.url()),
+        &dir,
+    );
+    nt.checksum = Some("0".repeat(64).parse().unwrap());
+    let bad = m.add(nt).unwrap();
+    let good = m
+        .add(NewTask::new(
+            format!("{}/file?size=60K&seed=68&name=w.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(m.task(bad).unwrap().unwrap().status, TaskStatus::Failed);
+    assert_eq!(m.task(good).unwrap().unwrap().status, TaskStatus::Completed);
+
+    // A failed checksum fails again on restart (same file), but runs.
+    m.restart(bad).await.unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(bad).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Failed);
+    assert!(t.error.unwrap().contains("checksum"));
+
+    // Downloading a finished task again keeps the first copy.
+    m.restart(good).await.unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(good).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.target, Some(dir.join("w (1).bin")));
+    assert_eq!(file_sha(&dir.join("w.bin")), expected_sha(68, 60 << 10));
+    assert_eq!(file_sha(&dir.join("w (1).bin")), expected_sha(68, 60 << 10));
+}

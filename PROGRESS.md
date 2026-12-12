@@ -1,8 +1,36 @@
 # PROGRESS
 
-当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。前端框架 React（用户已确认）。
+当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。2026-12-12 审查后修了 4 个 P0 问题（见下）。前端框架 React（用户已确认）。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## 审查后修复 P0（2026-12-12）
+
+用户看过改进清单后选了先修 P0 四项（同名覆盖、同名任务互相写坏、远端变化后卡死、隔离标记），其余清单项（阻止睡眠、右键菜单、真机联调、发布流水线等）待定。
+
+### 做了什么
+- 文件名冲突：任务带文件名时默认不再覆盖同名文件，改存 `名字 (1).扩展名`；只有"替换"或冲突策略"覆盖"才替换（`NewTask::overwrite` / 数据库 `overwrite` 列）。引擎新增 `Output::Named`。
+- 目标文件互斥：`engine::targets` 记录正在下载的目标，选名字和占用在一把锁里；`TargetCheck` 让任务管理器把暂停/失败/排队中任务的目标（数据库 `target_in_use`）排除在外。两个"替换"任务指向同一文件时后者报 `Error::TargetBusy`。
+- 重新下载：`Manager::restart`、`ydm task restart ID`、桌面端详情面板"重新下载"。删掉未完成数据从头下；已完成的文件保留，新文件另起名字（`overwrite` 任务则替换）。
+- 隔离标记：`engine::quarantine`，任务完成后经 `osascript` 的 JavaScript 桥调用 `NSURLQuarantinePropertiesKey`，代理名 YDM、类型 WebDownload，记录下载地址和来源页面（去掉账号密码）。
+- 测试：引擎 2 个（`Output::Named`、同时下载不共用文件）、任务管理器 6 个、CLI 1 个、隔离标记单元测试（URL 清洗；macOS 上实际写入并用 `xattr` 读回）。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+mkdir -p /tmp/ydm-demo && echo mine > /tmp/ydm-demo/report.pdf
+cargo run -p ydm-cli -- task --db /tmp/ydm-demo/t.db add 'http://127.0.0.1:8080/file?size=64K' -d /tmp/ydm-demo -o report.pdf
+cargo run -p ydm-cli -- task --db /tmp/ydm-demo/t.db run && ls /tmp/ydm-demo   # report.pdf 不变，新文件是 report (1).pdf
+cargo run -p ydm-cli -- task --db /tmp/ydm-demo/t.db restart 1 && cargo run -p ydm-cli -- task --db /tmp/ydm-demo/t.db run
+xattr -p com.apple.quarantine ~/Downloads/<用 YDM 下载的文件>   # macOS：应含 ";YDM;"
+```
+
+### 没做什么
+- 隔离标记只在任务管理器（桌面端、`ydm task run`）里加；`ydm download` 单次下载不加（和 curl 一样）。Finder"来源"（`kMDItemWhereFroms`）没写。
+
+### 已知问题
+- 隔离标记的实际效果（Gatekeeper 弹框显示来源网站）需要在真机上确认；CI 只验证属性写进去了。
+- 已有数据库里因旧 bug 共用同一个目标文件、都没下完的任务，继续时会报"另一个下载正在保存到这个文件"，点"重新下载"即可分开。
 
 ## Phase 7 打磨与发布（2026-12-12）
 

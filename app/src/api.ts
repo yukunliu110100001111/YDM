@@ -32,6 +32,7 @@ export interface TaskInfo {
   media: MediaSpec | null;
   auth_user?: string | null;
   checksum?: string | null;
+  overwrite?: boolean;
 }
 
 export type MediaKind = "hls" | "dash" | "ytdlp";
@@ -249,6 +250,7 @@ export const api = {
   removeTask: (id: number, deleteFile: boolean) =>
     invoke<void>("remove_task", { id, deleteFile }),
   refreshTaskUrl: (id: number, url: string) => invoke<void>("refresh_task_url", { id, url }),
+  restartTask: (id: number) => invoke<void>("restart_task", { id }),
   setTaskRateLimit: (id: number, bps: number) => invoke<void>("set_task_rate_limit", { id, bps }),
   setTaskCategory: (id: number, category: string) =>
     invoke<void>("set_task_category", { id, category }),
