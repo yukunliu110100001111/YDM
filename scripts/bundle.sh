@@ -30,6 +30,8 @@ if [[ $universal == 1 ]]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
   for t in aarch64-apple-darwin x86_64-apple-darwin; do
     cargo build --release -p ydm-native-host --target "$t"
+    # tauri-build checks the per-architecture name while compiling each slice.
+    cp "target/$t/release/ydm-native-host" "$bin/ydm-native-host-$t"
   done
   lipo -create -output "$bin/ydm-native-host-universal-apple-darwin" \
     target/aarch64-apple-darwin/release/ydm-native-host \

@@ -2,6 +2,11 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · CI：修通用版打包；Safari 构建通过
+
+- 通用版（Apple Silicon + Intel）打包时，Tauri 分别编译两个架构，每次都要找对应架构名字的原生宿主文件；`scripts/bundle.sh` 现在除了合并好的通用版，也放一份各架构的。
+- Safari 构建任务已通过。
+
 ## 2026-12-12 · CI：Safari 构建固定 bundle id
 
 - 转换器只给扩展用了指定的前缀，主程序的 id 按名字另起（`app.ydm.desktop.YDM-for-Safari`），Xcode 要求扩展 id 以主程序 id 开头而拒绝构建。`scripts/safari.sh` 现在把两者固定为 `app.ydm.desktop.safari` 和 `app.ydm.desktop.safari.Extension`。
