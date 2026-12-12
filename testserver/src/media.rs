@@ -265,7 +265,14 @@ pub(crate) async fn all(
     let mut fq = HashMap::new();
     fq.insert("size".to_string(), (o.segments * o.seg_size).to_string());
     fq.insert("seed".to_string(), track_seed(o.seed, &track).to_string());
-    crate::file_handler(state, axum::http::Method::GET, headers, Query(fq)).await
+    crate::file_handler(
+        state,
+        axum::http::Method::GET,
+        axum::http::Uri::from_static("/file"),
+        headers,
+        Query(fq),
+    )
+    .await
 }
 
 /// DASH manifest over the same tracks and segments as the HLS routes

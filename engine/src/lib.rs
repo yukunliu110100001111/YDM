@@ -16,22 +16,29 @@
 // (SPEC §8). Tests may still use unwrap/expect.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod auth;
+pub mod batch;
 pub mod cancel;
 pub mod category;
+pub mod checksum;
 pub mod download;
 pub mod error;
 pub mod filename;
+pub mod ftp;
 pub mod limit;
 pub mod manager;
 pub mod media;
 pub mod probe;
 pub mod progress;
+pub mod proxy;
 pub mod retry;
 pub mod settings;
 pub mod state;
 pub mod store;
 
+pub use auth::Credentials;
 pub use cancel::CancelToken;
+pub use checksum::{Checksum, HashAlgo};
 pub use download::{
     Completed, DownloadRequest, Engine, EngineConfig, MAX_CONNECTIONS, OnStarted, Output,
     SlowPolicy, Started,
@@ -44,6 +51,7 @@ pub use manager::{
 };
 pub use probe::RemoteInfo;
 pub use progress::{Progress, ProgressSnapshot, SegmentState};
+pub use proxy::{ProxyMode, ProxySettings};
 pub use retry::RetryPolicy;
 pub use store::{FileStore, StateStore};
 

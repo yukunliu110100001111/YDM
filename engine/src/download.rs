@@ -9,7 +9,7 @@ use std::{
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -22,21 +22,24 @@ use tokio::task::JoinSet;
 
 use crate::{
     CancelToken, Error, Result,
+    auth::{self, Authorizer, Credentials},
+    checksum::Checksum,
     filename::{self, part_path},
     limit::{HostLimiter, HostSlot, RateLimiter},
     probe::{self, RemoteInfo, parse_content_range},
     progress::{Progress, Segment, SegmentState, plan_segments},
+    proxy::ProxySettings,
     retry::RetryPolicy,
     state::{STATE_VERSION, SavedState},
     store::{FileStore, StateStore},
 };
 
 /// Data is buffered per connection up to this size before a positioned write.
-const WRITE_BUF: usize = 256 * 1024;
+pub(crate) const WRITE_BUF: usize = 256 * 1024;
 
 /// Flush buffered data at least this often so progress stays live on slow
 /// connections.
-const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Slow connections are only reconnected if this much is left in their range.
 const SLOW_MIN_REMAINING: u64 = 512 * 1024;
@@ -57,6 +60,9 @@ pub struct EngineConfig {
     /// [`Engine::global_limit`].
     pub global_rate_limit: u64,
     pub slow: SlowPolicy,
+    /// System proxy (default), no proxy or a manual HTTP/HTTPS/SOCKS5 proxy.
+    /// Changeable later via [`Engine::set_proxy`].
+    pub proxy: ProxySettings,
 }
 
 impl Default for EngineConfig {
@@ -68,6 +74,7 @@ impl Default for EngineConfig {
             max_connections_per_host: 16,
             global_rate_limit: 0,
             slow: SlowPolicy::default(),
+            proxy: ProxySettings::default(),
         }
     }
 }
@@ -120,6 +127,11 @@ pub struct DownloadRequest {
     pub restart: bool,
     /// Per-download speed limit; shared so it can be changed while running.
     pub rate_limit: Option<Arc<RateLimiter>>,
+    /// User name and password for HTTP Basic/Digest or FTP. Credentials in
+    /// the URL (`http://user:pass@host/`) are used when this is `None`.
+    pub auth: Option<Credentials>,
+    /// Verify the finished file against this MD5 / SHA-256.
+    pub checksum: Option<Checksum>,
 }
 
 impl DownloadRequest {
@@ -134,6 +146,8 @@ impl DownloadRequest {
             retry: RetryPolicy::default(),
             restart: false,
             rate_limit: None,
+            auth: None,
+            checksum: None,
         }
     }
 }
@@ -164,10 +178,11 @@ pub struct Started {
 /// per-host limits and the global speed limit apply to all downloads.
 #[derive(Debug, Clone)]
 pub struct Engine {
-    pub(crate) client: Client,
+    client: Arc<RwLock<Client>>,
+    config: Arc<RwLock<EngineConfig>>,
     pub(crate) hosts: Arc<HostLimiter>,
     pub(crate) global: Arc<RateLimiter>,
-    slow: SlowPolicy,
+    pub(crate) slow: SlowPolicy,
 }
 
 pub const MAX_CONNECTIONS: usize = 32;
@@ -177,21 +192,52 @@ pub type OnStarted = Box<dyn FnOnce(&Started) + Send>;
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Result<Self> {
-        let client = Client::builder()
-            // One TCP connection per segment: HTTP/2 would multiplex all
-            // segments over one connection and defeat per-connection limits.
-            .http1_only()
-            .user_agent(config.user_agent)
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(config.read_timeout)
-            .build()
-            .map_err(Error::Network)?;
+        let client = build_client(&config)?;
         Ok(Self {
-            client,
+            client: Arc::new(RwLock::new(client)),
             hosts: HostLimiter::new(config.max_connections_per_host),
             global: RateLimiter::new(config.global_rate_limit),
-            slow: config.slow,
+            slow: config.slow.clone(),
+            config: Arc::new(RwLock::new(config)),
         })
+    }
+
+    /// The shared HTTP client (cheap to clone).
+    pub(crate) fn client(&self) -> Client {
+        match self.client.read() {
+            Ok(c) => c.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Change the proxy. Downloads started afterwards use it; running
+    /// downloads keep their connections until they reconnect.
+    pub fn set_proxy(&self, proxy: ProxySettings) -> Result<()> {
+        let mut cfg = match self.config.read() {
+            Ok(c) => c.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        if cfg.proxy == proxy {
+            return Ok(());
+        }
+        cfg.proxy = proxy;
+        let client = build_client(&cfg)?;
+        if let Ok(mut c) = self.client.write() {
+            *c = client;
+        }
+        if let Ok(mut c) = self.config.write() {
+            *c = cfg;
+        }
+        tracing::info!("proxy settings changed");
+        Ok(())
+    }
+
+    /// The current proxy settings.
+    pub fn proxy(&self) -> ProxySettings {
+        match self.config.read() {
+            Ok(c) => c.proxy.clone(),
+            Err(p) => p.into_inner().proxy.clone(),
+        }
     }
 
     /// The global speed limiter; call `set_rate` on it to change the limit
@@ -207,21 +253,74 @@ impl Engine {
 
     /// Probe a URL without downloading it.
     pub async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<RemoteInfo> {
-        let url = parse_url(url)?;
-        probe::probe(&self.client, &url, &header_map(headers)?).await
+        self.probe_auth(url, headers, None).await
+    }
+
+    /// Probe with optional credentials (also taken from the URL).
+    pub async fn probe_auth(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        creds: Option<Credentials>,
+    ) -> Result<RemoteInfo> {
+        let url = parse_any_url(url)?;
+        if url.scheme() == "ftp" {
+            return crate::ftp::probe(&url, creds).await;
+        }
+        let (url, auth) = split_auth(url, creds);
+        let headers = header_map(headers)?;
+        let cancel = CancelToken::new();
+        if let Some(a) = &auth {
+            self.authenticate(&url, &headers, a, &cancel).await?;
+        }
+        probe::probe(&self.client(), &url, &headers, auth.as_deref()).await
+    }
+
+    /// Learn the server's authentication scheme with one unauthenticated
+    /// request.
+    async fn authenticate(
+        &self,
+        url: &Url,
+        headers: &HeaderMap,
+        auth: &Authorizer,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        let rb = self
+            .client()
+            .get(url.clone())
+            .headers(headers.clone())
+            .header(header::RANGE, "bytes=0-0");
+        let resp = tokio::select! {
+            r = rb.send() => r?,
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+        };
+        if resp.status() == StatusCode::UNAUTHORIZED && !auth.challenge(resp.headers()) {
+            // Unknown scheme: Basic is the only thing left to try.
+            auth.assume_basic();
+        }
+        Ok(())
     }
 
     async fn probe_with_retry(
         &self,
         url: &Url,
         headers: &HeaderMap,
+        auth: Option<&Authorizer>,
         retry: &RetryPolicy,
         cancel: &CancelToken,
     ) -> Result<RemoteInfo> {
         let mut attempt = 0;
+        let mut authed = false;
         loop {
+            let client = self.client();
             let res = tokio::select! {
-                r = probe::probe(&self.client, url, headers) => r,
+                r = async {
+                    if let (Some(a), false) = (auth, authed) {
+                        self.authenticate(url, headers, a, cancel).await?;
+                        authed = true;
+                    }
+                    probe::probe(&client, url, headers, auth).await
+                } => r,
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
             };
             match res {
@@ -262,12 +361,36 @@ impl Engine {
         store: Arc<dyn StateStore>,
         on_started: Option<OnStarted>,
     ) -> Result<Completed> {
-        let url = parse_url(&req.url)?;
+        let url = parse_any_url(&req.url)?;
+        let checksum = req.checksum.clone();
+        let done = if url.scheme() == "ftp" {
+            crate::ftp::download(self, &req, url, progress, cancel, store, on_started).await?
+        } else {
+            self.download_http(req, url, progress, cancel, store, on_started)
+                .await?
+        };
+        if let Some(c) = &checksum {
+            tracing::info!(path = %done.path.display(), algo = c.algo.name(), "verifying checksum");
+            crate::checksum::verify_async(&done.path, c).await?;
+        }
+        Ok(done)
+    }
+
+    async fn download_http(
+        &self,
+        req: DownloadRequest,
+        url: Url,
+        progress: Arc<Progress>,
+        cancel: CancelToken,
+        store: Arc<dyn StateStore>,
+        on_started: Option<OnStarted>,
+    ) -> Result<Completed> {
+        let (url, auth) = split_auth(url, req.auth.clone());
         let headers = header_map(&req.headers)?;
         let connections = req.connections.clamp(1, MAX_CONNECTIONS);
 
         let info = self
-            .probe_with_retry(&url, &headers, &req.retry, &cancel)
+            .probe_with_retry(&url, &headers, auth.as_deref(), &req.retry, &cancel)
             .await?;
         tracing::info!(
             url = %info.final_url, size = ?info.size, ranges = info.accepts_ranges,
@@ -286,9 +409,11 @@ impl Engine {
             limiters.push(l.clone());
         }
         let ctx = Ctx {
-            client: self.client.clone(),
+            client: self.client(),
             url: info.final_url.clone(),
             headers,
+            auth,
+            ftp: None,
             retry: req.retry.clone(),
             progress,
             cancel,
@@ -337,6 +462,38 @@ impl Engine {
     }
 }
 
+fn build_client(config: &EngineConfig) -> Result<Client> {
+    let b = Client::builder()
+        // One TCP connection per segment: HTTP/2 would multiplex all
+        // segments over one connection and defeat per-connection limits.
+        .http1_only()
+        .user_agent(config.user_agent.clone())
+        .connect_timeout(config.connect_timeout)
+        .read_timeout(config.read_timeout);
+    config.proxy.apply(b)?.build().map_err(Error::Network)
+}
+
+/// Move credentials out of the URL (or use `creds`) into an authorizer.
+fn split_auth(url: Url, creds: Option<Credentials>) -> (Url, Option<Arc<Authorizer>>) {
+    let from_url = Credentials::from_url(&url);
+    let url = if from_url.is_some() {
+        auth::strip_credentials(&url)
+    } else {
+        url
+    };
+    let auth = creds.or(from_url).map(|c| Arc::new(Authorizer::new(c)));
+    (url, auth)
+}
+
+/// Parse an http(s) or ftp URL.
+pub(crate) fn parse_any_url(s: &str) -> Result<Url> {
+    let url = Url::parse(s.trim()).map_err(|e| Error::InvalidUrl(format!("{s}: {e}")))?;
+    match url.scheme() {
+        "http" | "https" | "ftp" => Ok(url),
+        other => Err(Error::InvalidUrl(format!("unsupported scheme {other}"))),
+    }
+}
+
 pub(crate) fn parse_url(s: &str) -> Result<Url> {
     let url = Url::parse(s).map_err(|e| Error::InvalidUrl(format!("{s}: {e}")))?;
     match url.scheme() {
@@ -376,7 +533,7 @@ fn load_state_lenient(store: &dyn StateStore, target: &Path) -> Option<SavedStat
 }
 
 /// Pick the final path and any saved state to resume from.
-fn resolve_target(
+pub(crate) fn resolve_target(
     req: &DownloadRequest,
     info: &RemoteInfo,
     store: &dyn StateStore,
@@ -422,18 +579,21 @@ fn resolve_target(
 }
 
 /// Shared per-download context for the connection workers.
-struct Ctx {
-    client: Client,
-    url: Url,
-    headers: HeaderMap,
-    retry: RetryPolicy,
-    progress: Arc<Progress>,
-    cancel: CancelToken,
-    host: Arc<HostSlot>,
-    limiters: Vec<Arc<RateLimiter>>,
-    store: Arc<dyn StateStore>,
-    slow: SlowPolicy,
-    min_split: u64,
+pub(crate) struct Ctx {
+    pub(crate) client: Client,
+    pub(crate) url: Url,
+    pub(crate) headers: HeaderMap,
+    pub(crate) auth: Option<Arc<Authorizer>>,
+    /// Set for `ftp://` downloads: segments are fetched over FTP.
+    pub(crate) ftp: Option<Arc<crate::ftp::FtpTarget>>,
+    pub(crate) retry: RetryPolicy,
+    pub(crate) progress: Arc<Progress>,
+    pub(crate) cancel: CancelToken,
+    pub(crate) host: Arc<HostSlot>,
+    pub(crate) limiters: Vec<Arc<RateLimiter>>,
+    pub(crate) store: Arc<dyn StateStore>,
+    pub(crate) slow: SlowPolicy,
+    pub(crate) min_split: u64,
 }
 
 /// Check that saved state still describes the remote file.
@@ -474,7 +634,7 @@ pub(crate) fn io_context(e: io::Error, what: &Path) -> Error {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn segmented(
+pub(crate) async fn segmented(
     ctx: Ctx,
     req: &DownloadRequest,
     info: &RemoteInfo,
@@ -766,7 +926,10 @@ async fn run_segment(
             return Err(Error::Cancelled);
         }
         let before = seg.pos();
-        let res = fetch_range(ctx, seg, file, validator).await;
+        let res = match &ctx.ftp {
+            Some(t) => crate::ftp::fetch_range(ctx, t, seg, file).await,
+            None => fetch_range(ctx, seg, file, validator).await,
+        };
         let err = match res {
             Ok(()) => continue,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -791,10 +954,10 @@ async fn run_segment(
 }
 
 /// Decrements the active-connection counter when dropped.
-struct ActiveGuard<'a>(&'a Progress);
+pub(crate) struct ActiveGuard<'a>(&'a Progress);
 
 impl<'a> ActiveGuard<'a> {
-    fn new(p: &'a Progress) -> Self {
+    pub(crate) fn new(p: &'a Progress) -> Self {
         p.connection_started();
         Self(p)
     }
@@ -807,7 +970,7 @@ impl Drop for ActiveGuard<'_> {
 }
 
 /// Write `buf` at `offset` on a blocking thread.
-async fn write_at(file: &Arc<File>, buf: Vec<u8>, offset: u64) -> Result<()> {
+pub(crate) async fn write_at(file: &Arc<File>, buf: Vec<u8>, offset: u64) -> Result<()> {
     let file = file.clone();
     tokio::task::spawn_blocking(move || file.write_all_at(&buf, offset))
         .await
@@ -828,7 +991,7 @@ pub(crate) fn retry_after(resp: &Response) -> Option<Duration> {
 }
 
 /// Apply all speed limits to `n` bytes.
-async fn throttle(ctx: &Ctx, n: usize) {
+pub(crate) async fn throttle(ctx: &Ctx, n: usize) {
     for l in &ctx.limiters {
         l.acquire(n).await;
     }
@@ -852,10 +1015,8 @@ async fn fetch_range(
     if pos >= end {
         return Ok(());
     }
-    let mut rb = ctx
-        .client
-        .get(ctx.url.clone())
-        .headers(ctx.headers.clone())
+    let rb = ctx.client.get(ctx.url.clone()).headers(ctx.headers.clone());
+    let mut rb = auth::apply(ctx.auth.as_deref(), rb, "GET", &ctx.url)
         .header(header::RANGE, format!("bytes={pos}-{}", end - 1));
     if let Some(v) = validator {
         rb = rb.header(header::IF_RANGE, v);
@@ -971,7 +1132,7 @@ async fn fetch_range(
 
 /// Plain single-connection download for servers without range support or
 /// without a known size. Cannot resume; a retry starts from byte 0.
-async fn single_stream(
+pub(crate) async fn single_stream(
     ctx: Ctx,
     info: &RemoteInfo,
     target: PathBuf,
@@ -991,7 +1152,11 @@ async fn single_stream(
     let written = loop {
         let file = Arc::new(File::create(&part).map_err(|e| io_context(e, &part))?);
         ctx.progress.set_stream_bytes(0);
-        match stream_once(&ctx, &file).await {
+        let res = match &ctx.ftp {
+            Some(t) => crate::ftp::stream_once(&ctx, t, &file).await,
+            None => stream_once(&ctx, &file).await,
+        };
+        match res {
             Ok(n) => break n,
             Err(Error::Cancelled) => {
                 remove_if_exists(&part)?;
@@ -1036,7 +1201,12 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
     let resp = tokio::select! {
-        r = ctx.client.get(ctx.url.clone()).headers(ctx.headers.clone()).send() => r?,
+        r = auth::apply(
+            ctx.auth.as_deref(),
+            ctx.client.get(ctx.url.clone()).headers(ctx.headers.clone()),
+            "GET",
+            &ctx.url,
+        ).send() => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
     if !resp.status().is_success() {

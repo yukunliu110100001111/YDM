@@ -158,7 +158,7 @@ async fn get(
     .ok_or(Error::Cancelled)?;
     let mut rb = ctx
         .engine
-        .client
+        .client()
         .get(url.clone())
         .headers(ctx.headers.clone());
     if let Some(r) = range {

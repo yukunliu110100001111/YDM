@@ -472,7 +472,8 @@ async fn invalid_inputs_are_rejected() {
     let e = engine();
     let err = e
         .download(
-            request("ftp://example.com/x".into(), &dir),
+            // ftp:// became a supported scheme in Phase 6.
+            request("gopher://example.com/x".into(), &dir),
             Progress::new(),
             CancelToken::new(),
         )

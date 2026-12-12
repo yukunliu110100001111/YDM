@@ -7,6 +7,7 @@ use reqwest::{
 
 use crate::{
     Error, Result,
+    auth::Authorizer,
     filename::{self, FALLBACK_NAME},
 };
 
@@ -94,12 +95,14 @@ fn check_status(resp: &Response) -> Result<()> {
 
 /// Probe `url`: HEAD first; if HEAD fails or does not clearly advertise
 /// ranges, verify with `GET` + `Range: bytes=0-0`.
-pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<RemoteInfo> {
-    let head = client
-        .head(url.clone())
-        .headers(headers.clone())
-        .send()
-        .await;
+pub async fn probe(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+    auth: Option<&Authorizer>,
+) -> Result<RemoteInfo> {
+    let rb = client.head(url.clone()).headers(headers.clone());
+    let head = crate::auth::apply(auth, rb, "HEAD", url).send().await;
 
     let mut info = None;
     match head {
@@ -130,9 +133,8 @@ pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<Re
         }
     }
 
-    let resp = client
-        .get(url.clone())
-        .headers(headers.clone())
+    let rb = client.get(url.clone()).headers(headers.clone());
+    let resp = crate::auth::apply(auth, rb, "GET", url)
         .header(header::RANGE, "bytes=0-0")
         .send()
         .await?;

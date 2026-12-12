@@ -110,9 +110,10 @@ async fn sigkill_then_rerun_resumes_correctly() {
 #[test]
 fn cli_probe_and_errors() {
     let bin = env!("CARGO_BIN_EXE_ydm");
-    // Unsupported scheme → exit code 1 with a message.
+    // Unsupported scheme → exit code 1 with a message (ftp:// became
+    // supported in Phase 6).
     let out = Command::new(bin)
-        .args(["probe", "ftp://x/y"])
+        .args(["probe", "gopher://x/y"])
         .output()
         .unwrap();
     assert!(!out.status.success());

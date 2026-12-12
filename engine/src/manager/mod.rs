@@ -121,6 +121,13 @@ pub struct TaskInfo {
     pub category: String,
     /// Set for HLS/DASH video tasks.
     pub media: Option<MediaSpec>,
+    /// User name for HTTP/FTP authentication (the password stays in the
+    /// database).
+    #[serde(default)]
+    pub auth_user: Option<String>,
+    /// Expected MD5 / SHA-256 of the finished file.
+    #[serde(default)]
+    pub checksum: Option<crate::Checksum>,
 }
 
 /// What to download from an HLS/DASH playlist.
@@ -156,6 +163,10 @@ pub struct NewTask {
     pub category: Option<String>,
     /// HLS/DASH video: download and merge into an MP4.
     pub media: Option<MediaSpec>,
+    /// HTTP Basic/Digest or FTP credentials.
+    pub auth: Option<crate::Credentials>,
+    /// Verify the finished file against this checksum.
+    pub checksum: Option<crate::Checksum>,
 }
 
 impl NewTask {
@@ -170,6 +181,8 @@ impl NewTask {
             paused: false,
             category: None,
             media: None,
+            auth: None,
+            checksum: None,
         }
     }
 }
@@ -351,6 +364,8 @@ impl Manager {
             headers: &t.headers,
             category: &category,
             media: t.media.as_ref(),
+            auth: t.auth.as_ref().filter(|c| !c.user.is_empty()),
+            checksum: t.checksum.as_ref(),
         })?;
         self.emit(Event::Added { id });
         self.inner.wake.notify_one();
@@ -710,6 +725,14 @@ impl Manager {
         req.min_segment = self.inner.cfg.min_segment;
         req.min_split = self.inner.cfg.min_split;
         req.rate_limit = Some(rate);
+        req.checksum = task.checksum.clone();
+        req.auth = match self.inner.db.task_auth(id) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(task = %id, error = %e, "failed to read credentials");
+                None
+            }
+        };
 
         let store = Arc::new(TaskStore {
             db: self.inner.db.clone(),
@@ -910,6 +933,8 @@ mod tests {
                 headers: &[("Cookie".into(), "a=b".into())],
                 category: "other",
                 media: None,
+                auth: None,
+                checksum: None,
             })
             .unwrap();
         let t = db.task(id).unwrap().unwrap();
@@ -937,6 +962,8 @@ mod tests {
                 headers: &[],
                 category: "other",
                 media: None,
+                auth: None,
+                checksum: None,
             })
             .unwrap();
         let store = TaskStore { db: db.clone(), id };

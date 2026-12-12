@@ -2,6 +2,16 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · Phase 6 进行中：认证、代理、校验、FTP（引擎）
+
+- 新依赖（用户已确认）：reqwest 的 `socks` 特性、`md-5`、`sha2`（改为引擎正式依赖）、`suppaftp`（只开 tokio 明文 FTP）。
+- 认证：HTTP Basic 和 Digest（MD5 / SHA-256，含 `-sess`，`qop=auth`）。先发一个不带认证的请求拿到服务器的质询，之后每个分段连接各自算 Digest 响应。也支持写在 URL 里的 `user:pass@`（会从 URL 中去掉）。任务里保存账号，密码不会出现在发给界面的任务信息里。
+- 代理：跟随系统（默认）、不用代理、手动 HTTP / HTTPS / SOCKS5（`socks5h://` 让代理解析域名），可带账号密码；`Engine::set_proxy` 运行中切换，之后开始的下载立即生效。
+- 校验：下载完成后可选校验 MD5 / SHA-256（写法 `sha256:…`、`md5:…` 或直接贴十六进制），不一致时任务失败并保留文件。
+- FTP：`ftp://[user[:pass]@]host/path`，服务器支持 `SIZE` 时多连接分段（每段一条控制连接，`REST` + `RETR`），和 HTTP 共用动态切分、续传、限速和主机限连；不支持 `SIZE` 时单连接下载。5xx 回复（文件不存在、登录失败）不重试。
+- testserver：`/file?auth=basic|digest|digest-sha256`；作为 HTTP 代理时统计 `/stats/proxied`；新增 SOCKS5 代理（`testserver::socks`）和 FTP 服务器（`testserver::ftp`）。
+- 测试：新增 `engine/tests/features.rs` 13 个、任务管理器认证与校验测试 1 个、批量模板测试 1 个。`invalid_inputs_are_rejected` 和 CLI 的 `cli_probe_and_errors` 原来用 `ftp://` 当作不支持的协议，现在 FTP 已支持，改用 `gopher://`，测试意图不变。
+
 ## 2026-12-12 · Phase 5 视频
 
 - 新依赖（用户已确认）：`aes`、`cbc`（AES-128 解密）、`roxmltree`（解析 DASH mpd）。

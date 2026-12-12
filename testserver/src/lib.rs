@@ -21,6 +21,14 @@
 //! | `slow_rate`  | rate for `slow_first` requests                         | `16K`   |
 //! | `retry_after` | `Retry-After` seconds sent with `fail` responses       | none    |
 //! | `head`     | `0` answers HEAD with 405 (tests the GET probe fallback)  | `1`     |
+//! | `auth`     | require `basic`, `digest` (MD5) or `digest-sha256` auth   | none    |
+//! | `user`, `pass` | credentials for `auth`                                | `ydm`, `secret` |
+//!
+//! Requests sent through a proxy (absolute-form request target, e.g.
+//! `GET http://any.host/file HTTP/1.1`) are served normally and counted;
+//! `/stats/proxied` returns that count, so the server doubles as an HTTP
+//! proxy for proxy tests. [`socks`] has a SOCKS5 proxy and [`ftp`] an FTP
+//! server.
 //!
 //! `If-Range` is honoured: a Range is served only if the validator matches
 //! the current ETag or Last-Modified, otherwise the full body is sent (200).
@@ -35,9 +43,12 @@
 //! `/hls/...` serves synthetic HLS streams, see [`media`]. `/static/...`
 //! serves files from a directory (see [`TestServer::spawn_local_with_static`]).
 
+mod auth;
 pub mod content;
 mod crypt;
+pub mod ftp;
 pub mod media;
+pub mod socks;
 
 use std::{
     collections::HashMap,
@@ -100,6 +111,9 @@ pub struct FileOptions {
     pub slow_rate: u64,
     pub retry_after: Option<u32>,
     pub head: bool,
+    pub auth: Option<String>,
+    pub user: String,
+    pub pass: String,
 }
 
 impl Default for FileOptions {
@@ -122,6 +136,9 @@ impl Default for FileOptions {
             slow_rate: 16 * 1024,
             retry_after: None,
             head: true,
+            auth: None,
+            user: "ydm".into(),
+            pass: "secret".into(),
         }
     }
 }
@@ -173,6 +190,18 @@ impl FileOptions {
         }
         o.head = flag("head", o.head)?;
         o.name = q.get("name").cloned();
+        if let Some(a) = q.get("auth") {
+            match a.as_str() {
+                "basic" | "digest" | "digest-sha256" => o.auth = Some(a.clone()),
+                _ => return Err(format!("bad auth: {a}")),
+            }
+        }
+        if let Some(u) = q.get("user") {
+            o.user = u.clone();
+        }
+        if let Some(p) = q.get("pass") {
+            o.pass = p.clone();
+        }
         o.key = q.get("key").cloned();
         Ok(o)
     }
@@ -349,6 +378,7 @@ fn if_range_matches(headers: &HeaderMap, opts: &FileOptions) -> bool {
 pub(crate) async fn file_handler(
     State(state): State<AppState>,
     method: Method,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
@@ -357,6 +387,25 @@ pub(crate) async fn file_handler(
         Err(e) => return bad_request(e),
     };
     let size = opts.size;
+    if let Some(scheme) = &opts.auth {
+        let target = uri
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_default();
+        if let Err(r) = auth::check(
+            scheme,
+            &opts.user,
+            &opts.pass,
+            method.as_str(),
+            &target,
+            &headers,
+        ) {
+            if let Some(key) = &opts.key {
+                state.hit(&format!("{key}:401"));
+            }
+            return r;
+        }
+    }
 
     let mut rate = opts.rate;
     if let Some(key) = &opts.key {
@@ -483,6 +532,24 @@ async fn concurrent_handler(
         .to_string()
 }
 
+async fn proxied_handler(State(state): State<AppState>) -> String {
+    state.get(PROXIED).to_string()
+}
+
+const PROXIED: &str = "\0proxied";
+
+/// Count requests that arrived in absolute form (through a proxy).
+async fn count_proxied(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.uri().authority().is_some() {
+        state.hit(PROXIED);
+    }
+    next.run(req).await
+}
+
 async fn static_handler(State(state): State<AppState>, Path(path): Path<String>) -> Response {
     let Some(root) = &state.static_root else {
         return StatusCode::NOT_FOUND.into_response();
@@ -517,7 +584,12 @@ fn router_with(state: AppState) -> Router {
             "/redirect/{n}/{*rest}",
             get(redirect_handler).head(redirect_handler),
         )
+        .route("/stats/proxied", get(proxied_handler))
         .route("/health", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            count_proxied,
+        ))
         .with_state(state)
 }
 

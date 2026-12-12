@@ -159,7 +159,7 @@ pub fn work_dir(output: &Path) -> PathBuf {
 
 async fn fetch_text(engine: &Engine, url: &Url, headers: &[(String, String)]) -> Result<String> {
     let resp = engine
-        .client
+        .client()
         .get(url.clone())
         .headers(header_map(headers)?)
         .send()

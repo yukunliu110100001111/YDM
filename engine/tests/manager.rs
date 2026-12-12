@@ -444,3 +444,82 @@ async fn categories_and_duplicates() {
     );
     assert!(m.find_duplicates("http://other/", None).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn batch_template_adds_one_task_per_url() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-batch");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let urls = engine::batch::expand(&format!(
+        "{}/file?size=100K&seed=[7-9]&name=part[1-1]-[a-b].bin",
+        s.url()
+    ))
+    .unwrap();
+    assert_eq!(urls.len(), 6);
+    let ids: Vec<TaskId> = urls
+        .iter()
+        .map(|u| m.add(NewTask::new(u.clone(), &dir)).unwrap())
+        .collect();
+    m.wait_idle().await.unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let t = m.task(*id).unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Completed);
+        let seed = 7 + (i / 2) as u64;
+        assert_eq!(
+            file_sha(t.target.as_ref().unwrap()),
+            expected_sha(seed, 100 << 10)
+        );
+    }
+    // Same names from different seeds were numbered, not overwritten.
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 6, "{names:?}");
+}
+
+#[tokio::test]
+async fn tasks_keep_credentials_and_verify_checksums() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-auth");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let size = 150u64 << 10;
+    let sha: String = expected_sha(81, size)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut t = NewTask::new(
+        format!(
+            "{}/file?size={size}&seed=81&auth=digest&name=a.bin",
+            s.url()
+        ),
+        &dir,
+    );
+    t.auth = Some(engine::Credentials::new("ydm", "secret"));
+    t.checksum = Some(sha.parse().unwrap());
+    let ok = m.add(t).unwrap();
+
+    let mut bad = NewTask::new(
+        format!("{}/file?size=10K&seed=82&name=b.bin", s.url()),
+        &dir,
+    );
+    bad.checksum = Some("0".repeat(32).parse().unwrap());
+    let bad = m.add(bad).unwrap();
+    m.wait_idle().await.unwrap();
+
+    let t = m.task(ok).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.auth_user.as_deref(), Some("ydm"));
+    assert_eq!(
+        t.checksum.as_ref().map(|c| c.hex.as_str()),
+        Some(sha.as_str())
+    );
+    // The password is not part of the task info sent to UIs.
+    assert!(!serde_json::to_string(&t).unwrap().contains("secret"));
+    assert_eq!(file_sha(t.target.as_ref().unwrap()), expected_sha(81, size));
+
+    let b = m.task(bad).unwrap().unwrap();
+    assert_eq!(b.status, TaskStatus::Failed);
+    assert!(b.error.unwrap().contains("checksum"));
+}

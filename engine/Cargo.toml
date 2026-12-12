@@ -14,8 +14,11 @@ name = "engine"
 aes.workspace = true
 cbc.workspace = true
 roxmltree.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+suppaftp.workspace = true
 futures-util.workspace = true
-reqwest = { workspace = true, features = ["default-tls", "stream", "system-proxy"] }
+reqwest = { workspace = true, features = ["default-tls", "stream", "system-proxy", "socks"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,7 +27,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-sha2.workspace = true
 testserver.workspace = true
 
 [lints]

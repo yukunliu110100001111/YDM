@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at    INTEGER NOT NULL,
     completed_at  INTEGER,
     category      TEXT NOT NULL DEFAULT 'other',
-    media         TEXT
+    media         TEXT,
+    auth          TEXT,
+    checksum      TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (queue_id, position);
 CREATE TABLE IF NOT EXISTS segments (
@@ -73,8 +75,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    if !cols.iter().any(|c| c == "media") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN media TEXT", [])?;
+    for col in ["media", "auth", "checksum"] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} TEXT"), [])?;
+        }
     }
     Ok(())
 }
@@ -107,6 +111,8 @@ pub(crate) struct NewRow<'a> {
     pub headers: &'a [(String, String)],
     pub category: &'a str,
     pub media: Option<&'a super::MediaSpec>,
+    pub auth: Option<&'a crate::Credentials>,
+    pub checksum: Option<&'a crate::Checksum>,
 }
 
 /// Thread-safe handle to the database.
@@ -197,6 +203,12 @@ impl Db {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| Error::State(e.to_string()))?;
+        let auth = t
+            .auth
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::State(e.to_string()))?;
+        let checksum = t.checksum.map(ToString::to_string);
         let c = self.lock();
         let pos: f64 = c.query_row(
             "SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE queue_id = ?1",
@@ -205,8 +217,8 @@ impl Db {
         )?;
         c.execute(
             "INSERT INTO tasks (url, dir, file_name, queue_id, position, status, connections,
-                                headers, created_at, category, media)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                headers, created_at, category, media, auth, checksum)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 t.url,
                 t.dir.to_string_lossy(),
@@ -218,7 +230,9 @@ impl Db {
                 headers,
                 now(),
                 t.category,
-                media
+                media,
+                auth,
+                checksum
             ],
         )?;
         Ok(TaskId(c.last_insert_rowid()))
@@ -249,7 +263,24 @@ impl Db {
             media: r
                 .get::<_, Option<String>>("media")?
                 .and_then(|m| serde_json::from_str(&m).ok()),
+            auth_user: r
+                .get::<_, Option<String>>("auth")?
+                .and_then(|a| serde_json::from_str::<crate::Credentials>(&a).ok())
+                .map(|c| c.user),
+            checksum: r
+                .get::<_, Option<String>>("checksum")?
+                .and_then(|c| c.parse().ok()),
         })
+    }
+
+    /// Stored credentials of a task (kept out of [`TaskInfo`] so the
+    /// password never reaches the UI).
+    pub(crate) fn task_auth(&self, id: TaskId) -> Result<Option<crate::Credentials>> {
+        let a: Option<Option<String>> = self
+            .lock()
+            .query_row("SELECT auth FROM tasks WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?;
+        Ok(a.flatten().and_then(|a| serde_json::from_str(&a).ok()))
     }
 
     pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {

@@ -73,6 +73,19 @@ pub enum Error {
     /// ffmpeg / yt-dlp missing or failed.
     #[error("{0}")]
     Tool(String),
+
+    /// The finished file does not match the expected MD5 / SHA-256.
+    #[error("{algo} checksum mismatch: expected {expected}, got {actual}")]
+    Checksum {
+        algo: String,
+        expected: String,
+        actual: String,
+    },
+
+    /// FTP failure. `retryable` is false for permanent (5xx) replies such
+    /// as "file not found" or "login incorrect".
+    #[error("FTP error: {message}")]
+    Ftp { message: String, retryable: bool },
 }
 
 impl From<reqwest::Error> for Error {
@@ -98,6 +111,7 @@ impl Error {
             Error::Network(e) => !(e.is_builder() || e.is_redirect()),
             Error::Http { status, .. } => is_retryable_status(*status),
             Error::InvalidResponse(_) | Error::SlowConnection => true,
+            Error::Ftp { retryable, .. } => *retryable,
             Error::Io(_)
             | Error::InvalidUrl(_)
             | Error::InvalidHeader(_)
@@ -108,7 +122,8 @@ impl Error {
             | Error::Cancelled
             | Error::Drm(_)
             | Error::Media(_)
-            | Error::Tool(_) => false,
+            | Error::Tool(_)
+            | Error::Checksum { .. } => false,
         }
     }
 
