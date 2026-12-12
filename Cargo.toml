@@ -46,3 +46,14 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+
+# Debug builds of the async/HTTP/hash stack are ~10x slower than optimized
+# ones; with the whole download suite running in parallel that made the
+# slower macOS Intel CI runner CPU-bound and broke timing assertions.
+# Optimize dependencies (and the test server) even in dev/test builds; our
+# own crates stay at opt-level 0 for fast rebuilds and full debug info.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.testserver]
+opt-level = 2

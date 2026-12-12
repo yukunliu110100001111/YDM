@@ -394,7 +394,8 @@ async fn changed_remote_file_is_detected_on_resume() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     cancel.cancel();
-    assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+    let first = task.await.unwrap();
+    assert!(matches!(first, Err(Error::Cancelled)), "got {first:?}");
 
     // Same target, but the server now has different content (new ETag).
     let mut req2 = req.clone();
@@ -463,7 +464,11 @@ async fn parallel_connections_beat_per_connection_limit() {
         .unwrap();
     let secs = started.elapsed().as_secs_f64();
     assert_eq!(file_sha(&done.path), expected_sha(18, size));
-    assert!(secs < 1.5, "8 connections took {secs:.2}s");
+    assert!(
+        secs < 1.5,
+        "8 connections took {secs:.2}s (used {} connections)",
+        done.connections
+    );
 }
 
 #[tokio::test]

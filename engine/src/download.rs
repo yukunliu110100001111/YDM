@@ -721,6 +721,10 @@ pub(crate) async fn segmented(
     }
 
     // Persist progress periodically and watch for slow connections.
+    // Stopped with a signal rather than `abort()`: aborting would not stop a
+    // save already running on the blocking pool, which could then recreate
+    // the state file after the download has finished and cleared it.
+    let (stop_saver, mut saver_stopped) = tokio::sync::oneshot::channel::<()>();
     let saver = {
         let (ctx, file, target, snapshot_state) = (
             ctx.clone(),
@@ -733,7 +737,10 @@ pub(crate) async fn segmented(
             tick.tick().await;
             let mut slow = SlowDetector::default();
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = &mut saver_stopped => break,
+                }
                 slow.tick(&ctx);
                 let (file, target, st, store) = (
                     file.clone(),
@@ -778,7 +785,8 @@ pub(crate) async fn segmented(
         }
         set.abort_all();
     }
-    saver.abort();
+    let _ = stop_saver.send(());
+    let _ = saver.await;
 
     let finish_state = snapshot_state();
     if let Some(e) = first_err {
