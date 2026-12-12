@@ -359,6 +359,7 @@ export default function App() {
                 onOpen={(id) => act(() => api.openFile(id))}
                 onReveal={(id) => act(() => api.revealFile(id))}
                 onRefresh={(id) => setDialog({ kind: "refresh", id })}
+                onRestart={(id) => act(() => api.restartTask(id))}
                 onRateLimit={(id, bps) => act(() => api.setTaskRateLimit(id, bps))}
               />
             )}

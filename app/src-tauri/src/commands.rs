@@ -160,6 +160,8 @@ pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
         file_name = category::guess_name(&task.url);
     }
     let mut nt = NewTask::new(task.url, dir);
+    // Without it a chosen name that already exists gets a number instead.
+    nt.overwrite = overwrite && file_name.is_some();
     nt.file_name = file_name;
     nt.auth = task.login.and_then(|l| l.credentials());
     nt.checksum = checksum;
@@ -189,6 +191,13 @@ pub async fn remove_task(
     delete_file: bool,
 ) -> CmdResult<()> {
     state.manager.remove(id, delete_file).await.map_err(err)
+}
+
+/// "Download again": start over from scratch (e.g. after the remote file
+/// changed or the checksum did not match).
+#[tauri::command]
+pub async fn restart_task(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
+    state.manager.restart(id).await.map_err(err)
 }
 
 #[tauri::command]

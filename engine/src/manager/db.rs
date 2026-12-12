@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     category      TEXT NOT NULL DEFAULT 'other',
     media         TEXT,
     auth          TEXT,
-    checksum      TEXT
+    checksum      TEXT,
+    overwrite     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (queue_id, position);
 CREATE TABLE IF NOT EXISTS segments (
@@ -79,6 +80,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} TEXT"), [])?;
         }
+    }
+    if !cols.iter().any(|c| c == "overwrite") {
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN overwrite INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -113,6 +120,7 @@ pub(crate) struct NewRow<'a> {
     pub media: Option<&'a super::MediaSpec>,
     pub auth: Option<&'a crate::auth::StoredAuth>,
     pub checksum: Option<&'a crate::Checksum>,
+    pub overwrite: bool,
 }
 
 /// Thread-safe handle to the database.
@@ -217,8 +225,8 @@ impl Db {
         )?;
         c.execute(
             "INSERT INTO tasks (url, dir, file_name, queue_id, position, status, connections,
-                                headers, created_at, category, media, auth, checksum)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                headers, created_at, category, media, auth, checksum, overwrite)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 t.url,
                 t.dir.to_string_lossy(),
@@ -232,7 +240,8 @@ impl Db {
                 t.category,
                 media,
                 auth,
-                checksum
+                checksum,
+                t.overwrite
             ],
         )?;
         Ok(TaskId(c.last_insert_rowid()))
@@ -270,6 +279,7 @@ impl Db {
             checksum: r
                 .get::<_, Option<String>>("checksum")?
                 .and_then(|c| c.parse().ok()),
+            overwrite: r.get("overwrite")?,
         })
     }
 
@@ -402,6 +412,38 @@ impl Db {
                 resumable
             ],
         )?;
+        Ok(())
+    }
+
+    /// Whether a task other than `except` that has not finished saves to
+    /// `path` (its partial data or merge output would be there).
+    pub fn target_in_use(&self, path: &Path, except: TaskId) -> Result<bool> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM tasks WHERE target = ?1 AND id != ?2 AND status != 'completed'
+                 LIMIT 1",
+                params![path.to_string_lossy(), except.0],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Forget everything about an earlier attempt (destination, progress,
+    /// errors) and queue the task to start from scratch.
+    pub fn reset(&self, id: TaskId) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
+        tx.execute(
+            "UPDATE tasks SET status = 'queued', target = NULL, size = NULL, downloaded = 0,
+                    resumable = NULL, state_url = NULL, etag = NULL, last_modified = NULL,
+                    error = NULL, retry_at = NULL, auto_retries = 0, completed_at = NULL
+             WHERE id = ?1",
+            [id.0],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

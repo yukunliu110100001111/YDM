@@ -516,3 +516,80 @@ fn progress_is_send_sync() {
     fn check<T: Send + Sync>() {}
     check::<Arc<Progress>>();
 }
+
+#[tokio::test]
+async fn named_output_numbers_instead_of_replacing() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("named");
+    std::fs::write(dir.join("doc.pdf"), b"keep me").unwrap();
+    let mut req = request(format!("{}/file?size=100K&seed=120", s.url()), &dir);
+    req.output = Output::Named {
+        dir: dir.clone(),
+        name: "doc.pdf".into(),
+    };
+    let done = engine()
+        .download(req, Progress::new(), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(done.path, dir.join("doc (1).pdf"));
+    assert_eq!(std::fs::read(dir.join("doc.pdf")).unwrap(), b"keep me");
+    assert_eq!(file_sha(&done.path), expected_sha(120, 100 << 10));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_downloads_never_share_a_file() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("same-target");
+    let eng = engine();
+    let size = 512u64 << 10;
+    let mut set = tokio::task::JoinSet::new();
+    for seed in 121..125u64 {
+        let mut req = request(
+            format!(
+                "{}/file?size={size}&seed={seed}&rate=256K&name=same.bin",
+                s.url()
+            ),
+            &dir,
+        );
+        req.connections = 2;
+        let eng = eng.clone();
+        set.spawn(async move {
+            let done = eng
+                .download(req, Progress::new(), CancelToken::new())
+                .await
+                .unwrap();
+            (seed, done.path)
+        });
+    }
+    let mut paths = Vec::new();
+    while let Some(r) = set.join_next().await {
+        let (seed, path) = r.unwrap();
+        assert_eq!(file_sha(&path), expected_sha(seed, size), "{path:?}");
+        paths.push(path);
+    }
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 4, "{paths:?}");
+
+    // Exactly the same path at the same time is refused, not shared.
+    let target = dir.join("exact.bin");
+    let slow = |seed: u64| {
+        let mut r = request(
+            format!("{}/file?size={size}&seed={seed}&rate=128K", s.url()),
+            &dir,
+        );
+        r.output = Output::File(target.clone());
+        r
+    };
+    let (a, b) = tokio::join!(
+        eng.download(slow(125), Progress::new(), CancelToken::new()),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            eng.download(slow(126), Progress::new(), CancelToken::new())
+                .await
+        }
+    );
+    a.unwrap();
+    assert!(matches!(b, Err(Error::TargetBusy(_))), "{b:?}");
+    assert_eq!(file_sha(&target), expected_sha(125, size));
+}

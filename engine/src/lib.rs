@@ -33,11 +33,13 @@ pub mod media;
 pub mod probe;
 pub mod progress;
 pub mod proxy;
+pub mod quarantine;
 pub mod retry;
 pub mod schedule;
 pub mod settings;
 pub mod state;
 pub mod store;
+pub mod targets;
 
 pub use auth::Credentials;
 pub use cancel::CancelToken;
@@ -58,6 +60,7 @@ pub use proxy::{ProxyMode, ProxySettings};
 pub use reqwest::Url;
 pub use retry::RetryPolicy;
 pub use store::{FileStore, StateStore};
+pub use targets::TargetCheck;
 
 /// Engine version, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

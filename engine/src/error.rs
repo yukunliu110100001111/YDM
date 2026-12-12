@@ -33,8 +33,12 @@ pub enum Error {
 
     /// The remote file changed since the download started (ETag/Last-Modified
     /// or size differ). The download has to be restarted.
-    #[error("the remote file has changed since the download started")]
+    #[error("the remote file has changed since the download started; download it again")]
     RemoteChanged,
+
+    /// Another download is already writing to this destination.
+    #[error("another download is already saving to {}", .0.display())]
+    TargetBusy(std::path::PathBuf),
 
     /// The finished file does not have the expected size.
     #[error("size mismatch: expected {expected} bytes, got {actual}")]
@@ -117,6 +121,7 @@ impl Error {
             | Error::InvalidHeader(_)
             | Error::RangeIgnored
             | Error::RemoteChanged
+            | Error::TargetBusy(_)
             | Error::SizeMismatch { .. }
             | Error::State(_)
             | Error::Cancelled
@@ -167,6 +172,7 @@ mod tests {
         assert!(!http(403).is_retryable());
         assert!(!http(410).is_retryable());
         assert!(!Error::RemoteChanged.is_retryable());
+        assert!(!Error::TargetBusy("/tmp/a".into()).is_retryable());
         assert!(Error::InvalidResponse("short".into()).is_retryable());
     }
 }

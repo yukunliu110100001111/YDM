@@ -25,9 +25,14 @@ enum TaskCmd {
         url: String,
         #[arg(short = 'd', long, default_value = ".")]
         dir: PathBuf,
-        /// File name (default: from the server).
+        /// File name (default: from the server). If a file of that name
+        /// exists, the download is saved as `name (1).ext` unless
+        /// `--overwrite` is given.
         #[arg(short = 'o', long)]
         name: Option<String>,
+        /// With --name: replace an existing file of that name.
+        #[arg(long, requires = "name")]
+        overwrite: bool,
         #[arg(short = 'n', long, default_value_t = 8,
               value_parser = clap::value_parser!(u16).range(1..=32))]
         connections: u16,
@@ -65,6 +70,12 @@ enum TaskCmd {
         /// Also delete the finished file.
         #[arg(long)]
         delete_file: bool,
+    },
+    /// Download a task again from the start (e.g. after "the remote file
+    /// has changed"); a finished file is kept and the new one gets a free
+    /// name.
+    Restart {
+        id: i64,
     },
     /// Continue an expired download from a new URL.
     Refresh {
@@ -134,6 +145,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
             url,
             dir,
             name,
+            overwrite,
             connections,
             headers,
             queue,
@@ -161,6 +173,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
             for url in urls {
                 let mut nt = NewTask::new(url, dir.clone());
                 nt.file_name = name.clone();
+                nt.overwrite = overwrite;
                 nt.connections = connections as usize;
                 nt.headers = headers.clone();
                 nt.queue = QueueId(queue);
@@ -240,6 +253,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
         TaskCmd::Pause { id } => m.pause(TaskId(id)).await?,
         TaskCmd::Resume { id } => m.resume(TaskId(id))?,
         TaskCmd::Remove { id, delete_file } => m.remove(TaskId(id), delete_file).await?,
+        TaskCmd::Restart { id } => m.restart(TaskId(id)).await?,
         TaskCmd::Refresh { id, url } => m.refresh_url(TaskId(id), &url).await?,
         TaskCmd::Limit { id, rate } => {
             let bps = parse_rate(&rate)
