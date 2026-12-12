@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { TaskProgress } from "../api";
 import { formatBytes, formatSpeed, parseRate, type Row } from "../format";
 import { useT, type Key } from "../i18n";
+import Icon, { categoryIcon, statusIcon } from "./Icon";
 import SegmentBar from "./SegmentBar";
 
 interface Props {
@@ -23,8 +24,18 @@ export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh
   return (
     <section className="details">
       <div className="details-head">
-        <strong className="ellipsis">{row.name}</strong>
-        <span className={`pill st-${task.status}`}>{t(task.status as Key)}</span>
+        <div className={`file-tile cat-${task.category}`}>
+          <Icon name={categoryIcon(task.category)} size={20} />
+        </div>
+        <div className="details-title">
+          <strong className="ellipsis" title={row.name}>
+            {row.name}
+          </strong>
+          <span className={`pill st-${task.status}`}>
+            <Icon name={statusIcon(task.status)} size={12} />
+            {t(task.status as Key)}
+          </span>
+        </div>
         <span className="spacer" />
         {task.status === "completed" && (
           <>
@@ -46,9 +57,17 @@ export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh
       />
       <dl className="grid">
         <dt>{t("address")}</dt>
-        <dd className="ellipsis" title={task.url}>{task.url}</dd>
+        <dd className="wide ellipsis" title={task.url}>
+          {task.url}
+        </dd>
         <dt>{t("saveFolder")}</dt>
-        <dd className="ellipsis">{task.target ?? task.dir}</dd>
+        <dd className="wide ellipsis">{task.target ?? task.dir}</dd>
+        {task.error && (
+          <>
+            <dt>{t("error")}</dt>
+            <dd className="wide error">{task.error}</dd>
+          </>
+        )}
         <dt>{t("downloadedOf")}</dt>
         <dd>
           {formatBytes(row.downloaded)} / {formatBytes(row.total)} {row.speed > 0 && `· ${formatSpeed(row.speed)}`}
@@ -64,12 +83,6 @@ export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh
             <dd>
               {progress.parts_done} / {progress.parts_total}
             </dd>
-          </>
-        )}
-        {task.error && (
-          <>
-            <dt>{t("error")}</dt>
-            <dd className="error">{task.error}</dd>
           </>
         )}
         <dt>{t("speedLimit")}</dt>

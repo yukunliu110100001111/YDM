@@ -895,3 +895,30 @@ async fn restart_after_checksum_mismatch_and_of_finished_task() {
     assert_eq!(file_sha(&dir.join("w.bin")), expected_sha(68, 60 << 10));
     assert_eq!(file_sha(&dir.join("w (1).bin")), expected_sha(68, 60 << 10));
 }
+
+/// A task marked downloading but not (yet, or any more) registered as running
+/// is still in flight, so `wait_idle` must keep waiting. CI once saw
+/// `ydm task run` return while its only task was being started.
+#[tokio::test]
+async fn wait_idle_waits_for_tasks_marked_downloading() {
+    let dir = tempdir("mgr-idle");
+    let mut c = cfg();
+    c.autostart = false;
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), c).unwrap();
+    let id = m
+        .add(NewTask::new("http://127.0.0.1:9/x.bin".to_string(), &dir))
+        .unwrap();
+    m.db()
+        .set_status(id, TaskStatus::Downloading, None)
+        .unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(300), m.wait_idle()).await;
+    assert!(
+        early.is_err(),
+        "wait_idle returned while a task was downloading"
+    );
+    m.db().set_status(id, TaskStatus::Completed, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), m.wait_idle())
+        .await
+        .expect("wait_idle should return once the task is done")
+        .unwrap();
+}
