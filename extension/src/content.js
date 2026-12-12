@@ -14,6 +14,49 @@
     true,
   );
 
+  // ---- Safari (no downloads API): capture plain clicks on file links ----
+  let clickCfg = { active: false, extensions: [] };
+  const refreshCfg = () =>
+    Promise.resolve(ext.runtime.sendMessage({ type: "clickCaptureConfig" }))
+      .then((c) => c && (clickCfg = c))
+      .catch(() => {});
+  if (!ext.downloads) {
+    refreshCfg();
+    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && refreshCfg());
+  }
+  const linkExt = (href) => {
+    try {
+      const u = new URL(href);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      const name = decodeURIComponent(u.pathname.split("/").pop() || "");
+      const i = name.lastIndexOf(".");
+      return i > 0 ? name.slice(i + 1).toLowerCase() : "";
+    } catch {
+      return "";
+    }
+  };
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (!clickCfg.active || e.defaultPrevented || e.button !== 0) return;
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return; // Option = let the browser download
+      const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
+      if (!a || !clickCfg.extensions.includes(linkExt(a.href))) return;
+      e.preventDefault();
+      const href = a.href;
+      const target = a.target;
+      Promise.resolve(ext.runtime.sendMessage({ type: "linkClick", url: href, pageUrl: location.href }))
+        .then((r) => {
+          if (r?.taken) return;
+          // Not for YDM (or YDM unavailable): do what the click would have done.
+          if (target && target !== "_self") window.open(href, target);
+          else location.assign(href);
+        })
+        .catch(() => location.assign(href));
+    },
+    true,
+  );
+
   // ---- "Download this video" button over page videos ----
   let host = null;
   let button = null;

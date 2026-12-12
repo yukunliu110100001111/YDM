@@ -45,14 +45,23 @@ cd app && npx tauri dev     # 运行桌面应用（需要 macOS 或装好 webkit
 浏览器集成（`native-host/` + `extension/`，详见 `docs/browser-integration.md`）：
 
 ```sh
-./scripts/extension.sh          # 扩展单元测试 + 构建 extension/dist/{chrome,firefox}
+./scripts/extension.sh          # 扩展单元测试 + 构建 extension/dist/{chrome,firefox,safari}
 ./scripts/extension.sh --e2e    # 另跑真实 Chromium 端到端测试（Linux）
 target/debug/ydm-native-host --install | --check | --uninstall
+./scripts/safari.sh             # macOS + Xcode：生成并构建 YDM for Safari.app（safari/ 里的 Swift 转发代码）
+```
+
+发布（Phase 7，详见 `docs/release.md`）：
+
+```sh
+./scripts/bundle.sh [--universal]   # YDM.app + DMG，原生宿主打进包内；设置签名/公证/更新密钥环境变量后即签名版
 ```
 
 - 扩展 ID 由 `extension/manifest.json` 的 `key` 决定，必须和 `native-host/src/install.rs` 的 `CHROME_EXTENSION_ID` 一致（有测试检查）。协议版本 `PROTOCOL_VERSION` 在 Rust 和 `extension/src/rules.js` 两处，改一处必须改另一处。
 
-CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。
+CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`；另有 `bundle`（未签名 DMG）和 `safari` 任务。
+
+- 钥匙串（`app/src-tauri/src/keychain.rs`）、更新（`updater.rs`）和 Swift 代码只在 macOS 编译，Linux 上改了要靠 CI 验证。
 
 ## 代码约定
 

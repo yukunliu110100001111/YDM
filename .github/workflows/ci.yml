@@ -64,3 +64,16 @@ jobs:
           name: YDM-dmg
           path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
+
+  safari:
+    name: safari extension (unsigned)
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/safari.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YDM-for-Safari
+          path: target/safari/build/Build/Products/Release/*.app
+          if-no-files-found: error

@@ -140,3 +140,15 @@ test("sniffed list and video source choice", () => {
   assert.deepEqual(pickVideoSource("blob:https://h/1", [sniffed[0]]), { url: "https://h/v.mp4", kind: "file" });
   assert.equal(pickVideoSource("blob:x", []), null);
 });
+
+test("safari click capture: config and decision", async () => {
+  const { clickCaptureConfig, linkClickDecision, DEFAULT_RULES } = await import("../src/rules.js");
+  const rules = { ...DEFAULT_RULES, extensions: ["ZIP", ".dmg"], blocked_domains: ["bad.com"] };
+  assert.deepEqual(clickCaptureConfig(true, true, rules, false), { active: false, extensions: [] });
+  assert.deepEqual(clickCaptureConfig(false, true, rules, false), { active: true, extensions: ["zip", "dmg"] });
+  assert.equal(clickCaptureConfig(false, false, rules, false).active, false);
+  assert.equal(clickCaptureConfig(false, true, rules, true).active, false);
+  assert.equal(linkClickDecision("https://x.com/a.zip?x=1", "https://x.com/", rules).capture, true);
+  assert.equal(linkClickDecision("https://bad.com/a.zip", "https://bad.com/", rules).capture, false);
+  assert.equal(linkClickDecision("https://x.com/page.html", "https://x.com/", rules).capture, false);
+});

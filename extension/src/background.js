@@ -12,7 +12,9 @@ import {
   cookieHeader,
   envelope,
   isAltBypassed,
+  clickCaptureConfig,
   isHttp,
+  linkClickDecision,
   pickVideoSource,
   replyStatus,
   shouldCapture,
@@ -189,12 +191,13 @@ function onCreated(item) {
 }
 
 // Decide as soon as the download exists (URL, type and size are known; this
-// is the only event in Firefox, where the name is known too).
-ext.downloads.onCreated.addListener((item) => {
+// is the only event in Firefox, where the name is known too). Safari has no
+// downloads API: there the content script captures link clicks instead.
+ext.downloads?.onCreated.addListener((item) => {
   onCreated(item).catch((e) => console.warn("YDM:", e));
 });
 
-if (ext.downloads.onDeterminingFilename) {
+if (ext.downloads?.onDeterminingFilename) {
   // Chrome: the real file name (Content-Disposition) arrives later. Downloads
   // that only match by that name are taken over here.
   ext.downloads.onDeterminingFilename.addListener((item, suggest) => {
@@ -232,7 +235,7 @@ async function updateBadge(tabId, list) {
   }
 }
 
-ext.webRequest.onHeadersReceived.addListener(
+ext.webRequest?.onHeadersReceived.addListener(
   (d) => {
     if (d.tabId < 0 || d.statusCode >= 400) return;
     const h = (name) => d.responseHeaders?.find((x) => x.name.toLowerCase() === name)?.value;
@@ -346,6 +349,25 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
     case "altClick":
       altClick = { url: msg.url, time: Date.now() };
       return false;
+    case "clickCaptureConfig":
+      getState().then((s) => respond(clickCaptureConfig(!!ext.downloads, s.enabled, s.rules, appDown(s))));
+      return true;
+    case "linkClick":
+      // Safari: a held link click. Reply {taken} so the page can fall back.
+      (async () => {
+        const state = await getState();
+        const rules = await currentRules(state);
+        if (!linkClickDecision(msg.url, msg.pageUrl, rules).capture) return respond({ taken: false });
+        const item = await buildItem(msg.url, { referrer: msg.pageUrl, pageUrl: msg.pageUrl });
+        const reply = await send({ type: "download", item });
+        if (!reply.ok) {
+          await setStatus(
+            reply.code === "host_unavailable" ? { state: "host_unavailable", error: reply.error } : replyStatus(reply),
+          );
+        }
+        respond({ taken: !!reply.ok });
+      })().catch(() => respond({ taken: false }));
+      return true;
     case "status":
       getState().then((s) => respond({ enabled: s.enabled, status: s.status, rules: s.rules }));
       return true;

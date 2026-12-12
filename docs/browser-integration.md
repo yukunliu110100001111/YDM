@@ -49,3 +49,12 @@ Socket 路径：`~/Library/Application Support/YDM/ydm.sock`（`YDM_SOCKET` 或 
 - `cargo test -p ydm-app`：IPC 处理（规则、下载、批量、版本不符）和真实 socket 往返。
 - `./scripts/extension.sh`：扩展规则单元测试 + 清单静态检查（扩展 ID 与宿主清单一致、协议版本一致、所有文案键在两种语言里都有）。
 - `./scripts/extension.sh --e2e`：在真实 Chromium 里加载扩展 + 真实宿主 + 假 YDM，验证接管（带 Cookie/Referer）、不接管 .txt、Option 点击不接管、YDM 不在时还给浏览器。
+
+## Safari（Phase 7）
+
+Safari 没有 `downloads` API，也不支持 Chrome 式的原生消息宿主，所以做法不同：
+
+- 清单用 `extension/manifest.safari.json`（`./scripts/extension.sh` 生成 `dist/safari`）。
+- 内容脚本接管普通点击的文件链接（规则和 Chrome 相同：扩展名、站点黑白名单、最小大小不可用），交给 YDM；按住 Option 点击仍由 Safari 自己下载；YDM 不可用时回退给浏览器。
+- 扩展的原生部分是 `safari/SafariWebExtensionHandler.swift`：把消息按行写进 `~/Library/Application Support/YDM/ydm.sock`，YDM 没运行时按 bundle id `app.ydm.desktop` 启动它。需要沙盒临时例外权限访问该目录（`scripts/safari.sh` 自动添加）。
+- 构建：`./scripts/safari.sh`（需要 Xcode；设置 `TEAM_ID` 则签名）。未签名版要在 Safari 设置里打开"开发"菜单并允许未签名扩展。详见 `safari/README.md`。

@@ -1,8 +1,38 @@
 # PROGRESS
 
-当前阶段：**Phase 6 完成**（计划任务、批量、剪贴板、代理/认证、校验、FTP、站点抓取），下一阶段 Phase 7（打磨与发布；Safari 扩展开始前先和用户确认方案）。前端框架 React（用户已确认）。
+当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。前端框架 React（用户已确认）。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 7 打磨与发布（2026-12-12）
+
+### 做了什么
+- 打包：`scripts/bundle.sh [--universal]` 构建 YDM.app + DMG，原生消息宿主打进 `YDM.app/Contents/MacOS/`；CI `bundle` 任务构建通用版未签名 DMG 并上传。
+- 签名与公证：`docs/release.md` 写明证书、公证（Apple ID 或 API 密钥）、CI Secret、扩展商店上架步骤。
+- 自动更新：`tauri-plugin-updater`，从 GitHub Releases 的 `latest.json` 检查；启动时自动检查（可关），设置里"立即检查"，有新版时顶部横幅"安装并重启"。公钥编译时由 `YDM_UPDATER_PUBKEY` 注入。
+- 钥匙串：任务密码经 `keyring` 存入 macOS 钥匙串（服务名 `YDM`，账号 `task-<id>`），数据库只留用户名；删除任务时一并删除。
+- 国际化：菜单栏菜单和系统通知跟随语言设置。
+- 性能：空闲时界面每 3 秒取进度，下载中 0.5 秒。
+- Safari：`extension/manifest.safari.json`；Safari 没有下载 API，改由内容脚本接管文件链接点击（按住 Option 点击交给 Safari）；`safari/SafariWebExtensionHandler.swift` 把消息转发到 YDM 的本地 socket；`scripts/safari.sh` 用 `safari-web-extension-converter` 生成并构建 "YDM for Safari.app"；CI `safari` 任务构建未签名版。
+
+### 演示
+```sh
+./scripts/bundle.sh --universal                 # 生成 DMG（macOS）
+open app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/
+./scripts/safari.sh                             # 生成 YDM for Safari.app（需要 Xcode）
+./scripts/extension.sh                          # dist/{chrome,firefox,safari}
+cargo test -p ydm-engine --test manager passwords_go_to_the_secret_store
+```
+
+### 没做什么
+- 实际签名、公证、上架和发布更新：需要你的 Apple 开发者账号、证书和更新签名密钥（步骤见 `docs/release.md`）。
+- 自动更新要求仓库（或 Release 资源）公开可访问。
+- 内置 ffmpeg：许可和体积问题，仍提示 `brew install ffmpeg`。
+- 拖到 Dock 图标打开链接。
+
+### 已知问题
+- Safari 版是独立的 "YDM for Safari.app"，未签名时需要在 Safari"开发"菜单里允许未签名扩展。
+- 钥匙串、更新、Swift 代码只能在 macOS 上编译验证，靠 CI。
 
 ## Phase 6 高级功能（2026-12-12）
 
@@ -29,7 +59,7 @@ cargo test -p ydm-engine --test features      # 认证/代理/校验/FTP/抓取
 ### 没做什么
 - FTPS、FTP 主动模式。
 - 站点抓取不执行 JavaScript；不支持登录后的网页（可以手动加 Cookie 头，界面暂未提供）。
-- 账号密码存在本机 SQLite（明文），改存钥匙串放到 Phase 7。
+- 账号密码存在本机 SQLite（明文）→ Phase 7 已改存钥匙串（macOS）。
 
 ### 已知问题
 - 关机依赖 AppleScript 控制 System Events，第一次需要用户在系统弹窗里允许；被拒绝后关机会失败（日志里有记录）。

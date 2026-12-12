@@ -236,3 +236,19 @@ export function pickVideoSource(src, sniffed) {
   if (files.length) return { url: files[files.length - 1].url, kind: "file" };
   return null;
 }
+
+/**
+ * Browsers without a downloads API (Safari): link clicks are captured by the
+ * content script. `clickCaptureConfig` is what it gets up front (so it can
+ * decide synchronously whether to hold a click); `linkClickDecision` is the
+ * full check afterwards.
+ */
+export function clickCaptureConfig(hasDownloadsApi, enabled, rules, appIsDown) {
+  const r = { ...DEFAULT_RULES, ...(rules || {}) };
+  const active = !hasDownloadsApi && enabled && r.enabled && !appIsDown;
+  return { active, extensions: active ? r.extensions.map(normalizeExt) : [] };
+}
+
+export function linkClickDecision(url, pageUrl, rules) {
+  return shouldCapture({ url, filename: baseName(url), referrer: pageUrl }, rules);
+}

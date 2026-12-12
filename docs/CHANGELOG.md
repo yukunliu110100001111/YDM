@@ -2,6 +2,14 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · Phase 7 完成：Safari 扩展
+
+- Safari：新增 `extension/manifest.safari.json`（无下载权限，Safari 16.4+）；因 Safari 没有下载 API，内容脚本接管文件链接点击交给 YDM（按住 Option 点击仍由 Safari 下载，YDM 未运行时回退给浏览器）。
+- `safari/SafariWebExtensionHandler.swift`：把扩展消息转发到 YDM 的本地 socket，YDM 没开时自动启动它。
+- `scripts/safari.sh`：用 Xcode 的 `safari-web-extension-converter` 生成工程、换入转发代码、加沙盒例外权限并构建；CI 新增 `safari` 任务构建未签名版。
+- 扩展测试新增 Safari 清单和点击接管规则（共 16 个）；`./scripts/check.sh` 和 Chromium 端到端测试通过。
+- PROGRESS.md 写入 Phase 7 小结，SPEC 的全部阶段完成。
+
 ## 2026-12-12 · Phase 7 进行中：打包、签名说明、国际化、空闲性能
 
 - 用户确认 Phase 7 方案：Safari 用 Xcode 转换 + Swift 转发；自动更新加 `tauri-plugin-updater`；密码存钥匙串加 `keyring`。

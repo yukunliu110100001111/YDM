@@ -79,3 +79,14 @@ test("all message keys exist in every locale", () => {
     for (const k of used) assert.ok(msgs[k], `${loc} missing ${k}`);
   }
 });
+
+test("safari manifest mirrors chrome without downloads or key", () => {
+  const safari = json("manifest.safari.json");
+  assert.equal(safari.manifest_version, 3);
+  assert.equal(safari.version, chrome.version);
+  assert.equal(safari.key, undefined);
+  assert.ok(!safari.permissions.includes("downloads"));
+  for (const p of ["nativeMessaging", "cookies", "contextMenus", "storage"]) assert.ok(safari.permissions.includes(p), p);
+  assert.deepEqual(safari.content_scripts, chrome.content_scripts);
+  assert.equal(safari.background.service_worker, chrome.background.service_worker);
+});
