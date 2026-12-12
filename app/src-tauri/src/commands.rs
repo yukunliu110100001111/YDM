@@ -288,6 +288,7 @@ pub fn save_settings(
     m.set_ffmpeg(settings.ffmpeg());
     m.set_ytdlp(settings.ytdlp());
     m.engine().set_proxy(settings.proxy.clone()).map_err(err)?;
+    crate::apply_theme(&app, &settings.appearance);
     *state.settings.write().map_err(err)? = settings.clone();
     crate::tray::relabel(&app);
     Ok(settings)

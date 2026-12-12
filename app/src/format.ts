@@ -148,6 +148,50 @@ export function matchesView(t: TaskInfo, v: View): boolean {
   }
 }
 
+/** Toolbar search: every word must appear in the file name or the address. */
+export function matchesSearch(name: string, url: string, query: string): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return true;
+  const hay = `${name}\n${url}`.toLowerCase();
+  return words.every((w) => hay.includes(w));
+}
+
+/** Counts shown under the toolbar title. */
+export interface Summary {
+  total: number;
+  active: number;
+  /** Combined speed of the active downloads, bytes per second. */
+  speed: number;
+}
+
+export function summarize(tasks: TaskInfo[], speeds: Map<number, number>): Summary {
+  let active = 0;
+  let speed = 0;
+  for (const t of tasks) {
+    if (t.status !== "downloading") continue;
+    active++;
+    speed += speeds.get(t.id) ?? 0;
+  }
+  return { total: tasks.length, active, speed };
+}
+
+/** Which empty-list message to show, if any. */
+export type EmptyKind = "none" | "noTasks" | "emptyView" | "noResults";
+
+export function emptyKind(totalTasks: number, rowsShown: number, query: string): EmptyKind {
+  if (rowsShown > 0) return "none";
+  if (totalTasks === 0) return "noTasks";
+  return query.trim() ? "noResults" : "emptyView";
+}
+
+/** Percentage label for the progress column. */
+export function percentLabel(downloaded: number, total: number | null, completed: boolean): string {
+  if (completed) return "100%";
+  if (!total) return "";
+  const pct = Math.min(100, (downloaded / total) * 100);
+  return pct >= 100 ? "100%" : `${pct.toFixed(1)}%`;
+}
+
 /** Extract downloadable links from dropped/pasted text. */
 export function extractUrls(text: string): string[] {
   const out: string[] = [];

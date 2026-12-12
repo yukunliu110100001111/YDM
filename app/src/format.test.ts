@@ -9,6 +9,7 @@ import {
   sortRows,
   type Row,
 } from "./format";
+import { emptyKind, matchesSearch, percentLabel, summarize } from "./format";
 import { isBatchTemplate, parseExtensions, streamLabel, validChecksum, validTime, videoFileName } from "./format";
 import type { TaskInfo } from "./api";
 
@@ -131,5 +132,40 @@ describe("phase 6 helpers", () => {
     expect(validChecksum(`md5:${"a".repeat(64)}`)).toBe(false);
     expect(validChecksum("xyz")).toBe(false);
     expect(validChecksum("")).toBe(true);
+  });
+});
+
+describe("toolbar and list helpers", () => {
+  it("searches name and address, all words must match", () => {
+    expect(matchesSearch("Big_Buck_Bunny.mp4", "https://cdn.example.com/v/1", "")).toBe(true);
+    expect(matchesSearch("Big_Buck_Bunny.mp4", "https://cdn.example.com/v/1", "bunny")).toBe(true);
+    expect(matchesSearch("Big_Buck_Bunny.mp4", "https://cdn.example.com/v/1", "  EXAMPLE  bunny ")).toBe(true);
+    expect(matchesSearch("Big_Buck_Bunny.mp4", "https://cdn.example.com/v/1", "bunny zip")).toBe(false);
+  });
+  it("summarizes active downloads", () => {
+    const tasks = [
+      task({ id: 1, status: "downloading" }),
+      task({ id: 2, status: "downloading" }),
+      task({ id: 3, status: "paused" }),
+    ];
+    const speeds = new Map([
+      [1, 100],
+      [3, 50],
+    ]);
+    expect(summarize(tasks, speeds)).toEqual({ total: 3, active: 2, speed: 100 });
+    expect(summarize([], speeds)).toEqual({ total: 0, active: 0, speed: 0 });
+  });
+  it("picks the empty-list message", () => {
+    expect(emptyKind(0, 0, "")).toBe("noTasks");
+    expect(emptyKind(0, 0, "x")).toBe("noTasks");
+    expect(emptyKind(5, 0, "")).toBe("emptyView");
+    expect(emptyKind(5, 0, " zip ")).toBe("noResults");
+    expect(emptyKind(5, 2, "zip")).toBe("none");
+  });
+  it("labels progress", () => {
+    expect(percentLabel(386, 1000, false)).toBe("38.6%");
+    expect(percentLabel(1000, 1000, false)).toBe("100%");
+    expect(percentLabel(5, null, true)).toBe("100%");
+    expect(percentLabel(5, null, false)).toBe("");
   });
 });

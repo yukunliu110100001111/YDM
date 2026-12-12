@@ -62,6 +62,22 @@ fn build_manager(settings: &Settings) -> engine::Result<Manager> {
     Ok(m)
 }
 
+/// Match the native window chrome (title bar, sidebar material) to the
+/// appearance setting. The page follows too, through `prefers-color-scheme`.
+pub fn apply_theme(app: &tauri::AppHandle, appearance: &engine::settings::Appearance) {
+    use engine::settings::Appearance;
+    let theme = match appearance {
+        Appearance::System => None,
+        Appearance::Light => Some(tauri::Theme::Light),
+        Appearance::Dark => Some(tauri::Theme::Dark),
+    };
+    if let Some(w) = app.get_webview_window("main") {
+        if let Err(e) = w.set_theme(theme) {
+            tracing::warn!(error = %e, "could not set the window theme");
+        }
+    }
+}
+
 pub fn show_main_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -150,6 +166,7 @@ pub fn run() {
             });
             // Manager::open spawns tasks: run it inside the async runtime.
             let manager = tauri::async_runtime::block_on(async { build_manager(&settings) })?;
+            apply_theme(app.handle(), &settings.appearance);
             app.manage(AppState {
                 manager: manager.clone(),
                 settings: RwLock::new(settings),
