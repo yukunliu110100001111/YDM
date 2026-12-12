@@ -662,9 +662,14 @@ impl Manager {
     /// pending automatic retry count as waiting).
     pub async fn wait_idle(&self) -> Result<()> {
         loop {
+            // `downloading` counts as busy even when nothing is in `running`:
+            // `start` marks a task downloading just before registering it, and
+            // `run` unregisters it just before recording the result. Stale
+            // `downloading` rows from a crash were re-queued by `open`.
             let busy = !self.running().is_empty()
                 || self.tasks()?.iter().any(|t| {
                     t.status == TaskStatus::Queued
+                        || t.status == TaskStatus::Downloading
                         || (t.status == TaskStatus::Failed
                             && self.inner.db.auto_retries(t.id).unwrap_or(0) > 0
                             && self.inner.db.auto_retries(t.id).unwrap_or(0)
