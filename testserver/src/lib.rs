@@ -1,0 +1,381 @@
+//! Local HTTP test server for YDM (SPEC §8).
+//!
+//! Phase 0 ("basic version") supports, via query parameters on `/file`:
+//!
+//! | param      | meaning                                                   | default |
+//! |------------|-----------------------------------------------------------|---------|
+//! | `size`     | file size, e.g. `1024`, `64K`, `10M`, `1G` (binary units) | `1M`    |
+//! | `seed`     | content seed (see [`content`])                            | `1`     |
+//! | `range`    | `1` honour `Range` (206), `0` ignore it (always 200)      | `1`     |
+//! | `rate`     | per-connection limit in bytes/s, e.g. `1M`; `0` = none    | `0`     |
+//! | `length`   | `1` send `Content-Length`, `0` omit it (chunked)          | `1`     |
+//! | `etag`     | `1` send `ETag`                                           | `1`     |
+//! | `lastmod`  | `1` send `Last-Modified`                                  | `1`     |
+//! | `name`     | if set, sent as `Content-Disposition` attachment filename | none    |
+//!
+//! `/redirect/{n}/{rest}` answers `302` to `/redirect/{n-1}/{rest}`, and
+//! `/redirect/0/{rest}` redirects to `/{rest}`; the query string is kept.
+//!
+//! Later phases add: random disconnects, slow start, wrong Content-Length,
+//! mid-download 403 expiry, ETag change, 429 throttling, HLS/DASH.
+
+pub mod content;
+
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, Query, RawQuery},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use bytes::Bytes;
+use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
+
+/// Fixed Last-Modified value; content never changes for a given seed/size.
+pub const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+
+/// Size of each body chunk written to the socket.
+const CHUNK: usize = 16 * 1024;
+
+/// Parse a size like `1024`, `64K`, `10M`, `1G` (binary multiples; an
+/// optional trailing `B`/`iB` is accepted).
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let s = s
+        .strip_suffix("iB")
+        .or_else(|| s.strip_suffix('B'))
+        .unwrap_or(s);
+    let (num, mult) = match s.chars().last()? {
+        'k' | 'K' => (&s[..s.len() - 1], 1u64 << 10),
+        'm' | 'M' => (&s[..s.len() - 1], 1 << 20),
+        'g' | 'G' => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Options for one `/file` request, parsed from the query string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOptions {
+    pub size: u64,
+    pub seed: u64,
+    pub range: bool,
+    pub rate: u64,
+    pub length: bool,
+    pub etag: bool,
+    pub lastmod: bool,
+    pub name: Option<String>,
+}
+
+impl Default for FileOptions {
+    fn default() -> Self {
+        Self {
+            size: 1 << 20,
+            seed: 1,
+            range: true,
+            rate: 0,
+            length: true,
+            etag: true,
+            lastmod: true,
+            name: None,
+        }
+    }
+}
+
+impl FileOptions {
+    fn from_query(q: &HashMap<String, String>) -> Result<Self, String> {
+        let mut o = Self::default();
+        let flag = |k: &str, default: bool| -> Result<bool, String> {
+            match q.get(k).map(String::as_str) {
+                None => Ok(default),
+                Some("1" | "true" | "yes") => Ok(true),
+                Some("0" | "false" | "no") => Ok(false),
+                Some(v) => Err(format!("bad boolean for {k}: {v}")),
+            }
+        };
+        if let Some(v) = q.get("size") {
+            o.size = parse_size(v).ok_or(format!("bad size: {v}"))?;
+        }
+        if let Some(v) = q.get("seed") {
+            o.seed = v.parse().map_err(|_| format!("bad seed: {v}"))?;
+        }
+        if let Some(v) = q.get("rate") {
+            o.rate = parse_size(v).ok_or(format!("bad rate: {v}"))?;
+        }
+        o.range = flag("range", o.range)?;
+        o.length = flag("length", o.length)?;
+        o.etag = flag("etag", o.etag)?;
+        o.lastmod = flag("lastmod", o.lastmod)?;
+        o.name = q.get("name").cloned();
+        Ok(o)
+    }
+
+    /// Strong ETag identifying this file's content.
+    pub fn etag_value(&self) -> String {
+        format!("\"{:x}-{:x}\"", self.seed, self.size)
+    }
+}
+
+/// Result of interpreting a `Range` header against a file of known size.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeReq {
+    /// Serve the whole file (no header, or one we choose to ignore).
+    Full,
+    /// Serve bytes `start..=end`.
+    Partial { start: u64, end: u64 },
+    /// 416 Range Not Satisfiable.
+    Unsatisfiable,
+}
+
+/// Parse a single `bytes=` range. Multi-range requests are answered with the
+/// full body (allowed by RFC 9110).
+fn parse_range(value: &str, size: u64) -> RangeReq {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return RangeReq::Full;
+    };
+    if spec.contains(',') {
+        return RangeReq::Full;
+    }
+    let Some((a, b)) = spec.split_once('-') else {
+        return RangeReq::Full;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    let (start, end) = if a.is_empty() {
+        // suffix range: last N bytes
+        let Ok(n) = b.parse::<u64>() else {
+            return RangeReq::Full;
+        };
+        if n == 0 || size == 0 {
+            return RangeReq::Unsatisfiable;
+        }
+        (size.saturating_sub(n), size - 1)
+    } else {
+        let Ok(start) = a.parse::<u64>() else {
+            return RangeReq::Full;
+        };
+        let end = if b.is_empty() {
+            size.saturating_sub(1)
+        } else {
+            match b.parse::<u64>() {
+                Ok(e) => e.min(size.saturating_sub(1)),
+                Err(_) => return RangeReq::Full,
+            }
+        };
+        (start, end)
+    };
+    if start >= size || start > end {
+        return RangeReq::Unsatisfiable;
+    }
+    RangeReq::Partial { start, end }
+}
+
+/// Stream bytes `start..start+len` of file `seed`, paced to `rate` bytes/s.
+fn body_stream(seed: u64, start: u64, len: u64, rate: u64) -> Body {
+    let began = Instant::now();
+    let stream = futures_util::stream::unfold(0u64, move |sent| async move {
+        if sent >= len {
+            return None;
+        }
+        let n = (len - sent).min(CHUNK as u64) as usize;
+        if rate > 0 {
+            // Wait until sending this chunk keeps us at or under `rate`.
+            let due = began + Duration::from_secs_f64((sent + n as u64) as f64 / rate as f64);
+            tokio::time::sleep_until(due).await;
+        }
+        let chunk = Bytes::from(content::bytes(seed, start + sent, n));
+        Some((Ok::<_, std::convert::Infallible>(chunk), sent + n as u64))
+    });
+    Body::from_stream(stream)
+}
+
+fn bad_request(msg: String) -> Response {
+    (StatusCode::BAD_REQUEST, msg).into_response()
+}
+
+async fn file_handler(
+    method: Method,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let opts = match FileOptions::from_query(&q) {
+        Ok(o) => o,
+        Err(e) => return bad_request(e),
+    };
+    let size = opts.size;
+
+    let range = match (opts.range, headers.get(header::RANGE)) {
+        (true, Some(v)) => parse_range(v.to_str().unwrap_or(""), size),
+        _ => RangeReq::Full,
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp_headers.insert(
+        header::ACCEPT_RANGES,
+        HeaderValue::from_static(if opts.range { "bytes" } else { "none" }),
+    );
+    if opts.etag {
+        if let Ok(v) = HeaderValue::from_str(&opts.etag_value()) {
+            resp_headers.insert(header::ETAG, v);
+        }
+    }
+    if opts.lastmod {
+        resp_headers.insert(
+            header::LAST_MODIFIED,
+            HeaderValue::from_static(LAST_MODIFIED),
+        );
+    }
+    if let Some(name) = &opts.name {
+        match HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            Ok(v) => {
+                resp_headers.insert(header::CONTENT_DISPOSITION, v);
+            }
+            Err(_) => return bad_request(format!("bad name: {name}")),
+        }
+    }
+
+    let (status, start, len) = match range {
+        RangeReq::Full => (StatusCode::OK, 0, size),
+        RangeReq::Partial { start, end } => {
+            let cr = format!("bytes {start}-{end}/{size}");
+            if let Ok(v) = HeaderValue::from_str(&cr) {
+                resp_headers.insert(header::CONTENT_RANGE, v);
+            }
+            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+        }
+        RangeReq::Unsatisfiable => {
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                resp_headers.insert(header::CONTENT_RANGE, v);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
+        }
+    };
+
+    if opts.length {
+        resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
+
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        body_stream(opts.seed, start, len, opts.rate)
+    };
+    (status, resp_headers, body).into_response()
+}
+
+async fn redirect_handler(Path((n, rest)): Path<(u32, String)>, RawQuery(q): RawQuery) -> Response {
+    let query = q.map(|q| format!("?{q}")).unwrap_or_default();
+    let target = if n == 0 {
+        format!("/{rest}{query}")
+    } else {
+        format!("/redirect/{}/{rest}{query}", n - 1)
+    };
+    match HeaderValue::from_str(&target) {
+        Ok(v) => (StatusCode::FOUND, [(header::LOCATION, v)]).into_response(),
+        Err(_) => bad_request("bad redirect target".into()),
+    }
+}
+
+/// Build the test server's router.
+pub fn router() -> Router {
+    Router::new()
+        .route("/file", get(file_handler).head(file_handler))
+        .route(
+            "/redirect/{n}/{*rest}",
+            get(redirect_handler).head(redirect_handler),
+        )
+        .route("/health", get(|| async { "ok" }))
+}
+
+/// A running test server.
+pub struct TestServer {
+    pub addr: SocketAddr,
+    handle: JoinHandle<()>,
+}
+
+impl TestServer {
+    /// Bind to `addr` (use port 0 for a random free port) and serve in the
+    /// background.
+    pub async fn spawn(addr: SocketAddr) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router()).await {
+                tracing::error!("testserver stopped: {e}");
+            }
+        });
+        Ok(Self { addr, handle })
+    }
+
+    /// Spawn on `127.0.0.1` with a random port.
+    pub async fn spawn_local() -> std::io::Result<Self> {
+        Self::spawn(SocketAddr::from(([127, 0, 0, 1], 0))).await
+    }
+
+    /// Base URL, e.g. `http://127.0.0.1:12345`.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1024"), Some(1024));
+        assert_eq!(parse_size("64K"), Some(64 * 1024));
+        assert_eq!(parse_size("10M"), Some(10 << 20));
+        assert_eq!(parse_size("1MiB"), Some(1 << 20));
+        assert_eq!(parse_size("2GB"), Some(2 << 30));
+        assert_eq!(parse_size("x"), None);
+        assert_eq!(parse_size(""), None);
+    }
+
+    #[test]
+    fn ranges() {
+        use RangeReq::*;
+        assert_eq!(
+            parse_range("bytes=0-99", 1000),
+            Partial { start: 0, end: 99 }
+        );
+        assert_eq!(
+            parse_range("bytes=900-", 1000),
+            Partial {
+                start: 900,
+                end: 999
+            }
+        );
+        assert_eq!(
+            parse_range("bytes=-100", 1000),
+            Partial {
+                start: 900,
+                end: 999
+            }
+        );
+        assert_eq!(
+            parse_range("bytes=990-5000", 1000),
+            Partial {
+                start: 990,
+                end: 999
+            }
+        );
+        assert_eq!(parse_range("bytes=1000-", 1000), Unsatisfiable);
+        assert_eq!(parse_range("bytes=5-3", 1000), Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), Full);
+        assert_eq!(parse_range("items=0-1", 1000), Full);
+    }
+}

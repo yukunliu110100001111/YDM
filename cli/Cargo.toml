@@ -1,0 +1,19 @@
+[package]
+name = "ydm-cli"
+description = "YDM command line interface, for testing and debugging the engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ydm"
+path = "src/main.rs"
+
+[dependencies]
+ydm-engine.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

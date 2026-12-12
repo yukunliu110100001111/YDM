@@ -1,0 +1,17 @@
+[package]
+name = "ydm-native-host"
+description = "YDM browser native messaging host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ydm-native-host"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

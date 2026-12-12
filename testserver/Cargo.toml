@@ -1,0 +1,24 @@
+[package]
+name = "testserver"
+description = "Local HTTP test server with fault injection, used by YDM integration tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

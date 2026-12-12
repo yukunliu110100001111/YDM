@@ -1,0 +1,43 @@
+# CLAUDE.md
+
+**开始任何工作前先读 `SPEC.md` 和 `PROGRESS.md`。** SPEC.md 是需求和工作规则（每次只做一个阶段、先给计划等确认、阶段完成标准）；PROGRESS.md 记录当前进度和已知问题。
+
+项目名：**YDM**（SPEC.md 中的 `<app>` 即 YDM）。日志目录将是 `~/Library/Logs/YDM/`。
+
+## 仓库结构
+
+| 目录 | crate / 内容 |
+|------|--------------|
+| `engine/` | `ydm-engine`（lib 名 `engine`），下载核心，不依赖 UI |
+| `cli/` | `ydm-cli`，可执行文件 `ydm` |
+| `native-host/` | `ydm-native-host`，浏览器原生消息宿主 |
+| `testserver/` | 本地 HTTP 测试服务器（lib + bin），集成测试用 |
+| `app/` | Tauri 2 应用（Phase 3） |
+| `extension/` | MV3 浏览器扩展（Phase 4） |
+| `docs/` | 文档、基准结果 |
+| `scripts/` | 格式化 / lint / 测试脚本 |
+
+## 命令
+
+```sh
+./scripts/check.sh          # CI 跑的全部检查：fmt --check + clippy + test
+./scripts/fmt.sh            # 格式化（--check 只检查）
+./scripts/lint.sh           # cargo clippy --workspace --all-targets -- -D warnings
+./scripts/test.sh           # cargo test --workspace（额外参数透传）
+cargo run -p testserver -- --port 8080
+cargo run -p ydm-cli -- info
+```
+
+CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。
+
+## 代码约定
+
+- Rust edition 2024，`cargo fmt` 默认风格；clippy 必须零警告。
+- 依赖版本统一写在根 `Cargo.toml` 的 `[workspace.dependencies]`，crate 里用 `xxx.workspace = true`。新增或更换依赖前先问用户。
+- 禁止 `unsafe`（workspace lint `unsafe_code = "forbid"`）。确有需要先问。
+- engine 里可能失败的 I/O 和网络操作不准 `unwrap()`/`expect()`（engine 对非测试代码 deny 了 `clippy::unwrap_used`/`expect_used`）。错误用 `engine::Error`（thiserror），区分可重试与不可重试。
+- engine 不能把整个文件读进内存；用流式读写和定位写。
+- 每个引擎功能都要有跑在 `testserver` 上的集成测试，结果用 SHA-256 和期望内容比对（`testserver::content` 能按 `(seed, offset)` 生成任意区间的期望字节）。
+- 测试失败就修代码，不删测试、不改断言。
+- 日志用 `tracing`。
+- 每个阶段结束：测试全过、clippy 无警告、给出演示命令、更新 PROGRESS.md、git commit。
