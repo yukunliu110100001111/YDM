@@ -76,7 +76,7 @@ pub async fn probe_url(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AddTask {
     pub url: String,
     pub dir: Option<PathBuf>,
@@ -96,6 +96,11 @@ fn yes() -> bool {
 
 #[tauri::command]
 pub fn add_task(state: State<'_, AppState>, task: AddTask) -> CmdResult<TaskId> {
+    add_task_to(&state, task)
+}
+
+/// Shared by the `add_task` command and browser captures.
+pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
     let s = state.settings.read().map_err(err)?.clone();
     let name = task
         .file_name

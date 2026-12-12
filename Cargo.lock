@@ -5482,6 +5482,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ydm-engine",
+ "ydm-native-host",
 ]
 
 [[package]]
@@ -5516,6 +5517,10 @@ dependencies = [
 [[package]]
 name = "ydm-native-host"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "yoke"

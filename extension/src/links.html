@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>YDM</title>
+    <link rel="stylesheet" href="common.css" />
+    <link rel="stylesheet" href="links.css" />
+  </head>
+  <body>
+    <header>
+      <h1 data-i18n="linksTitle"></h1>
+      <p id="page" class="muted"></p>
+      <div class="bar">
+        <input id="filter" type="search" />
+        <select id="ext"></select>
+        <button id="all" data-i18n="linksSelectAll"></button>
+        <button id="none" data-i18n="linksSelectNone"></button>
+        <span id="count" class="muted"></span>
+        <button id="go" class="primary" data-i18n="linksDownload"></button>
+      </div>
+      <p id="msg"></p>
+    </header>
+    <table>
+      <tbody id="rows"></tbody>
+    </table>
+    <script type="module" src="links.js"></script>
+  </body>
+</html>

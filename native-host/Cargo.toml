@@ -1,17 +1,23 @@
 [package]
 name = "ydm-native-host"
-description = "YDM browser native messaging host"
+description = "YDM browser native messaging host and the app<->host protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "native_host"
+
 [[bin]]
 name = "ydm-native-host"
 path = "src/main.rs"
 
+# Kept deliberately small: no async runtime, no HTTP stack.
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

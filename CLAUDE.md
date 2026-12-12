@@ -38,6 +38,16 @@ cargo run -p ydm-cli -- task --db /tmp/t.db add URL -d /tmp && cargo run -p ydm-
 cd app && npx tauri dev     # 运行桌面应用（需要 macOS 或装好 webkit2gtk 的 Linux）
 ```
 
+浏览器集成（`native-host/` + `extension/`，详见 `docs/browser-integration.md`）：
+
+```sh
+./scripts/extension.sh          # 扩展单元测试 + 构建 extension/dist/{chrome,firefox}
+./scripts/extension.sh --e2e    # 另跑真实 Chromium 端到端测试（Linux）
+target/debug/ydm-native-host --install | --check | --uninstall
+```
+
+- 扩展 ID 由 `extension/manifest.json` 的 `key` 决定，必须和 `native-host/src/install.rs` 的 `CHROME_EXTENSION_ID` 一致（有测试检查）。协议版本 `PROTOCOL_VERSION` 在 Rust 和 `extension/src/rules.js` 两处，改一处必须改另一处。
+
 CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。
 
 ## 代码约定

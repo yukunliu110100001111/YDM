@@ -94,6 +94,16 @@ const en = {
   address: "Address",
   newQueue: "New queue…",
   queueName: "Queue name",
+  captured: "Captured from the browser",
+  useToRefresh: "Use this link to refresh",
+  browserIntegration: "Browser integration",
+  repair: "Repair browser integration",
+  bsOk: "Ready",
+  bsInstalled: "Installed",
+  bsMissing: "Not installed",
+  bsRepair: "Needs repair",
+  bsFailed: "Failed",
+  extensionHint: "Install the YDM extension in your browser, then click Repair if a browser shows a problem.",
 };
 
 export type Key = keyof typeof en;
@@ -191,6 +201,16 @@ const zh: Record<Key, string> = {
   address: "地址",
   newQueue: "新建队列…",
   queueName: "队列名称",
+  captured: "来自浏览器",
+  useToRefresh: "用这个链接刷新",
+  browserIntegration: "浏览器集成",
+  repair: "修复浏览器集成",
+  bsOk: "正常",
+  bsInstalled: "已安装",
+  bsMissing: "未安装该浏览器",
+  bsRepair: "需要修复",
+  bsFailed: "失败",
+  extensionHint: "先在浏览器里安装 YDM 扩展；某个浏览器显示有问题时点“修复”。",
 };
 
 export const dictionaries = { en, zh };

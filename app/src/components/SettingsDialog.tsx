@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type Settings } from "../api";
+import { api, type BrowserStatus, type Settings } from "../api";
 import { formatBytes, parseRate } from "../format";
 import { categoryLabel, useT, type Key } from "../i18n";
 import Modal from "./Modal";
@@ -226,6 +226,7 @@ export default function SettingsDialog({
               onChange={(e) => set("capture", { ...s.capture, allowed_domains: unlines(e.target.value) })}
             />
           </label>
+          <BrowserIntegration />
         </div>
       )}
       {tab === "appearanceTab" && (
@@ -249,5 +250,54 @@ export default function SettingsDialog({
         </div>
       )}
     </Modal>
+  );
+}
+
+const statusKey: Record<BrowserStatus["status"], Key> = {
+  ok: "bsOk",
+  installed: "bsInstalled",
+  missing_browser: "bsMissing",
+  needs_repair: "bsRepair",
+  failed: "bsFailed",
+};
+
+/** Native-host manifest status per browser, with the "repair" button. */
+function BrowserIntegration() {
+  const t = useT();
+  const [list, setList] = useState<BrowserStatus[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api.browserStatus().then(setList).catch((e) => setError(String(e)));
+  }, []);
+  const repair = () =>
+    api
+      .repairBrowsers()
+      .then((l) => {
+        setList(l);
+        setError(null);
+      })
+      .catch((e) => setError(String(e)));
+  return (
+    <fieldset className="browsers">
+      <legend>{t("browserIntegration")}</legend>
+      <p className="muted">{t("extensionHint")}</p>
+      {list && (
+        <table>
+          <tbody>
+            {list.map((b) => (
+              <tr key={b.browser} title={b.detail ?? b.manifest}>
+                <td>{b.browser}</td>
+                <td className={b.status === "needs_repair" || b.status === "failed" ? "warn" : "muted"}>
+                  {t(statusKey[b.status])}
+                  {b.detail ? ` (${b.detail})` : ""}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {error && <p className="error">{error}</p>}
+      <button onClick={repair}>{t("repair")}</button>
+    </fieldset>
   );
 }

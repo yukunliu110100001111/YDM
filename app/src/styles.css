@@ -137,3 +137,9 @@ table.cats td { padding: 2px 4px; }
 
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--danger); color: #fff; padding: 8px 14px; border-radius: 8px; z-index: 20; max-width: 80%; }
 .drop-overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(10,132,255,0.12); border: 3px dashed var(--accent); font-size: 18px; color: var(--accent); pointer-events: none; z-index: 5; }
+
+/* Settings → Browser: native host status */
+fieldset.browsers { border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; margin-top: 8px; }
+fieldset.browsers table { width: 100%; border-collapse: collapse; margin: 4px 0 8px; }
+fieldset.browsers td { padding: 2px 4px; }
+p.warn.row { align-items: center; gap: 8px; }

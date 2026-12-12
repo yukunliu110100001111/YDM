@@ -1,0 +1,83 @@
+{
+  "extName": {
+    "message": "YDM 下载管理器"
+  },
+  "extDescription": {
+    "message": "把下载交给 YDM，多线程加速。"
+  },
+  "menuLink": {
+    "message": "用 YDM 下载此链接"
+  },
+  "menuMedia": {
+    "message": "用 YDM 下载此媒体"
+  },
+  "menuAll": {
+    "message": "用 YDM 下载页面上的所有链接…"
+  },
+  "popupCapture": {
+    "message": "接管浏览器下载"
+  },
+  "popupRetry": {
+    "message": "重新连接"
+  },
+  "statusOk": {
+    "message": "已连接 YDM $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "statusMismatch": {
+    "message": "YDM 和扩展版本不一致，请把两者都更新到最新版。"
+  },
+  "statusAppDown": {
+    "message": "YDM 没有运行，也无法自动启动。"
+  },
+  "statusHostMissing": {
+    "message": "没有安装 YDM，或者浏览器集成需要修复。"
+  },
+  "statusChecking": {
+    "message": "正在检查…"
+  },
+  "hintRepair": {
+    "message": "打开 YDM → 设置 → 浏览器，点“修复浏览器集成”。"
+  },
+  "linksTitle": {
+    "message": "用 YDM 下载链接"
+  },
+  "linksFilter": {
+    "message": "筛选"
+  },
+  "linksAllTypes": {
+    "message": "全部类型"
+  },
+  "linksSelectAll": {
+    "message": "全选"
+  },
+  "linksSelectNone": {
+    "message": "全不选"
+  },
+  "linksSelected": {
+    "message": "已选 $P1$ / $P2$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "linksDownload": {
+    "message": "下载"
+  },
+  "linksAdded": {
+    "message": "已把 $P1$ 个下载加入 YDM。",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  }
+}

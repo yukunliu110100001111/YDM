@@ -1,0 +1,6 @@
+body { width: 260px; padding: 12px; }
+header { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+header .muted { margin-left: auto; font-size: 11px; }
+.switch { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+p { margin: 8px 0; line-height: 1.4; }
+footer { display: flex; justify-content: flex-end; }

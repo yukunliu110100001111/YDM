@@ -1,8 +1,40 @@
 # PROGRESS
 
-当前阶段：**Phase 3 完成（React 版）**，下一阶段 Phase 4（浏览器集成）。前端框架按推荐用了 React，已问用户确认；若选 Svelte 需重写 `app/src`。
+当前阶段：**Phase 4 完成**（浏览器集成，Chrome/Edge/Brave + Firefox），下一阶段 Phase 5（视频）。前端框架按推荐用了 React，已问用户确认；若选 Svelte 需重写 `app/src`。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 4 浏览器集成（2026-12-12）
+
+### 做了什么
+- `native-host`：带版本号的消息协议（`protocol`）、原生消息帧（`framing`）、宿主清单安装/检查/修复/卸载（`install`，Chrome、Chromium、Edge、Brave、Vivaldi、Firefox，只写已安装的浏览器）；宿主程序把消息转发到主程序 Unix socket，主程序没运行时后台启动并等待。
+- `app/src-tauri`：`ipc`（socket 服务、处理 hello/get_rules/download/download_many）、`browser`（启动时安装清单、"修复浏览器集成"、接管排队）。
+- 前端：接管弹窗（带浏览器请求头探测和下载、"用这个链接刷新"过期任务）、设置 → 浏览器 显示各浏览器状态和修复按钮。
+- `extension/`：MV3 扩展（接管、Option 跳过、右键菜单 3 项、链接勾选页、弹窗、中英文），Chrome 和 Firefox 两份清单，`build.sh`。
+- 测试：Rust 新增 16 个（宿主 12、app IPC 4）；扩展 12 个（node --test）；Chromium 端到端测试脚本通过。
+- 详细说明：`docs/browser-integration.md`。
+
+### 演示
+```sh
+cargo build -p ydm-native-host -p ydm-app && ./scripts/extension.sh
+cd app && npx tauri dev          # 启动时自动安装宿主清单
+# Chrome: chrome://extensions → 开发者模式 → 加载 extension/dist/chrome
+# 然后在网页上点一个 .zip 链接 → YDM 弹出新建下载对话框
+target/debug/ydm-native-host --check   # 查看各浏览器清单状态
+./scripts/extension.sh --e2e     # Linux 上用真实 Chromium 跑端到端测试
+```
+
+### 没做什么
+- 视频嗅探、"下载此视频"浮动按钮、弹窗里的媒体列表：SPEC 归 Phase 5。
+- 把 `ydm-native-host` 打进 `YDM.app`（Tauri `externalBin`）放到 Phase 7 打包；现在开发模式下宿主在 `target/debug/`，和 `ydm-app` 同目录即可。
+- 扩展商店上架 / Firefox 签名：Phase 7（需要你的开发者账号）。
+- Safari：Phase 7，开始前先和你确认方案。
+
+### 已知问题
+- Firefox 版本只做了静态检查，没有在真实 Firefox 里跑过（环境里只有 Chromium）；Firefox 需要在 about:addons 手动允许"在所有网站上运行"才能拿到 Cookie。
+- Chrome 在下载刚创建时还不知道 Content-Disposition 的文件名，只能按 URL/类型判断；URL 没有扩展名的下载要等到拿到文件名后才接管（浏览器那边已开始的少量数据会被丢弃）。
+- 端到端测试是 Linux 专用（Chromium 在 Linux 上从配置目录找宿主清单），没放进 macOS CI。
+- 和 Phase 3 一样，真实 macOS 上的整体联调需要你本机验证。
 
 ## Phase 3 桌面应用（2026-12-12）
 

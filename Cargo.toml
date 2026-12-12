@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 ydm-engine = { path = "engine" }
 testserver = { path = "testserver" }
+ydm-native-host = { path = "native-host" }
 axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

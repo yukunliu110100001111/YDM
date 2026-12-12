@@ -1,0 +1,9 @@
+{
+  "name": "ydm-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "./build.sh"
+  }
+}

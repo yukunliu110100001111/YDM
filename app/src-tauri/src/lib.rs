@@ -1,12 +1,14 @@
 //! YDM desktop app: Tauri 2 shell around the engine's task manager.
 
+mod browser;
 mod commands;
+mod ipc;
 mod logging;
 mod paths;
 mod power;
 mod tray;
 
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use engine::{
     DEFAULT_QUEUE, Engine, EngineConfig, Event, Manager, ManagerConfig, RetryPolicy, TaskStatus,
@@ -19,6 +21,8 @@ use tauri_plugin_notification::NotificationExt;
 pub struct AppState {
     pub manager: Manager,
     pub settings: RwLock<Settings>,
+    /// Browser captures waiting for the "new download" dialog.
+    pub captures: Mutex<Vec<browser::Capture>>,
 }
 
 fn build_manager(settings: &Settings) -> engine::Result<Manager> {
@@ -123,7 +127,12 @@ pub fn run() {
             app.manage(AppState {
                 manager: manager.clone(),
                 settings: RwLock::new(settings),
+                captures: Mutex::new(Vec::new()),
             });
+            if let Err(e) = browser::repair() {
+                tracing::warn!(error = %e, "could not install browser integration");
+            }
+            browser::start_ipc(app.handle());
             tray::create(app.handle())?;
             forward_events(app.handle().clone(), manager.clone());
             power::spawn(manager);
@@ -159,6 +168,9 @@ pub fn run() {
             commands::open_file,
             commands::reveal_file,
             commands::default_categories,
+            browser::browser_integration_status,
+            browser::repair_browser_integration,
+            browser::take_captures,
         ])
         .build(tauri::generate_context!());
 

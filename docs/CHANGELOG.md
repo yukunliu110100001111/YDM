@@ -2,6 +2,16 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · Phase 4 浏览器集成
+
+- 原生消息宿主 `ydm-native-host`：Chrome/Firefox 原生消息（4 字节长度 + JSON，单条最大 1 MiB），每条消息原样转发到 YDM 的 Unix socket（`~/Library/Application Support/YDM/ydm.sock`，权限 0600）；YDM 没运行时在后台启动它并最多等 15 秒；连不上就回 `app_unavailable`。支持 `--install`、`--check`、`--uninstall`、`--version`。
+- 宿主清单：YDM 每次启动都检查并写入 Chrome、Chromium、Edge、Brave、Vivaldi、Firefox 的 `NativeMessagingHosts` 目录（只写已安装的浏览器，内容没变就不动）；设置 → 浏览器 显示每个浏览器的状态，并有"修复浏览器集成"按钮。
+- 消息协议带版本号（v1）：hello（返回接管规则和 YDM 版本）、get_rules、download、download_many；版本不一致时扩展图标显示"!"并提示更新。
+- YDM 端：接管的下载按设置弹出新建下载对话框（带上浏览器 Cookie/Referer/User-Agent 去探测和下载）或直接开始；窗口没打开时先排队；对话框里有同名"链接已过期"任务时可一键用新链接刷新。
+- MV3 扩展（`extension/`）：按扩展名/最小大小/域名黑白名单接管下载，取消并擦除浏览器下载；Option+点击不接管；YDM 不可用时把下载还给浏览器；右键"用 YDM 下载此链接 / 此媒体 / 页面上的所有链接"（勾选页可筛选）；弹窗显示连接状态和接管开关；中英文；Chrome 和 Firefox 两份清单，`extension/build.sh` 生成 `dist/chrome`、`dist/firefox` 和 zip。
+- 测试：宿主 12 个、IPC 4 个、扩展 12 个；`scripts/extension.sh` 加入 `check.sh`（CI 会跑）；`--e2e` 在真实 Chromium 里验证接管全流程。
+- 文档：`docs/browser-integration.md`（安装步骤、功能、协议）。
+
 ## 2026-12-12 · 修复：限速调整不能立即生效
 
 - macOS CI 发现：限速状态下积累的等待时间较长（macOS 上单次读到的数据块更大），把限速改成不限后仍要等完旧的等待。现在修改限速会清掉累积的欠额，等待中的连接每 50 ms 检查一次限速是否变化。新增单元测试。

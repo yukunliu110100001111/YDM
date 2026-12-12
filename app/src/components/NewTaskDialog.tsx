@@ -1,22 +1,36 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type ProbeResult, type QueueInfo, type Settings, type TaskInfo } from "../api";
-import { formatBytes } from "../format";
+import { api, type Capture, type ProbeResult, type QueueInfo, type Settings, type TaskInfo } from "../api";
+import { displayName, formatBytes } from "../format";
 import { categoryLabel, useT } from "../i18n";
 import Modal from "./Modal";
 
 interface Props {
   urls: string[];
+  /** Set when the browser handed this download over. */
+  capture?: Capture;
+  /** All tasks, to offer "refresh address" for an expired one. */
+  tasks?: TaskInfo[];
   settings: Settings;
   queues: QueueInfo[];
   onClose(): void;
   onAdded(): void;
+  onRefresh?(id: number, url: string): void;
 }
 
-export default function NewTaskDialog({ urls, settings, queues, onClose, onAdded }: Props) {
+export default function NewTaskDialog({
+  urls,
+  capture,
+  tasks = [],
+  settings,
+  queues,
+  onClose,
+  onAdded,
+  onRefresh,
+}: Props) {
   const t = useT();
-  const [url, setUrl] = useState(urls.join("\n"));
-  const [name, setName] = useState("");
+  const [url, setUrl] = useState(capture ? capture.url : urls.join("\n"));
+  const [name, setName] = useState(capture?.file_name ?? "");
   const [dir, setDir] = useState("");
   const [category, setCategory] = useState("");
   const [connections, setConnections] = useState(settings.connections);
@@ -29,6 +43,12 @@ export default function NewTaskDialog({ urls, settings, queues, onClose, onAdded
 
   const list = url.split(/\s+/).filter(Boolean);
   const single = list.length === 1 ? list[0] : null;
+  // Browser headers (cookies, referrer) only apply to the captured URL.
+  const headers = capture && single === capture.url ? capture.headers : undefined;
+  // Expired tasks for the same file: offer to refresh instead of re-downloading.
+  const refreshable = capture
+    ? tasks.filter((x) => x.status === "needs_refresh" && name && displayName(x) === name)
+    : [];
 
   // Probe a single URL to fill in name, size, category and folder.
   useEffect(() => {
@@ -40,7 +60,7 @@ export default function NewTaskDialog({ urls, settings, queues, onClose, onAdded
       setProbing(true);
       api.findDuplicates(single).then(setDups).catch(() => {});
       api
-        .probeUrl(single)
+        .probeUrl(single, headers)
         .then((p) => {
           setProbe(p);
           setName((n) => n || p.filename);
@@ -64,6 +84,7 @@ export default function NewTaskDialog({ urls, settings, queues, onClose, onAdded
           connections,
           queue,
           start,
+          headers: u === capture?.url ? capture.headers : [],
         });
       }
       onAdded();
@@ -101,10 +122,24 @@ export default function NewTaskDialog({ urls, settings, queues, onClose, onAdded
           spellCheck={false}
         />
       </label>
+      {capture && (
+        <p className="muted">
+          {t("captured")}
+          {capture.page_url ? ` · ${capture.page_url}` : ""}
+        </p>
+      )}
+      {refreshable.map((x) => (
+        <p key={x.id} className="warn row">
+          <span className="grow">
+            {t("needs_refresh")}: {displayName(x)}
+          </span>
+          <button onClick={() => single && onRefresh?.(x.id, single)}>{t("useToRefresh")}</button>
+        </p>
+      ))}
       {probing && <p className="muted">{t("probing")}</p>}
       {probe && (
         <p className="muted">
-          {formatBytes(probe.size)} · {probe.resumable ? t("resumable") : t("notResumable")}
+          {formatBytes(probe.size ?? capture?.file_size ?? null)} · {probe.resumable ? t("resumable") : t("notResumable")}
         </p>
       )}
       {dups.length > 0 && <p className="warn">{t("duplicate")}</p>}

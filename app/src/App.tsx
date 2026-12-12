@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type QueueInfo, type Settings, type TaskInfo, type TaskProgress } from "./api";
+import { api, type Capture, type QueueInfo, type Settings, type TaskInfo, type TaskProgress } from "./api";
 import {
   SpeedTracker,
   displayName,
@@ -21,7 +21,7 @@ import { ConfirmRemoveDialog, RefreshDialog } from "./components/SmallDialogs";
 
 type Dialog =
   | { kind: "none" }
-  | { kind: "new"; urls: string[] }
+  | { kind: "new"; urls: string[]; capture?: Capture }
   | { kind: "settings" }
   | { kind: "remove"; ids: number[] }
   | { kind: "refresh"; id: number };
@@ -38,6 +38,7 @@ export default function App() {
   const [dialog, setDialog] = useState<Dialog>({ kind: "none" });
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [captures, setCaptures] = useState<Capture[]>([]);
   const tracker = useRef(new SpeedTracker());
 
   const t = useMemo(() => translator(resolveLang(settings?.language ?? "")), [settings?.language]);
@@ -52,10 +53,28 @@ export default function App() {
     api.getSettings().then(setSettings).catch(report);
     reload();
     const un = api.onTaskEvent(() => reload());
+    // Browser captures queue up in the app until the window shows them.
+    const fetchCaptures = () =>
+      api
+        .takeCaptures()
+        .then((c) => c.length && setCaptures((old) => [...old, ...c]))
+        .catch(() => {});
+    fetchCaptures();
+    const unCap = api.onCapture(fetchCaptures);
     return () => {
       un.then((f) => f());
+      unCap.then((f) => f());
     };
   }, [reload, report]);
+
+  // Show the next captured download once no other dialog is open.
+  useEffect(() => {
+    if (dialog.kind === "none" && captures.length > 0 && settings) {
+      const [next, ...rest] = captures;
+      setCaptures(rest);
+      setDialog({ kind: "new", urls: [next.url], capture: next });
+    }
+  }, [dialog.kind, captures, settings]);
 
   // Poll live progress.
   useEffect(() => {
@@ -232,12 +251,18 @@ export default function App() {
         {dialog.kind === "new" && (
           <NewTaskDialog
             urls={dialog.urls}
+            capture={dialog.capture}
+            tasks={tasks}
             settings={settings}
             queues={queues}
             onClose={() => setDialog({ kind: "none" })}
             onAdded={() => {
               setDialog({ kind: "none" });
               reload();
+            }}
+            onRefresh={(id, url) => {
+              setDialog({ kind: "none" });
+              act(() => api.refreshTaskUrl(id, url));
             }}
           />
         )}

@@ -106,6 +106,22 @@ export interface AddTask {
   headers?: [string, string][];
 }
 
+/** A download captured from the browser, waiting for the dialog. */
+export interface Capture {
+  url: string;
+  file_name: string | null;
+  file_size: number | null;
+  headers: [string, string][];
+  page_url: string | null;
+}
+
+export interface BrowserStatus {
+  browser: string;
+  manifest: string;
+  status: "ok" | "installed" | "missing_browser" | "needs_repair" | "failed";
+  detail: string | null;
+}
+
 export type TaskEvent =
   | { type: "added"; id: number }
   | { type: "status"; id: number; status: TaskStatus; error: string | null }
@@ -114,7 +130,8 @@ export type TaskEvent =
 export const api = {
   getTasks: () => invoke<TaskInfo[]>("get_tasks"),
   getProgress: () => invoke<TaskProgress[]>("get_progress"),
-  probeUrl: (url: string) => invoke<ProbeResult>("probe_url", { url }),
+  probeUrl: (url: string, headers?: [string, string][]) =>
+    invoke<ProbeResult>("probe_url", { url, headers: headers ?? null }),
   addTask: (task: AddTask) => invoke<number>("add_task", { task }),
   pauseTask: (id: number) => invoke<void>("pause_task", { id }),
   resumeTask: (id: number) => invoke<void>("resume_task", { id }),
@@ -139,6 +156,10 @@ export const api = {
   findDuplicates: (url: string) => invoke<TaskInfo[]>("find_duplicates", { url }),
   openFile: (id: number) => invoke<void>("open_file", { id }),
   revealFile: (id: number) => invoke<void>("reveal_file", { id }),
+  takeCaptures: () => invoke<Capture[]>("take_captures"),
+  browserStatus: () => invoke<BrowserStatus[]>("browser_integration_status"),
+  repairBrowsers: () => invoke<BrowserStatus[]>("repair_browser_integration"),
+  onCapture: (cb: () => void): Promise<UnlistenFn> => listen("capture", () => cb()),
   onTaskEvent: (cb: (e: TaskEvent) => void): Promise<UnlistenFn> =>
     listen<TaskEvent>("task-event", (e) => cb(e.payload)),
 };
