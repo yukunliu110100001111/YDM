@@ -26,6 +26,23 @@ xcrun safari-web-extension-converter extension/dist/safari \
   --swift --macos-only --copy-resources --no-open --no-prompt --force
 
 proj_dir="$out/YDM for Safari"
+pbxproj=$(find "$proj_dir" -maxdepth 2 -name project.pbxproj | head -1)
+[[ -n "$pbxproj" ]] || { echo "converter output not found" >&2; exit 1; }
+# The converter treats --bundle-identifier as a prefix for the extension
+# only and derives the app's id from its name; Xcode then refuses the build
+# because the extension id must start with the app id. Pin both.
+python3 - "$pbxproj" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path).read()
+def fix(m):
+    value = m.group(2).strip('"')
+    new = "app.ydm.desktop.safari.Extension" if value.endswith(".Extension") else "app.ydm.desktop.safari"
+    return f'{m.group(1)}"{new}";'
+text, n = re.subn(r'(PRODUCT_BUNDLE_IDENTIFIER = )("?[^;\n]*"?);', fix, text)
+open(path, "w").write(text)
+print(f"bundle identifiers pinned in {n} configurations")
+PY
 handler=$(find "$proj_dir" -name SafariWebExtensionHandler.swift | head -1)
 [[ -n "$handler" ]] || { echo "converter output not found" >&2; exit 1; }
 cp safari/SafariWebExtensionHandler.swift "$handler"
@@ -48,7 +65,6 @@ if [[ -z "$ent" ]]; then
 </dict>
 </plist>
 PLIST
-  pbxproj=$(find "$proj_dir" -maxdepth 2 -name project.pbxproj | head -1)
   rel="${ent#"$proj_dir"/}"
   python3 - "$pbxproj" "$rel" <<'PY'
 import re, sys

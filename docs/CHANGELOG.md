@@ -2,6 +2,10 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · CI：Safari 构建固定 bundle id
+
+- 转换器只给扩展用了指定的前缀，主程序的 id 按名字另起（`app.ydm.desktop.YDM-for-Safari`），Xcode 要求扩展 id 以主程序 id 开头而拒绝构建。`scripts/safari.sh` 现在把两者固定为 `app.ydm.desktop.safari` 和 `app.ydm.desktop.safari.Extension`。
+
 ## 2026-12-12 · CI：Safari 构建设最低系统 macOS 12
 
 - 转换器生成的工程默认面向很旧的 macOS，Swift 转发代码用到的启动 API 需要 10.15+，编译失败。`scripts/safari.sh` 现在把最低系统设为 macOS 12（Safari 16.4 本来就要求 macOS 12 以上）。
