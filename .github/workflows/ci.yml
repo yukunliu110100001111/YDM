@@ -28,4 +28,11 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
       - uses: Swatinem/rust-cache@v2
+      # Real-media tests merge HLS/DASH with ffmpeg; fail instead of skipping.
+      - run: brew install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
       - run: ./scripts/check.sh
+        env:
+          YDM_REQUIRE_FFMPEG: "1"

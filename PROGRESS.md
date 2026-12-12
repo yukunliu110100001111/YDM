@@ -1,8 +1,38 @@
 # PROGRESS
 
-当前阶段：**Phase 4 完成**（浏览器集成，Chrome/Edge/Brave + Firefox），下一阶段 Phase 5（视频）。前端框架按推荐用了 React，已问用户确认；若选 Svelte 需重写 `app/src`。
+当前阶段：**Phase 5 完成**（视频：HLS、DASH、ffmpeg、yt-dlp、嗅探），下一阶段 Phase 6（高级功能）。前端框架 React（用户已确认）。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 5 视频（2026-12-12）
+
+### 做了什么
+- `engine::media`：`hls`（播放列表解析、DRM 识别）、`dash`（mpd 解析）、`crypt`（流式 AES-128-CBC）、`fetch`（分片并发下载/续传）、`ffmpeg`（检测、合并）、`ytdlp`（可选）；`inspect` 列清晰度，`download_media` 下载合并。
+- 任务管理器视频任务（`NewTask::media` / `MediaSpec`，数据库加 `media` 列）；`ydm video` 命令。
+- 桌面应用：清晰度/音轨选择、"视频"设置页、分片进度；浏览器接管的 m3u8/mpd 自动成为视频任务。
+- 扩展：`webRequest` 嗅探、视频浮动按钮、弹窗媒体列表（真实 Chromium 端到端测试覆盖）。
+- testserver：`/hls/...`、`/dash/manifest.mpd`、`/static/...`。
+- 新依赖：`aes`、`cbc`、`roxmltree`（用户已确认）。详见 `docs/video.md`。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- video 'http://127.0.0.1:8080/hls/master.m3u8?audio=1&aes=1&segments=20' --list
+# testserver 的流是合成字节，只适合 --list；真实地址可以直接下载合并：
+cargo run -p ydm-cli -- video 'https://<真实站点>/master.m3u8' -d /tmp
+# 用 ffmpeg 现场生成真实 HLS/DASH 跑完整流程：
+cargo test -p ydm-engine --test media real_ffmpeg
+```
+
+### 没做什么
+- 直播流、多 Period 的 DASH、HLS 中途切换 init 段：报"不支持"。
+- 内置 ffmpeg：Phase 7 打包时再定（现在提示 `brew install ffmpeg`）。
+- 扩展弹窗里只列出嗅探到的地址，清晰度在 YDM 的对话框里选（SPEC 说的"点开可选清晰度"由 YDM 对话框实现）。
+
+### 已知问题
+- `blob:` 播放器按"页面加载的第一个 m3u8/mpd"对应，一个页面有多个视频时可能选错，可以改从弹窗的媒体列表里选。
+- 视频任务没有分段条（分片数代替），总大小是按码率估计的，下载完成后更新为真实大小。
+- yt-dlp 只用假的脚本测过（环境里没有 yt-dlp，也不能访问视频网站）。
 
 ## Phase 4 浏览器集成（2026-12-12）
 

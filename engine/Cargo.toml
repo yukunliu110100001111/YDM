@@ -11,6 +11,9 @@ publish.workspace = true
 name = "engine"
 
 [dependencies]
+aes.workspace = true
+cbc.workspace = true
+roxmltree.workspace = true
 futures-util.workspace = true
 reqwest = { workspace = true, features = ["default-tls", "stream", "system-proxy"] }
 rusqlite.workspace = true

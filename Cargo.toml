@@ -10,6 +10,9 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+aes = "0.9"
+cbc = "0.2"
+roxmltree = "0.21"
 ydm-engine = { path = "engine" }
 testserver = { path = "testserver" }
 ydm-native-host = { path = "native-host" }

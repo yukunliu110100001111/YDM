@@ -529,3 +529,134 @@ async fn ytdlp_drm_and_missing_tool() {
         assert!(matches!(r, Err(Error::Tool(_))), "{r:?}");
     }
 }
+
+#[tokio::test]
+async fn dash_all_segment_addressing_modes() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("dash");
+    for (seed, mode, map) in [
+        (40u64, "template", true),
+        (41, "timeline", true),
+        (42, "list", true),
+        (43, "base", false),
+    ] {
+        let url = format!(
+            "{}/dash/manifest.mpd?seed={seed}&segments=4&seg_size=32K&audio=1&mode={mode}",
+            srv.url()
+        );
+        let info = media::inspect(&engine(), &url, MediaKind::Dash, &[])
+            .await
+            .unwrap();
+        assert_eq!(info.video.len(), 2, "{mode}");
+        assert_eq!(info.video[0].height, Some(720), "{mode}: best first");
+        assert_eq!(info.audio.len(), 1, "{mode}");
+        assert_eq!(info.duration, Some(8.0));
+
+        let mut req = request(url, &dir);
+        req.kind = MediaKind::Dash;
+        req.output = dir.join(format!("{mode}.mp4"));
+        let (out, _) = run(&req).await;
+        assert_eq!(
+            file_sha(&out.unwrap()),
+            sha(&[
+                tsm::expected_track(seed, "v1", 4, SEG, map),
+                tsm::expected_track(seed, "a0", 4, SEG, map),
+            ]),
+            "{mode}"
+        );
+    }
+
+    // Pick the low quality explicitly.
+    let url = format!(
+        "{}/dash/manifest.mpd?seed=44&segments=3&seg_size=32K",
+        srv.url()
+    );
+    let mut req = request(url, &dir);
+    req.kind = MediaKind::Dash;
+    req.video = Some("v0".into());
+    req.output = dir.join("low.mp4");
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(44, "v0", 3, SEG, true)])
+    );
+
+    // DRM-only video: refused.
+    let url = format!("{}/dash/manifest.mpd?drm=1", srv.url());
+    let r = media::inspect(&engine(), &url, MediaKind::Dash, &[]).await;
+    assert!(matches!(r, Err(Error::Drm(_))), "{r:?}");
+}
+
+/// Real ffmpeg-made DASH (separate video and audio adaptation sets).
+#[tokio::test]
+async fn real_ffmpeg_merges_dash_into_mp4() {
+    let Some(ffmpeg) = media::ffmpeg::find_ffmpeg(None) else {
+        assert!(
+            std::env::var("YDM_REQUIRE_FFMPEG").is_err(),
+            "ffmpeg required but not found"
+        );
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    };
+    let src = tempdir("dash-real-src");
+    let status = std::process::Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=4:size=320x240:rate=25")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "25",
+            "-c:a",
+            "aac",
+        ])
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-f",
+            "dash",
+            "-seg_duration",
+            "1",
+        ])
+        .arg(src.join("manifest.mpd"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let srv = TestServer::spawn_local_with_static(src).await.unwrap();
+    let dir = tempdir("dash-real");
+    let url = format!("{}/static/manifest.mpd", srv.url());
+    let info = media::inspect(&engine(), &url, MediaKind::Dash, &[])
+        .await
+        .unwrap();
+    assert_eq!((info.video.len(), info.audio.len()), (1, 1));
+    let mut req = MediaRequest::new(url, MediaKind::Dash, dir.join("real.mp4"));
+    req.ffmpeg = Some(ffmpeg);
+    let out = media::download_media(&engine(), &req, Progress::new(), CancelToken::new())
+        .await
+        .unwrap();
+    let probe = std::process::Command::new(media::ffmpeg::find_tool("ffprobe", None).unwrap())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&probe.stdout);
+    assert!(text.contains("video") && text.contains("audio"), "{text}");
+    let duration: f64 = text
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .next()
+        .unwrap();
+    assert!((duration - 4.0).abs() < 0.5, "duration {duration}");
+}

@@ -6,6 +6,7 @@
 //! parts survive pauses and crashes, so a rerun resumes.
 
 pub mod crypt;
+pub mod dash;
 pub mod fetch;
 pub mod ffmpeg;
 pub mod hls;
@@ -210,7 +211,7 @@ pub async fn inspect_with(
     let parsed = parse_url(url)?;
     match kind {
         MediaKind::Hls => inspect_hls(engine, &parsed, headers).await,
-        MediaKind::Dash => Err(Error::Media("DASH is not supported yet".into())),
+        MediaKind::Dash => inspect_dash(engine, &parsed, headers).await,
         MediaKind::Ytdlp => {
             let bin = ytdlp::find_ytdlp(ytdlp).ok_or_else(ytdlp_missing)?;
             Ok(ytdlp::extract(&bin, url, headers).await?.media_info())
@@ -290,6 +291,112 @@ async fn inspect_hls(
             })
         }
     }
+}
+
+async fn fetch_dash(
+    engine: &Engine,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<dash::Manifest> {
+    let text = fetch_text(engine, url, headers).await?;
+    dash::parse(&text, url)
+}
+
+fn dash_option(r: &dash::Representation) -> StreamOption {
+    StreamOption {
+        id: r.id.clone(),
+        bandwidth: r.bandwidth,
+        width: r.width,
+        height: r.height,
+        codecs: r.codecs.clone(),
+        language: r.lang.clone(),
+        name: None,
+    }
+}
+
+async fn inspect_dash(
+    engine: &Engine,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<MediaInfo> {
+    let m = fetch_dash(engine, url, headers).await?;
+    let pick = |k: dash::ContentKind| {
+        let mut v: Vec<StreamOption> = m
+            .representations
+            .iter()
+            .filter(|r| r.kind == k)
+            .map(dash_option)
+            .collect();
+        v.sort_by_key(|o| std::cmp::Reverse(o.bandwidth));
+        v
+    };
+    let mut video = pick(dash::ContentKind::Video);
+    if video.is_empty() {
+        // Untyped representations: treat as video.
+        video = pick(dash::ContentKind::Other);
+    }
+    Ok(MediaInfo {
+        kind: MediaKind::Dash,
+        video,
+        audio: pick(dash::ContentKind::Audio),
+        duration: m.duration,
+        title: None,
+    })
+}
+
+fn dash_track(name: &'static str, r: &dash::Representation) -> Track {
+    Track {
+        name,
+        init: r.init.clone(),
+        parts: r.parts.clone(),
+        ext: r.ext().to_string(),
+        estimate: None,
+    }
+}
+
+async fn dash_tracks(engine: &Engine, req: &MediaRequest) -> Result<Vec<Track>> {
+    let url = parse_url(&req.url)?;
+    let m = fetch_dash(engine, &url, &req.headers).await?;
+    let best = |k: dash::ContentKind| {
+        m.representations
+            .iter()
+            .filter(|r| r.kind == k)
+            .max_by_key(|r| r.bandwidth)
+    };
+    let by_id = |id: &str| {
+        m.representations
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| Error::Media(format!("representation {id} not in manifest")))
+    };
+    let video = match &req.video {
+        Some(id) => by_id(id)?,
+        None => best(dash::ContentKind::Video)
+            .or_else(|| best(dash::ContentKind::Other))
+            .or_else(|| best(dash::ContentKind::Audio))
+            .ok_or_else(|| Error::Media("no representations".into()))?,
+    };
+    let audio = match &req.audio {
+        Some(id) => Some(by_id(id)?),
+        None if video.kind != dash::ContentKind::Audio => best(dash::ContentKind::Audio),
+        None => None,
+    };
+    let estimate = |r: &dash::Representation| {
+        m.duration
+            .filter(|_| r.bandwidth > 0)
+            .map(|d| (r.bandwidth as f64 * d / 8.0) as u64)
+    };
+    let mut tracks = vec![Track {
+        estimate: estimate(video),
+        ..dash_track("video", video)
+    }];
+    if let Some(a) = audio {
+        tracks.push(Track {
+            estimate: estimate(a),
+            ..dash_track("audio", a)
+        });
+    }
+    Ok(tracks)
 }
 
 fn check_hls_drm(p: &MediaPlaylist) -> Result<()> {
@@ -438,7 +545,7 @@ pub async fn download_media(
         .ok_or_else(|| Error::Tool(ffmpeg::INSTALL_HINT.into()))?;
     let tracks = match req.kind {
         MediaKind::Hls => hls_tracks(engine, req).await?,
-        MediaKind::Dash => return Err(Error::Media("DASH is not supported yet".into())),
+        MediaKind::Dash => dash_tracks(engine, req).await?,
         MediaKind::Ytdlp => return download_ytdlp(engine, req, progress, cancel, &ffmpeg).await,
     };
     let total_parts: usize = tracks

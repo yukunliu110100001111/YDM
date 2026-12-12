@@ -29,6 +29,7 @@ cargo run -p ydm-cli -- info
 cargo run -p ydm-cli -- download URL -n 8 -d /tmp   # 下载；Ctrl-C 暂停，重跑续传
 cargo run -p ydm-cli -- probe URL
 cargo run -p ydm-cli -- task --db /tmp/t.db add URL -d /tmp && cargo run -p ydm-cli -- task --db /tmp/t.db run
+cargo run -p ydm-cli -- video URL.m3u8 --list      # 视频：HLS/DASH/--ytdlp，需要 ffmpeg
 ```
 
 前端（`app/`，React + TS + Vite）：
@@ -71,4 +72,5 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - `engine::limit`：`RateLimiter`、`HostLimiter`。
 - `engine::store` / `engine::state`：续传状态（`.ydm` 文件或 SQLite）。
 - `engine::manager`：`Manager` 任务/队列、SQLite（`manager::db`）。
-- 测试在 `engine/tests/{download,advanced,manager}.rs`，公共工具 `engine/tests/common/mod.rs`。
+- `engine::media`：视频（`hls`、`dash`、`crypt` AES-128、`fetch` 分片下载、`ffmpeg`、`ytdlp`），见 `docs/video.md`。遇到 DRM 一律 `Error::Drm`，绝不尝试绕过。
+- 测试在 `engine/tests/{download,advanced,manager,media}.rs`，公共工具 `engine/tests/common/mod.rs`。

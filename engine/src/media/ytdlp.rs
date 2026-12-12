@@ -36,6 +36,9 @@ pub struct YtInfo {
 pub struct YtFormat {
     pub format_id: String,
     pub url: String,
+    /// DASH/HLS formats: the manifest the format comes from.
+    #[serde(default)]
+    pub manifest_url: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]

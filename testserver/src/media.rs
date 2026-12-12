@@ -267,3 +267,87 @@ pub(crate) async fn all(
     fq.insert("seed".to_string(), track_seed(o.seed, &track).to_string());
     crate::file_handler(state, axum::http::Method::GET, headers, Query(fq)).await
 }
+
+/// DASH manifest over the same tracks and segments as the HLS routes
+/// (representations `v0`, `v1`, `a0`; segment numbers start at 0).
+///
+/// Extra params: `mode` = `template` (default, `@duration`), `timeline`,
+/// `list` (byte ranges of one resource) or `base` (one whole file per
+/// representation, no init section); `drm=1` adds `ContentProtection`.
+pub(crate) async fn dash(
+    Query(q): Query<HashMap<String, String>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let o = opts(&q);
+    let mode = q.get("mode").map(String::as_str).unwrap_or("template");
+    let qs = raw
+        .map(|r| format!("?{}", r.replace('&', "&amp;")))
+        .unwrap_or_default();
+    let secs = o.segments * 2;
+    let rep = |id: &str, attrs: &str| -> String {
+        let inner = match mode {
+            "list" => {
+                let mut s = format!(
+                    "<SegmentList><Initialization sourceURL=\"../hls/{id}/init.mp4{qs}\"/>"
+                );
+                for i in 0..o.segments {
+                    s.push_str(&format!(
+                        "<SegmentURL media=\"../hls/{id}/all.bin{qs}\" mediaRange=\"{}-{}\"/>",
+                        i * o.seg_size,
+                        (i + 1) * o.seg_size - 1
+                    ));
+                }
+                s + "</SegmentList>"
+            }
+            "base" => format!(
+                "<BaseURL>../hls/{id}/all.bin{qs}</BaseURL><SegmentBase indexRange=\"0-99\"/>"
+            ),
+            _ => String::new(),
+        };
+        format!("<Representation id=\"{id}\" {attrs}>{inner}</Representation>")
+    };
+    let template = match mode {
+        "timeline" => format!(
+            "<SegmentTemplate timescale=\"1000\" startNumber=\"0\" initialization=\"../hls/$RepresentationID$/init.mp4{qs}\" media=\"../hls/$RepresentationID$/seg/$Number${qs}\"><SegmentTimeline><S t=\"0\" d=\"2000\" r=\"{}\"/></SegmentTimeline></SegmentTemplate>",
+            o.segments - 1
+        ),
+        "template" => format!(
+            "<SegmentTemplate timescale=\"1000\" duration=\"2000\" startNumber=\"0\" initialization=\"../hls/$RepresentationID$/init.mp4{qs}\" media=\"../hls/$RepresentationID$/seg/$Number${qs}\"/>"
+        ),
+        _ => String::new(),
+    };
+    let drm = if o.drm {
+        "<ContentProtection schemeIdUri=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"/>"
+    } else {
+        ""
+    };
+    let mut m = format!(
+        "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT{secs}S\"><Period>"
+    );
+    m.push_str(&format!(
+        "<AdaptationSet contentType=\"video\" mimeType=\"video/mp4\">{drm}{template}"
+    ));
+    m.push_str(&rep(
+        "v0",
+        "bandwidth=\"800000\" width=\"640\" height=\"360\"",
+    ));
+    m.push_str(&rep(
+        "v1",
+        "bandwidth=\"2400000\" width=\"1280\" height=\"720\"",
+    ));
+    m.push_str("</AdaptationSet>");
+    if o.audio {
+        m.push_str(&format!(
+            "<AdaptationSet contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"en\">{template}"
+        ));
+        m.push_str(&rep("a0", "bandwidth=\"128000\""));
+        m.push_str("</AdaptationSet>");
+    }
+    m.push_str("</Period></MPD>\n");
+    let mut r = m.into_response();
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/dash+xml"),
+    );
+    r
+}

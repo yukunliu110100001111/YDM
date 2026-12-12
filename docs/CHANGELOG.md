@@ -2,14 +2,20 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
-## 2026-12-12 · Phase 5 视频（进行中，本地保存）
+## 2026-12-12 · Phase 5 视频
 
-- engine `media`：HLS 解析（master/media 播放列表、清晰度和独立音轨、字节范围、`EXT-X-MAP`、AES-128 密钥信息、DRM 识别：SAMPLE-AES / FairPlay / Widevine / PlayReady 一律拒绝并提示）、分片并发下载（共享主机限连和限速、失败重试、按分片续传）、ffmpeg 运行时检测（PATH、Homebrew 路径、设置、`YDM_FFMPEG`）和无损合并（`-c copy`）。
+- 新依赖（用户已确认）：`aes`、`cbc`（AES-128 解密）、`roxmltree`（解析 DASH mpd）。
+- engine `media`：
+  - HLS：解析 master/media 播放列表（清晰度、独立音轨、字节范围、`EXT-X-MAP`）；流式解密标准 AES-128；识别 DRM 并拒绝（SAMPLE-AES、FairPlay、Widevine、PlayReady），提示"受 DRM 保护，无法下载"。
+  - DASH：静态 mpd，支持 `SegmentTemplate`（`@duration` / `SegmentTimeline`）、`SegmentList`、`SegmentBase` 和整文件；遇到 `ContentProtection` 拒绝。
+  - 下载：分片并发（共享主机限连和限速、失败重试），按分片续传；ffmpeg 运行时检测（PATH、Homebrew 路径、设置、`YDM_FFMPEG`），无损合并（`-c copy`），开始前没找到 ffmpeg 就提示 `brew install ffmpeg`。
 - 可选 yt-dlp：装了就用它解析网页里的视频地址，再由 YDM 多线程下载视频轨和音轨并合并；DRM 格式拒绝。
-- 任务管理器支持视频任务（分类"视频"，链接过期可刷新后继续用已下载的分片）；`ydm video` 命令。
-- 桌面应用：新建对话框识别 m3u8/mpd（和 yt-dlp 能解析的网页），可选清晰度和音轨；设置新增"视频"页；详情显示分片进度。
-- 扩展：`webRequest` 只读嗅探视频/音频、`.m3u8`、`.mpd`，网页视频上浮出"用 YDM 下载此视频"按钮，弹窗列出本页媒体。
-- 待用户确认依赖后完成：AES-128 解密、DASH。
+- 任务管理器支持视频任务：分类为"视频"；链接过期时可刷新地址，继续用已下载的分片。新增 `ydm video` 命令（`--list` 列出清晰度，`-q` 选择，`--ytdlp`）。
+- 桌面应用：新建对话框识别 m3u8/mpd 和 yt-dlp 能解析的网页，可选清晰度和音轨，文件名默认取网页标题；设置新增"视频"页（ffmpeg、yt-dlp 路径和状态）；详情显示分片进度。
+- 扩展：用 `webRequest` 只读嗅探视频/音频、`.m3u8`、`.mpd`，图标上显示数量，弹窗列出本页媒体；网页视频上浮出"用 YDM 下载此视频"按钮，`blob:` 播放器对应到页面加载的播放列表。
+- testserver：合成 HLS/DASH 服务，支持多清晰度、独立音轨、AES-128、init 段、字节范围、四种 DASH 寻址方式、DRM 标记、直播、分片失败和链接过期注入；`/static/` 用于提供真实媒体。
+- 测试：Rust 共 160 个，新增媒体集成测试 14 个，其中两项现场用 ffmpeg 生成真实 HLS/DASH 并用 ffprobe 验证；扩展 14 个；前端 9 个。CI 安装 ffmpeg 并设 `YDM_REQUIRE_FFMPEG=1`，真实媒体测试不允许跳过。
+- 文档：`docs/video.md`。
 
 ## 2026-12-12 · Phase 4 浏览器集成
 

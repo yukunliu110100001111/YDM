@@ -503,6 +503,7 @@ pub fn router() -> Router {
 fn router_with(state: AppState) -> Router {
     Router::new()
         .route("/hls/master.m3u8", get(media::master))
+        .route("/dash/manifest.mpd", get(media::dash))
         .route("/hls/key.bin", get(media::key))
         .route("/hls/{track}/index.m3u8", get(media::media))
         .route("/hls/{track}/init.mp4", get(media::init))
