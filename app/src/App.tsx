@@ -1,0 +1,279 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, type QueueInfo, type Settings, type TaskInfo, type TaskProgress } from "./api";
+import {
+  SpeedTracker,
+  displayName,
+  extractUrls,
+  matchesView,
+  sortRows,
+  type Row,
+  type SortKey,
+  type View,
+} from "./format";
+import { I18nContext, resolveLang, translator } from "./i18n";
+import Sidebar from "./components/Sidebar";
+import Toolbar from "./components/Toolbar";
+import TaskTable from "./components/TaskTable";
+import DetailPanel from "./components/DetailPanel";
+import NewTaskDialog from "./components/NewTaskDialog";
+import SettingsDialog from "./components/SettingsDialog";
+import { ConfirmRemoveDialog, RefreshDialog } from "./components/SmallDialogs";
+
+type Dialog =
+  | { kind: "none" }
+  | { kind: "new"; urls: string[] }
+  | { kind: "settings" }
+  | { kind: "remove"; ids: number[] }
+  | { kind: "refresh"; id: number };
+
+export default function App() {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [tasks, setTasks] = useState<TaskInfo[]>([]);
+  const [queues, setQueues] = useState<QueueInfo[]>([]);
+  const [progress, setProgress] = useState<Map<number, TaskProgress>>(new Map());
+  const [speeds, setSpeeds] = useState<Map<number, number>>(new Map());
+  const [view, setView] = useState<View>({ kind: "all" });
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: "added", asc: false });
+  const [dialog, setDialog] = useState<Dialog>({ kind: "none" });
+  const [error, setError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const tracker = useRef(new SpeedTracker());
+
+  const t = useMemo(() => translator(resolveLang(settings?.language ?? "")), [settings?.language]);
+
+  const report = useCallback((e: unknown) => setError(String(e)), []);
+  const reload = useCallback(() => {
+    api.getTasks().then(setTasks).catch(report);
+    api.getQueues().then(setQueues).catch(report);
+  }, [report]);
+
+  useEffect(() => {
+    api.getSettings().then(setSettings).catch(report);
+    reload();
+    const un = api.onTaskEvent(() => reload());
+    return () => {
+      un.then((f) => f());
+    };
+  }, [reload, report]);
+
+  // Poll live progress.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      api
+        .getProgress()
+        .then((list) => {
+          setProgress(new Map(list.map((p) => [p.id, p])));
+          setSpeeds(tracker.current.update(list));
+        })
+        .catch(() => {});
+    }, 500);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Theme.
+  useEffect(() => {
+    const a = settings?.appearance ?? "system";
+    if (a === "system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", a);
+  }, [settings?.appearance]);
+
+  const rows: Row[] = useMemo(() => {
+    const list = tasks.filter((x) => matchesView(x, view)).map((task) => {
+      const p = progress.get(task.id);
+      const downloaded = p?.downloaded ?? task.downloaded;
+      const total = p?.total ?? task.size;
+      const speed = speeds.get(task.id) ?? 0;
+      const eta = total != null && speed > 0 ? (total - downloaded) / speed : Infinity;
+      return { task, name: displayName(task), downloaded, total, speed, eta };
+    });
+    return sortRows(list, sort.key, sort.asc);
+  }, [tasks, view, progress, speeds, sort]);
+
+  const selectedIds = [...selected].filter((id) => tasks.some((x) => x.id === id));
+  const current = selectedIds.length === 1 ? rows.find((r) => r.task.id === selectedIds[0]) : undefined;
+
+  const act = (f: () => Promise<unknown>) => f().then(reload).catch(report);
+  const pauseSel = () => act(() => Promise.all(selectedIds.map(api.pauseTask)));
+  const resumeSel = () => act(() => Promise.all(selectedIds.map(api.resumeTask)));
+  const removeSel = () => selectedIds.length && setDialog({ kind: "remove", ids: selectedIds });
+
+  const openNew = (urls: string[] = []) => setDialog({ kind: "new", urls });
+
+  // Keyboard shortcuts.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (dialog.kind !== "none") {
+        if (e.key === "Escape") setDialog({ kind: "none" });
+        return;
+      }
+      const target = e.target as HTMLElement;
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key === "n") {
+        e.preventDefault();
+        openNew();
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        setDialog({ kind: "settings" });
+      } else if (mod && e.key === "a") {
+        e.preventDefault();
+        setSelected(new Set(rows.map((r) => r.task.id)));
+      } else if (mod && e.key === "v") {
+        navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            const urls = extractUrls(txt);
+            if (urls.length) openNew(urls);
+          })
+          .catch(() => {});
+      } else if (e.key === "Delete" || (mod && e.key === "Backspace")) {
+        removeSel();
+      } else if (e.key === " ") {
+        e.preventDefault();
+        const anyRunning = selectedIds.some((id) => {
+          const s = tasks.find((x) => x.id === id)?.status;
+          return s === "downloading" || s === "queued";
+        });
+        if (anyRunning) pauseSel();
+        else resumeSel();
+      } else if (e.key === "Enter" && current) {
+        if (current.task.status === "completed") act(() => api.openFile(current.task.id));
+      } else if (mod && e.key === "r" && current) {
+        e.preventDefault();
+        act(() => api.revealFile(current.task.id));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // Drag links onto the window.
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    const text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
+    const urls = extractUrls(text);
+    if (urls.length) openNew(urls);
+  };
+
+  if (!settings) return <div className="loading">YDM</div>;
+
+  return (
+    <I18nContext.Provider value={t}>
+      <div
+        className={`app ${dragging ? "dragging" : ""}`}
+        onDragOver={(e) => {
+          if ([...e.dataTransfer.types].some((x) => x === "text/uri-list" || x === "text/plain")) {
+            e.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setDragging(false);
+        }}
+        onDrop={onDrop}
+      >
+        <Toolbar
+          canPause={selectedIds.length > 0}
+          canResume={selectedIds.length > 0}
+          canRemove={selectedIds.length > 0}
+          onAdd={() => openNew()}
+          onPause={pauseSel}
+          onResume={resumeSel}
+          onRemove={removeSel}
+          onPauseAll={() => act(api.pauseAll)}
+          onResumeAll={() => act(api.resumeAll)}
+          onSettings={() => setDialog({ kind: "settings" })}
+        />
+        <div className="main">
+          <Sidebar
+            tasks={tasks}
+            categories={settings.categories}
+            queues={queues}
+            view={view}
+            onView={setView}
+            onNewQueue={(name) => act(() => api.createQueue(name, 3))}
+          />
+          <div className="content">
+            <TaskTable
+              rows={rows}
+              progress={progress}
+              selected={selected}
+              onSelect={setSelected}
+              sort={sort}
+              onSort={setSort}
+              reorderQueue={view.kind === "queue" ? view.id : null}
+              onReorder={(id, index) => view.kind === "queue" && act(() => api.moveTask(id, view.id, index))}
+              onOpen={(r) =>
+                r.task.status === "completed"
+                  ? act(() => api.openFile(r.task.id))
+                  : r.task.status === "needs_refresh"
+                    ? setDialog({ kind: "refresh", id: r.task.id })
+                    : undefined
+              }
+            />
+            <DetailPanel
+              row={current}
+              progress={current ? progress.get(current.task.id) : undefined}
+              onOpen={(id) => act(() => api.openFile(id))}
+              onReveal={(id) => act(() => api.revealFile(id))}
+              onRefresh={(id) => setDialog({ kind: "refresh", id })}
+              onRateLimit={(id, bps) => act(() => api.setTaskRateLimit(id, bps))}
+            />
+          </div>
+        </div>
+        {error && (
+          <div className="toast" role="alert" onClick={() => setError(null)}>
+            {t("error")}: {error}
+          </div>
+        )}
+        {dragging && <div className="drop-overlay">{t("dropHint")}</div>}
+        {dialog.kind === "new" && (
+          <NewTaskDialog
+            urls={dialog.urls}
+            settings={settings}
+            queues={queues}
+            onClose={() => setDialog({ kind: "none" })}
+            onAdded={() => {
+              setDialog({ kind: "none" });
+              reload();
+            }}
+          />
+        )}
+        {dialog.kind === "settings" && (
+          <SettingsDialog
+            settings={settings}
+            onClose={() => setDialog({ kind: "none" })}
+            onSaved={(s) => {
+              setSettings(s);
+              setDialog({ kind: "none" });
+            }}
+          />
+        )}
+        {dialog.kind === "remove" && (
+          <ConfirmRemoveDialog
+            count={dialog.ids.length}
+            onCancel={() => setDialog({ kind: "none" })}
+            onConfirm={(deleteFile) => {
+              const ids = dialog.ids;
+              setDialog({ kind: "none" });
+              setSelected(new Set());
+              act(() => Promise.all(ids.map((id) => api.removeTask(id, deleteFile))));
+            }}
+          />
+        )}
+        {dialog.kind === "refresh" && (
+          <RefreshDialog
+            onCancel={() => setDialog({ kind: "none" })}
+            onConfirm={(url) => {
+              const id = dialog.id;
+              setDialog({ kind: "none" });
+              act(() => api.refreshTaskUrl(id, url));
+            }}
+          />
+        )}
+      </div>
+    </I18nContext.Provider>
+  );
+}

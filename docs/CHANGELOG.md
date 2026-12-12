@@ -2,6 +2,16 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · Phase 3 桌面应用（Tauri 2 + React，框架待用户最终确认）
+
+- engine：分类规则 `category`（压缩包/文档/音乐/程序/视频/其他，按扩展名、最长匹配，规则可编辑，每类可设保存目录）；任务记录分类，完成后按真实文件名修正"其他"。
+- engine：`settings::Settings`（JSON，缺字段用默认值、越界自动修正）；重复下载检测 `find_duplicates`（同 URL 或同目标路径）；`pause_all`/`resume_all`/`all_progress`；数据库自动迁移（新增 `category` 列）。
+- 新 crate `app/src-tauri`（`ydm-app`）：Tauri 命令（任务增删改、探测、队列、设置、打开文件/在访达中显示）、事件转发、系统通知（完成/失败/链接过期）、菜单栏图标（显示总速度、全部暂停/继续、退出）、关闭窗口后驻留菜单栏、点 Dock 图标恢复窗口、单实例、睡眠唤醒后立即重试失败任务、tracing 按天滚动日志写到 `~/Library/Logs/YDM/`。
+- 前端（React + TypeScript + Vite）：左侧分类和队列（含计数、新建队列）；任务列表虚拟滚动（上千任务流畅），列可排序、可拖动调整宽度（记住宽度），多选（⌘/⇧）；详情面板 IDM 式彩色分段条（每个连接一种颜色，实时显示切分）、单任务限速；新建下载对话框（自动探测文件名/大小/是否支持续传、按分类选目录、连接数、队列、是否立即开始、重复提示、多链接批量添加）；设置（常规、速度、分类规则编辑、浏览器接管规则、外观、语言）；拖放链接到窗口；快捷键（⌘N、⌘,、⌘A、⌘V 粘贴链接、空格暂停/继续、⌫ 删除、回车打开、⌘R 在访达中显示）；中英文；深色模式跟随系统或手动。
+- 前端单元测试（vitest）7 个；`scripts/frontend.sh`，CI 增加 Node 并先构建前端。
+- 新依赖：`tauri` 2.13、`tauri-plugin-dialog`、`tauri-plugin-notification`、`tauri-plugin-single-instance`、`tracing-appender`；npm：react、@tauri-apps/api、@tauri-apps/plugin-dialog、@tanstack/react-virtual、vite、vitest、typescript。
+- 截图（在浏览器里用模拟数据渲染）：项目文件 `screenshots/`。
+
 ## 2026-12-12 · Phase 2 引擎进阶
 
 - 动态分段：空闲连接先领取没人做的段，再把剩余最多的段从剩余部分中点切开（剩余量需大于 `min_split`，默认 1 MiB）；原连接每次写入前重读结束位置，切分线程安全。续传时段数少于连接数也会自动切分。

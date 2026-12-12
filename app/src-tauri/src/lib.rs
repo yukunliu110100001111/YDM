@@ -1,0 +1,184 @@
+//! YDM desktop app: Tauri 2 shell around the engine's task manager.
+
+mod commands;
+mod logging;
+mod paths;
+mod power;
+mod tray;
+
+use std::sync::RwLock;
+
+use engine::{
+    DEFAULT_QUEUE, Engine, EngineConfig, Event, Manager, ManagerConfig, RetryPolicy, TaskStatus,
+    settings::Settings,
+};
+use tauri::{Emitter, Manager as _, RunEvent, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+
+/// Shared app state, available to commands via `State<AppState>`.
+pub struct AppState {
+    pub manager: Manager,
+    pub settings: RwLock<Settings>,
+}
+
+fn build_manager(settings: &Settings) -> engine::Result<Manager> {
+    let engine = Engine::new(EngineConfig {
+        max_connections_per_host: settings.max_connections_per_host,
+        global_rate_limit: settings.global_rate_limit,
+        ..EngineConfig::default()
+    })?;
+    let cfg = ManagerConfig {
+        retry: RetryPolicy {
+            max_retries: settings.max_retries,
+            ..RetryPolicy::default()
+        },
+        ..ManagerConfig::default()
+    };
+    let m = Manager::open(&paths::db_path(), engine, cfg)?;
+    m.set_categories(settings.categories.clone());
+    m.set_queue_limit(DEFAULT_QUEUE, settings.max_concurrent_downloads)?;
+    Ok(m)
+}
+
+pub fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Forward manager events to the UI and post system notifications.
+fn forward_events(app: tauri::AppHandle, manager: Manager) {
+    let mut rx = manager.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            let _ = app.emit("task-event", &ev);
+            if let Event::Status { id, status, error } = &ev {
+                notify(&app, &manager, *id, *status, error.as_deref());
+            }
+        }
+    });
+}
+
+fn notify(
+    app: &tauri::AppHandle,
+    manager: &Manager,
+    id: engine::TaskId,
+    status: TaskStatus,
+    error: Option<&str>,
+) {
+    let (on_done, on_err) = app
+        .state::<AppState>()
+        .settings
+        .read()
+        .map(|s| (s.notify_on_complete, s.notify_on_error))
+        .unwrap_or((true, true));
+    let name = manager
+        .task(id)
+        .ok()
+        .flatten()
+        .and_then(|t| {
+            t.target
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| format!("#{id}"));
+    let (title, body) = match status {
+        TaskStatus::Completed if on_done => ("Download complete", name),
+        TaskStatus::Failed if on_err => (
+            "Download failed",
+            format!("{name}: {}", error.unwrap_or_default()),
+        ),
+        TaskStatus::NeedsRefresh if on_err => (
+            "Download link expired",
+            format!("{name}: refresh the address from the browser"),
+        ),
+        _ => return,
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+pub fn run() {
+    let _log_guard = logging::init();
+    tracing::info!(version = engine::VERSION, "YDM starting");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let settings = Settings::load(&paths::settings_path()).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "bad settings file, using defaults");
+                Settings::default()
+            });
+            // Manager::open spawns tasks: run it inside the async runtime.
+            let manager = tauri::async_runtime::block_on(async { build_manager(&settings) })?;
+            app.manage(AppState {
+                manager: manager.clone(),
+                settings: RwLock::new(settings),
+            });
+            tray::create(app.handle())?;
+            forward_events(app.handle().clone(), manager.clone());
+            power::spawn(manager);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps YDM running in the menu bar.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_tasks,
+            commands::get_progress,
+            commands::probe_url,
+            commands::add_task,
+            commands::pause_task,
+            commands::resume_task,
+            commands::remove_task,
+            commands::refresh_task_url,
+            commands::set_task_rate_limit,
+            commands::set_task_category,
+            commands::move_task,
+            commands::pause_all,
+            commands::resume_all,
+            commands::get_queues,
+            commands::create_queue,
+            commands::set_queue_limit,
+            commands::get_settings,
+            commands::save_settings,
+            commands::find_duplicates,
+            commands::open_file,
+            commands::reveal_file,
+            commands::default_categories,
+        ])
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to start");
+            eprintln!("YDM failed to start: {e}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| match event {
+        // Clicking the Dock icon brings the window back.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main_window(handle),
+        RunEvent::Exit => {
+            let m = handle.state::<AppState>().manager.clone();
+            tauri::async_runtime::block_on(m.shutdown());
+            tracing::info!("YDM stopped");
+        }
+        _ => {}
+    });
+}

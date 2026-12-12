@@ -119,7 +119,7 @@ pub fn plan_segments(size: u64, connections: usize, min_segment: u64) -> Vec<Seg
 }
 
 /// Snapshot of a whole download.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
     /// Total size, if known.
     pub total: Option<u64>,

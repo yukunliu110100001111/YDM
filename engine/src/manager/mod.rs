@@ -117,6 +117,8 @@ pub struct TaskInfo {
     pub error: Option<String>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+    /// Category id (see [`crate::category`]).
+    pub category: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +139,8 @@ pub struct NewTask {
     pub headers: Vec<(String, String)>,
     /// Add without starting.
     pub paused: bool,
+    /// Category id; `None` = classify by the file name guessed from the URL.
+    pub category: Option<String>,
 }
 
 impl NewTask {
@@ -149,20 +153,26 @@ impl NewTask {
             connections: 8,
             headers: Vec::new(),
             paused: false,
+            category: None,
         }
     }
 }
 
 /// Notifications for UIs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Added(TaskId),
+    Added {
+        id: TaskId,
+    },
     Status {
         id: TaskId,
         status: TaskStatus,
         error: Option<String>,
     },
-    Removed(TaskId),
+    Removed {
+        id: TaskId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +227,7 @@ struct Inner {
     events: broadcast::Sender<Event>,
     wake: Notify,
     shutdown: CancelToken,
+    categories: Mutex<Vec<crate::category::Category>>,
 }
 
 /// The download manager. Cheap to clone.
@@ -246,6 +257,7 @@ impl Manager {
             events,
             wake: Notify::new(),
             shutdown: CancelToken::new(),
+            categories: Mutex::new(crate::category::defaults()),
         });
         let autostart = inner.cfg.autostart;
         let m = Self { inner };
@@ -298,6 +310,14 @@ impl Manager {
         } else {
             TaskStatus::Queued
         };
+        let category = t.category.clone().unwrap_or_else(|| {
+            let name = t
+                .file_name
+                .clone()
+                .or_else(|| crate::category::guess_name(&t.url))
+                .unwrap_or_default();
+            crate::category::classify(&self.categories(), &name).to_string()
+        });
         let id = self.inner.db.insert_task(&NewRow {
             url: &t.url,
             dir: &t.dir,
@@ -306,10 +326,64 @@ impl Manager {
             status,
             connections: t.connections.clamp(1, crate::MAX_CONNECTIONS),
             headers: &t.headers,
+            category: &category,
         })?;
-        self.emit(Event::Added(id));
+        self.emit(Event::Added { id });
         self.inner.wake.notify_one();
         Ok(id)
+    }
+
+    /// Category rules used to classify new tasks.
+    pub fn categories(&self) -> Vec<crate::category::Category> {
+        self.inner
+            .categories
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_categories(&self, rules: Vec<crate::category::Category>) {
+        if let Ok(mut c) = self.inner.categories.lock() {
+            *c = rules;
+        }
+    }
+
+    pub fn set_category(&self, id: TaskId, category: &str) -> Result<()> {
+        self.inner.db.set_category(id, category)
+    }
+
+    /// Existing tasks with the same URL or destination (SPEC §4 duplicate
+    /// detection).
+    pub fn find_duplicates(&self, url: &str, target: Option<&Path>) -> Result<Vec<TaskId>> {
+        self.inner.db.find_duplicates(url, target)
+    }
+
+    /// Ids of running tasks with their live progress.
+    pub fn all_progress(&self) -> Vec<(TaskId, ProgressSnapshot)> {
+        self.running()
+            .iter()
+            .map(|(id, r)| (*id, r.progress.snapshot()))
+            .collect()
+    }
+
+    /// Pause everything that is queued or running.
+    pub async fn pause_all(&self) -> Result<()> {
+        for t in self.tasks()? {
+            if matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading) {
+                self.pause(t.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resume every paused task.
+    pub fn resume_all(&self) -> Result<()> {
+        for t in self.tasks()? {
+            if t.status == TaskStatus::Paused {
+                self.resume(t.id)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {
@@ -410,7 +484,7 @@ impl Manager {
             }
         }
         self.inner.db.delete_task(id)?;
-        self.emit(Event::Removed(id));
+        self.emit(Event::Removed { id });
         Ok(())
     }
 
@@ -631,6 +705,19 @@ impl Manager {
             Ok(done) => {
                 tracing::info!(task = %id, path = %done.path.display(), "completed");
                 self.inner.db.set_completed(id, &done.path, done.size)?;
+                // The real name is known now; refine an unknown category.
+                if self
+                    .task(id)?
+                    .is_some_and(|t| t.category == crate::category::OTHER)
+                {
+                    let name = done
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let cat = crate::category::classify(&self.categories(), &name).to_string();
+                    self.inner.db.set_category(id, &cat)?;
+                }
                 self.inner.db.clear_state(id)?;
                 self.emit(Event::Status {
                     id,
@@ -705,6 +792,7 @@ mod tests {
                 status: TaskStatus::Queued,
                 connections: 4,
                 headers: &[("Cookie".into(), "a=b".into())],
+                category: "other",
             })
             .unwrap();
         let t = db.task(id).unwrap().unwrap();
@@ -730,6 +818,7 @@ mod tests {
                 status: TaskStatus::Queued,
                 connections: 4,
                 headers: &[],
+                category: "other",
             })
             .unwrap();
         let store = TaskStore { db: db.clone(), id };

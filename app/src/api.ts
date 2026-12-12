@@ -1,0 +1,144 @@
+// Typed wrappers around the Tauri commands in src-tauri/src/commands.rs.
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type TaskStatus =
+  | "queued"
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "needs_refresh";
+
+export interface TaskInfo {
+  id: number;
+  url: string;
+  dir: string;
+  file_name: string | null;
+  target: string | null;
+  queue: number;
+  position: number;
+  status: TaskStatus;
+  connections: number;
+  headers: [string, string][];
+  rate_limit: number;
+  size: number | null;
+  downloaded: number;
+  resumable: boolean | null;
+  error: string | null;
+  created_at: number;
+  completed_at: number | null;
+  category: string;
+}
+
+export interface SegmentState {
+  start: number;
+  pos: number;
+  end: number;
+}
+
+export interface TaskProgress {
+  id: number;
+  total: number | null;
+  downloaded: number;
+  segments: SegmentState[];
+  active_connections: number;
+}
+
+export interface QueueInfo {
+  id: number;
+  name: string;
+  max_concurrent: number;
+}
+
+export interface Category {
+  id: string;
+  name: string;
+  extensions: string[];
+  dir: string | null;
+}
+
+export interface CaptureRules {
+  enabled: boolean;
+  extensions: string[];
+  min_size: number;
+  blocked_domains: string[];
+  allowed_domains: string[];
+  show_dialog: boolean;
+}
+
+export interface Settings {
+  download_dir: string;
+  connections: number;
+  max_connections_per_host: number;
+  global_rate_limit: number;
+  max_concurrent_downloads: number;
+  max_retries: number;
+  categories: Category[];
+  capture: CaptureRules;
+  appearance: "system" | "light" | "dark";
+  language: string;
+  notify_on_complete: boolean;
+  notify_on_error: boolean;
+  clipboard_monitor: boolean;
+}
+
+export interface ProbeResult {
+  final_url: string;
+  size: number | null;
+  accepts_ranges: boolean;
+  etag: string | null;
+  last_modified: string | null;
+  filename: string;
+  resumable: boolean;
+  category: string;
+  suggested_dir: string;
+}
+
+export interface AddTask {
+  url: string;
+  dir?: string | null;
+  file_name?: string | null;
+  category?: string | null;
+  connections?: number | null;
+  queue?: number | null;
+  start?: boolean;
+  headers?: [string, string][];
+}
+
+export type TaskEvent =
+  | { type: "added"; id: number }
+  | { type: "status"; id: number; status: TaskStatus; error: string | null }
+  | { type: "removed"; id: number };
+
+export const api = {
+  getTasks: () => invoke<TaskInfo[]>("get_tasks"),
+  getProgress: () => invoke<TaskProgress[]>("get_progress"),
+  probeUrl: (url: string) => invoke<ProbeResult>("probe_url", { url }),
+  addTask: (task: AddTask) => invoke<number>("add_task", { task }),
+  pauseTask: (id: number) => invoke<void>("pause_task", { id }),
+  resumeTask: (id: number) => invoke<void>("resume_task", { id }),
+  removeTask: (id: number, deleteFile: boolean) =>
+    invoke<void>("remove_task", { id, deleteFile }),
+  refreshTaskUrl: (id: number, url: string) => invoke<void>("refresh_task_url", { id, url }),
+  setTaskRateLimit: (id: number, bps: number) => invoke<void>("set_task_rate_limit", { id, bps }),
+  setTaskCategory: (id: number, category: string) =>
+    invoke<void>("set_task_category", { id, category }),
+  moveTask: (id: number, queue: number, index: number) =>
+    invoke<void>("move_task", { id, queue, index }),
+  pauseAll: () => invoke<void>("pause_all"),
+  resumeAll: () => invoke<void>("resume_all"),
+  getQueues: () => invoke<QueueInfo[]>("get_queues"),
+  createQueue: (name: string, maxConcurrent: number) =>
+    invoke<number>("create_queue", { name, maxConcurrent }),
+  setQueueLimit: (id: number, maxConcurrent: number) =>
+    invoke<void>("set_queue_limit", { id, maxConcurrent }),
+  getSettings: () => invoke<Settings>("get_settings"),
+  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  defaultCategories: () => invoke<Category[]>("default_categories"),
+  findDuplicates: (url: string) => invoke<TaskInfo[]>("find_duplicates", { url }),
+  openFile: (id: number) => invoke<void>("open_file", { id }),
+  revealFile: (id: number) => invoke<void>("reveal_file", { id }),
+  onTaskEvent: (cb: (e: TaskEvent) => void): Promise<UnlistenFn> =>
+    listen<TaskEvent>("task-event", (e) => cb(e.payload)),
+};

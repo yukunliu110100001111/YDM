@@ -1,8 +1,34 @@
 # PROGRESS
 
-当前阶段：**Phase 2 完成**，下一阶段 Phase 3（桌面应用）。前端框架（React / Svelte）已问用户，等回复。
+当前阶段：**Phase 3 完成（React 版）**，下一阶段 Phase 4（浏览器集成）。前端框架按推荐用了 React，已问用户确认；若选 Svelte 需重写 `app/src`。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 3 桌面应用（2026-12-12）
+
+### 做了什么
+- engine：`category`、`settings`、重复检测、全局暂停/继续、数据库迁移。
+- `app/src-tauri`：命令、事件、通知、菜单栏总速度、关窗驻留、单实例、睡眠唤醒检测、日志滚动。
+- `app/src`（React）：主窗口（分类/队列/虚拟列表/详情分段条）、新建对话框、设置、拖放、快捷键、中英文、深色模式。
+- 测试：Rust 共 112 个（含 tray 速度格式化），前端 vitest 7 个。
+
+### 演示
+```sh
+./scripts/frontend.sh                      # 构建前端
+cd app && npx tauri dev                    # 开发模式运行桌面应用（macOS）
+cd app && npx tauri build --bundles app    # 打包 YDM.app
+```
+
+### 没做什么
+- 拖到 Dock 图标：需要在 Info.plist 注册 URL/文档类型，放到 Phase 7 打包时做；拖到窗口已支持。
+- 菜单栏标题在 macOS 上显示总速度；其他平台托盘不显示文字。
+- 系统睡眠/唤醒用"墙钟跳变"检测（无需原生 API）；网络切换靠引擎自动重试。
+- 计划任务、剪贴板监视等按 SPEC 在 Phase 6。
+- UI 只在浏览器里用模拟数据截图检查过；真实 macOS 上的运行要你本机 `npx tauri dev` 验证（云端环境不是 macOS）。
+
+### 已知问题
+- "每服务器最大连接数"设置修改后需重启应用生效（其余设置即时生效）。
+- 开发环境是 Linux，没有在 macOS 上实际启动过应用窗口；CI 在 macOS 上编译和测试。
 
 ## Phase 2 引擎进阶（2026-12-12）
 

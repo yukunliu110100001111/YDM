@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod cancel;
+pub mod category;
 pub mod download;
 pub mod error;
 pub mod filename;
@@ -25,6 +26,7 @@ pub mod manager;
 pub mod probe;
 pub mod progress;
 pub mod retry;
+pub mod settings;
 pub mod state;
 pub mod store;
 

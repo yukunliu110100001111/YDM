@@ -12,7 +12,7 @@
 | `cli/` | `ydm-cli`，可执行文件 `ydm` |
 | `native-host/` | `ydm-native-host`，浏览器原生消息宿主 |
 | `testserver/` | 本地 HTTP 测试服务器（lib + bin），集成测试用 |
-| `app/` | Tauri 2 应用（Phase 3） |
+| `app/` | Tauri 2 应用：`app/src`（React 前端）、`app/src-tauri`（crate `ydm-app`） |
 | `extension/` | MV3 浏览器扩展（Phase 4） |
 | `docs/` | 文档、基准结果 |
 | `scripts/` | 格式化 / lint / 测试脚本 |
@@ -29,6 +29,13 @@ cargo run -p ydm-cli -- info
 cargo run -p ydm-cli -- download URL -n 8 -d /tmp   # 下载；Ctrl-C 暂停，重跑续传
 cargo run -p ydm-cli -- probe URL
 cargo run -p ydm-cli -- task --db /tmp/t.db add URL -d /tmp && cargo run -p ydm-cli -- task --db /tmp/t.db run
+```
+
+前端（`app/`，React + TS + Vite）：
+
+```sh
+./scripts/frontend.sh       # npm ci（首次）+ vitest + vite build（编译 ydm-app 前必须有 app/dist）
+cd app && npx tauri dev     # 运行桌面应用（需要 macOS 或装好 webkit2gtk 的 Linux）
 ```
 
 CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`。

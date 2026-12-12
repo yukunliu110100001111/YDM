@@ -413,3 +413,34 @@ async fn shutdown_keeps_tasks_queued_for_next_start() {
     assert_eq!(m2.task(id).unwrap().unwrap().status, TaskStatus::Completed);
     assert_eq!(file_sha(&dir.join("sd.bin")), expected_sha(68, size));
 }
+
+#[tokio::test]
+async fn categories_and_duplicates() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-cat");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    // Guessed from the URL path.
+    let a = m
+        .add(NewTask::new(format!("{}/movie.mkv", s.url()), &dir))
+        .unwrap();
+    m.pause(a).await.unwrap();
+    assert_eq!(m.task(a).unwrap().unwrap().category, "video");
+    // Unknown at add time ("file"), refined from Content-Disposition name.
+    let b = m
+        .add(NewTask::new(
+            format!("{}/file?size=10K&name=pack.zip", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(m.task(b).unwrap().unwrap().category, "compressed");
+    // Duplicate detection by URL and by target path.
+    let url = format!("{}/file?size=10K&name=pack.zip", s.url());
+    assert_eq!(m.find_duplicates(&url, None).unwrap(), vec![b]);
+    assert_eq!(
+        m.find_duplicates("http://other/", Some(&dir.join("pack.zip")))
+            .unwrap(),
+        vec![b]
+    );
+    assert!(m.find_duplicates("http://other/", None).unwrap().is_empty());
+}

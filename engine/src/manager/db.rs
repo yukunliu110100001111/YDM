@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     retry_at      INTEGER,
     auto_retries  INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL,
-    completed_at  INTEGER
+    completed_at  INTEGER,
+    category      TEXT NOT NULL DEFAULT 'other'
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (queue_id, position);
 CREATE TABLE IF NOT EXISTS segments (
@@ -58,6 +59,21 @@ CREATE TABLE IF NOT EXISTS segments (
     PRIMARY KEY (task_id, start)
 );
 "#;
+
+/// Add columns introduced after a database was created.
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(tasks)")?;
+    let cols: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "category") {
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT 'other'",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -85,6 +101,7 @@ pub(crate) struct NewRow<'a> {
     pub status: TaskStatus,
     pub connections: usize,
     pub headers: &'a [(String, String)],
+    pub category: &'a str,
 }
 
 /// Thread-safe handle to the database.
@@ -112,6 +129,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')",
             [],
@@ -177,8 +195,8 @@ impl Db {
         )?;
         c.execute(
             "INSERT INTO tasks (url, dir, file_name, queue_id, position, status, connections,
-                                headers, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                headers, created_at, category)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 t.url,
                 t.dir.to_string_lossy(),
@@ -188,7 +206,8 @@ impl Db {
                 t.status.as_str(),
                 t.connections as i64,
                 headers,
-                now()
+                now(),
+                t.category
             ],
         )?;
         Ok(TaskId(c.last_insert_rowid()))
@@ -215,6 +234,7 @@ impl Db {
             error: r.get("error")?,
             created_at: r.get("created_at")?,
             completed_at: r.get("completed_at")?,
+            category: r.get("category")?,
         })
     }
 
@@ -307,6 +327,26 @@ impl Db {
             params![id.0, path.to_string_lossy(), size as i64, now()],
         )?;
         Ok(())
+    }
+
+    pub fn set_category(&self, id: TaskId, category: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET category = ?2 WHERE id = ?1",
+            params![id.0, category],
+        )?;
+        Ok(())
+    }
+
+    /// Unfinished tasks with the same URL, or any task whose target has
+    /// this path (duplicate detection, SPEC §4).
+    pub fn find_duplicates(&self, url: &str, target: Option<&Path>) -> Result<Vec<TaskId>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id FROM tasks WHERE url = ?1 OR (?2 IS NOT NULL AND target = ?2) ORDER BY id",
+        )?;
+        let t = target.map(|p| p.to_string_lossy().into_owned());
+        let rows = st.query_map(params![url, t], |r| Ok(TaskId(r.get(0)?)))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
     }
 
     pub fn set_url(&self, id: TaskId, url: &str) -> Result<()> {

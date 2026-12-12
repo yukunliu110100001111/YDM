@@ -11,9 +11,10 @@ use crate::{
 };
 
 /// What we learned about a remote file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RemoteInfo {
     /// URL after following redirects.
+    #[serde(serialize_with = "ser_url")]
     pub final_url: Url,
     /// Size in bytes, if the server told us.
     pub size: Option<u64>,
@@ -23,6 +24,10 @@ pub struct RemoteInfo {
     pub last_modified: Option<String>,
     /// Sanitised file name from Content-Disposition or the URL.
     pub filename: String,
+}
+
+fn ser_url<S: serde::Serializer>(u: &Url, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(u.as_str())
 }
 
 impl RemoteInfo {
