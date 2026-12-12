@@ -1,5 +1,7 @@
 // Minimal i18n: Chinese and English (SPEC §7).
 import { createContext, useContext } from "react";
+import type { Category, QueueInfo } from "./api";
+import type { View } from "./format";
 
 const en = {
   all: "All",
@@ -89,7 +91,7 @@ const en = {
   save: "Save",
   error: "Error",
   segments: "Connections",
-  downloadedOf: "downloaded",
+  downloadedOf: "Downloaded",
   saveFolder: "Folder",
   address: "Address",
   newQueue: "New queue…",
@@ -171,6 +173,17 @@ const en = {
   updateAvailable: "YDM {v} is available.",
   installUpdate: "Install and restart",
   installing: "Downloading update…",
+  search: "Search",
+  close: "Close",
+  emptyTitle: "No Downloads",
+  emptyHint: "Click + or press ⌘N to add a download. You can also drag links into this window or paste them with ⌘V.",
+  emptyView: "Nothing Here",
+  emptyViewHint: "Downloads in this list will appear here.",
+  noResults: "No Results",
+  noResultsHint: "No downloads match “{q}”.",
+  countTasks: "{n} downloads",
+  countTasksOne: "1 download",
+  countActive: "{n} downloading",
 };
 
 export type Key = keyof typeof en;
@@ -345,6 +358,17 @@ const zh: Record<Key, string> = {
   updateAvailable: "YDM {v} 已发布。",
   installUpdate: "安装并重启",
   installing: "正在下载更新…",
+  search: "搜索",
+  close: "关闭",
+  emptyTitle: "还没有下载任务",
+  emptyHint: "点工具栏上的 + 或按 ⌘N 新建下载，也可以把链接拖进窗口，或用 ⌘V 粘贴。",
+  emptyView: "这里还没有任务",
+  emptyViewHint: "属于这个列表的下载会显示在这里。",
+  noResults: "没有结果",
+  noResultsHint: "没有和“{q}”匹配的下载。",
+  countTasks: "{n} 个任务",
+  countTasksOne: "1 个任务",
+  countActive: "{n} 个正在下载",
 };
 
 export const dictionaries = { en, zh };
@@ -365,4 +389,20 @@ export function categoryLabel(t: T, id: string, name: string): string {
   return (["compressed", "documents", "music", "programs", "video", "other"] as string[]).includes(id)
     ? t(id as Key)
     : name;
+}
+
+/** Title of a sidebar view, shown in the toolbar. */
+export function viewLabel(t: T, view: View, categories: Category[], queues: QueueInfo[]): string {
+  switch (view.kind) {
+    case "all":
+    case "unfinished":
+    case "finished":
+      return t(view.kind);
+    case "category": {
+      const c = categories.find((x) => x.id === view.id);
+      return categoryLabel(t, view.id, c?.name ?? view.id);
+    }
+    case "queue":
+      return queues.find((q) => q.id === view.id)?.name ?? t("queue");
+  }
 }

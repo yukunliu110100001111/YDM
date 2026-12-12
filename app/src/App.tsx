@@ -11,16 +11,21 @@ import {
 import {
   SpeedTracker,
   displayName,
+  emptyKind,
   extractUrls,
+  formatSpeed,
+  matchesSearch,
   matchesView,
   sortRows,
+  summarize,
   type Row,
   type SortKey,
   type View,
 } from "./format";
-import { I18nContext, resolveLang, translator } from "./i18n";
+import { I18nContext, resolveLang, translator, viewLabel } from "./i18n";
+import Icon from "./components/Icon";
 import Sidebar from "./components/Sidebar";
-import Toolbar from "./components/Toolbar";
+import Toolbar, { SEARCH_ID } from "./components/Toolbar";
 import TaskTable from "./components/TaskTable";
 import DetailPanel from "./components/DetailPanel";
 import NewTaskDialog from "./components/NewTaskDialog";
@@ -43,6 +48,7 @@ export default function App() {
   const [progress, setProgress] = useState<Map<number, TaskProgress>>(new Map());
   const [speeds, setSpeeds] = useState<Map<number, number>>(new Map());
   const [view, setView] = useState<View>({ kind: "all" });
+  const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: "added", asc: false });
   const [dialog, setDialog] = useState<Dialog>({ kind: "none" });
@@ -125,20 +131,45 @@ export default function App() {
     else document.documentElement.setAttribute("data-theme", a);
   }, [settings?.appearance]);
 
+  // Inactive windows show grey selections, like AppKit.
+  useEffect(() => {
+    const root = document.documentElement;
+    const on = () => root.classList.remove("inactive");
+    const off = () => root.classList.add("inactive");
+    window.addEventListener("focus", on);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("focus", on);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+
+  const viewTasks = useMemo(() => tasks.filter((x) => matchesView(x, view)), [tasks, view]);
   const rows: Row[] = useMemo(() => {
-    const list = tasks.filter((x) => matchesView(x, view)).map((task) => {
-      const p = progress.get(task.id);
-      const downloaded = p?.downloaded ?? task.downloaded;
-      const total = p?.total ?? task.size;
-      const speed = speeds.get(task.id) ?? 0;
-      const eta = total != null && speed > 0 ? (total - downloaded) / speed : Infinity;
-      return { task, name: displayName(task), downloaded, total, speed, eta };
-    });
+    const list = viewTasks
+      .map((task) => {
+        const p = progress.get(task.id);
+        const downloaded = p?.downloaded ?? task.downloaded;
+        const total = p?.total ?? task.size;
+        const speed = speeds.get(task.id) ?? 0;
+        const eta = total != null && speed > 0 ? (total - downloaded) / speed : Infinity;
+        return { task, name: displayName(task), downloaded, total, speed, eta };
+      })
+      .filter((r) => matchesSearch(r.name, r.task.url, search));
     return sortRows(list, sort.key, sort.asc);
-  }, [tasks, view, progress, speeds, sort]);
+  }, [viewTasks, progress, speeds, sort, search]);
 
   const selectedIds = [...selected].filter((id) => tasks.some((x) => x.id === id));
   const current = selectedIds.length === 1 ? rows.find((r) => r.task.id === selectedIds[0]) : undefined;
+
+  const summary = summarize(viewTasks, speeds);
+  const subtitle = [
+    summary.total === 1 ? t("countTasksOne") : t("countTasks").replace("{n}", String(summary.total)),
+    summary.active > 0 ? t("countActive").replace("{n}", String(summary.active)) : "",
+    formatSpeed(summary.speed),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const act = (f: () => Promise<unknown>) => f().then(reload).catch(report);
   const pauseSel = () => act(() => Promise.all(selectedIds.map(api.pauseTask)));
@@ -156,8 +187,13 @@ export default function App() {
       }
       const target = e.target as HTMLElement;
       if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return;
+      // A focused button handles its own Space/Return.
+      if (target.tagName === "BUTTON" && (e.key === " " || e.key === "Enter")) return;
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key === "n") {
+      if (mod && e.key === "f") {
+        e.preventDefault();
+        document.getElementById(SEARCH_ID)?.focus();
+      } else if (mod && e.key === "n") {
         e.preventDefault();
         openNew();
       } else if (mod && e.key === ",") {
@@ -221,71 +257,85 @@ export default function App() {
         }}
         onDrop={onDrop}
       >
-        <Toolbar
-          canPause={selectedIds.length > 0}
-          canResume={selectedIds.length > 0}
-          canRemove={selectedIds.length > 0}
-          onAdd={() => openNew()}
-          onPause={pauseSel}
-          onResume={resumeSel}
-          onRemove={removeSel}
-          onPauseAll={() => act(api.pauseAll)}
-          onResumeAll={() => act(api.resumeAll)}
-          onSettings={() => setDialog({ kind: "settings" })}
-          onGrab={() => setDialog({ kind: "grab" })}
+        <Sidebar
+          tasks={tasks}
+          categories={settings.categories}
+          queues={queues}
+          view={view}
+          onView={(v) => {
+            setView(v);
+            setSearch("");
+          }}
+          onNewQueue={(name) => act(() => api.createQueue(name, 3))}
         />
-        {update && (
-          <div className="power-banner" role="status">
-            <span className="grow">{t("updateAvailable").replace("{v}", update)}</span>
-            <button
-              className="primary"
-              onClick={() => {
-                setUpdate(null);
-                act(api.installUpdate);
-              }}
-            >
-              {t("installUpdate")}
-            </button>
-            <button onClick={() => setUpdate(null)}>✕</button>
-          </div>
-        )}
-        {power && (
-          <div className="power-banner" role="alert">
-            <span className="grow">
-              {t("powerCountdown")
-                .replace(
-                  "{action}",
-                  t(
-                    power.action === "sleep"
-                      ? "doneSleep"
-                      : power.action === "shutdown"
-                        ? "doneShutdown"
-                        : "doneQuit",
-                  ),
-                )
-                .replace("{s}", String(Math.max(0, Math.ceil((power.until - now) / 1000))))}
-            </span>
-            <button
-              onClick={() => {
-                setPower(null);
-                act(api.cancelPowerAction);
-              }}
-            >
-              {t("cancelAction")}
-            </button>
-          </div>
-        )}
         <div className="main">
-          <Sidebar
-            tasks={tasks}
-            categories={settings.categories}
-            queues={queues}
-            view={view}
-            onView={setView}
-            onNewQueue={(name) => act(() => api.createQueue(name, 3))}
+          <Toolbar
+            title={viewLabel(t, view, settings.categories, queues)}
+            subtitle={subtitle}
+            search={search}
+            onSearch={setSearch}
+            canPause={selectedIds.length > 0}
+            canResume={selectedIds.length > 0}
+            canRemove={selectedIds.length > 0}
+            onAdd={() => openNew()}
+            onPause={pauseSel}
+            onResume={resumeSel}
+            onRemove={removeSel}
+            onPauseAll={() => act(api.pauseAll)}
+            onResumeAll={() => act(api.resumeAll)}
+            onSettings={() => setDialog({ kind: "settings" })}
+            onGrab={() => setDialog({ kind: "grab" })}
           />
+          {update && (
+            <div className="banner info" role="status">
+              <Icon name="arrowDownCircle" size={16} />
+              <span className="grow">{t("updateAvailable").replace("{v}", update)}</span>
+              <button
+                className="primary"
+                onClick={() => {
+                  setUpdate(null);
+                  act(api.installUpdate);
+                }}
+              >
+                {t("installUpdate")}
+              </button>
+              <button className="tool small" aria-label={t("close")} title={t("close")} onClick={() => setUpdate(null)}>
+                <Icon name="xmark" size={14} />
+              </button>
+            </div>
+          )}
+          {power && (
+            <div className="banner warn" role="alert">
+              <Icon name="clock" size={16} />
+              <span className="grow">
+                {t("powerCountdown")
+                  .replace(
+                    "{action}",
+                    t(
+                      power.action === "sleep"
+                        ? "doneSleep"
+                        : power.action === "shutdown"
+                          ? "doneShutdown"
+                          : "doneQuit",
+                    ),
+                  )
+                  .replace("{s}", String(Math.max(0, Math.ceil((power.until - now) / 1000))))}
+              </span>
+              <button
+                onClick={() => {
+                  setPower(null);
+                  act(api.cancelPowerAction);
+                }}
+              >
+                {t("cancelAction")}
+              </button>
+            </div>
+          )}
           <div className="content">
             <TaskTable
+              empty={emptyKind(tasks.length, rows.length, search)}
+              query={search}
+              onAdd={() => openNew()}
               rows={rows}
               progress={progress}
               selected={selected}
@@ -302,14 +352,16 @@ export default function App() {
                     : undefined
               }
             />
-            <DetailPanel
-              row={current}
-              progress={current ? progress.get(current.task.id) : undefined}
-              onOpen={(id) => act(() => api.openFile(id))}
-              onReveal={(id) => act(() => api.revealFile(id))}
-              onRefresh={(id) => setDialog({ kind: "refresh", id })}
-              onRateLimit={(id, bps) => act(() => api.setTaskRateLimit(id, bps))}
-            />
+            {rows.length > 0 && (
+              <DetailPanel
+                row={current}
+                progress={current ? progress.get(current.task.id) : undefined}
+                onOpen={(id) => act(() => api.openFile(id))}
+                onReveal={(id) => act(() => api.revealFile(id))}
+                onRefresh={(id) => setDialog({ kind: "refresh", id })}
+                onRateLimit={(id, bps) => act(() => api.setTaskRateLimit(id, bps))}
+              />
+            )}
           </div>
         </div>
         {error && (
