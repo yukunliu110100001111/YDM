@@ -9,6 +9,8 @@
 - 文档 `docs/release.md`：签名、公证（Apple ID 或 API 密钥）、CI 里用的 Secret、浏览器商店上架注意事项。
 - 国际化：菜单栏菜单和系统通知跟随语言设置（未设置时跟随系统），改语言后菜单立即更新。
 - 性能：没有下载时界面每 3 秒取一次进度（下载中仍是 0.5 秒），降低空闲 CPU。
+- 钥匙串（新依赖 `keyring`，只在 macOS 编译）：任务密码存进钥匙串，数据库只留用户名；engine 新增 `SecretStore` 接口，测试用内存实现验证数据库文件里没有密码。
+- 自动更新（新依赖 `tauri-plugin-updater`）：从 GitHub Releases 的 `latest.json` 检查，启动时自动检查（可关）、设置里可"立即检查"，有新版时顶部提示"安装并重启"；公钥在编译时通过 `YDM_UPDATER_PUBKEY` 注入，发布步骤见 `docs/release.md`。
 
 ## 2026-12-12 · Phase 6 完成：计划任务、剪贴板、站点抓取、界面接入
 

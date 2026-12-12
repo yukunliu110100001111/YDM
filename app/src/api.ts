@@ -124,6 +124,13 @@ export interface Settings {
   proxy: ProxySettings;
   schedules: Schedule[];
   on_conflict: ConflictPolicy;
+  check_updates: boolean;
+}
+
+export interface UpdateInfo {
+  version: string;
+  current_version: string;
+  notes: string | null;
 }
 
 export type ProxyMode = "system" | "none" | "manual";
@@ -270,6 +277,10 @@ export const api = {
   addBatch: (urls: string[], task: AddTask) => invoke<number[]>("add_batch", { urls, task }),
   grabSite: (url: string, rules: GrabRules) => invoke<GrabResult>("grab_site", { url, rules }),
   fileExists: (dir: string, name: string) => invoke<boolean>("file_exists", { dir, name }),
+  checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  onUpdateAvailable: (cb: (u: UpdateInfo) => void): Promise<UnlistenFn> =>
+    listen<UpdateInfo>("update-available", (e) => cb(e.payload)),
   cancelPowerAction: () => invoke<boolean>("cancel_power_action"),
   onPowerCountdown: (cb: (c: PowerCountdown | null) => void): Promise<UnlistenFn[]> =>
     Promise.all([

@@ -259,6 +259,11 @@ struct Inner {
     categories: Mutex<Vec<crate::category::Category>>,
     ffmpeg: Mutex<Option<PathBuf>>,
     ytdlp: Mutex<Option<PathBuf>>,
+    secrets: Mutex<Option<Arc<dyn crate::auth::SecretStore>>>,
+}
+
+fn secret_key(id: TaskId) -> String {
+    format!("task-{id}")
 }
 
 /// The download manager. Cheap to clone.
@@ -291,6 +296,7 @@ impl Manager {
             categories: Mutex::new(crate::category::defaults()),
             ffmpeg: Mutex::new(None),
             ytdlp: Mutex::new(None),
+            secrets: Mutex::new(None),
         });
         let autostart = inner.cfg.autostart;
         let m = Self { inner };
@@ -354,6 +360,20 @@ impl Manager {
                 .unwrap_or_default();
             crate::category::classify(&self.categories(), &name).to_string()
         });
+        let secrets = self.secret_store();
+        let auth =
+            t.auth
+                .as_ref()
+                .filter(|c| !c.user.is_empty())
+                .map(|c| crate::auth::StoredAuth {
+                    user: c.user.clone(),
+                    password: if secrets.is_some() {
+                        String::new()
+                    } else {
+                        c.password.clone()
+                    },
+                    keychain: secrets.is_some(),
+                });
         let id = self.inner.db.insert_task(&NewRow {
             url: &t.url,
             dir: &t.dir,
@@ -364,9 +384,25 @@ impl Manager {
             headers: &t.headers,
             category: &category,
             media: t.media.as_ref(),
-            auth: t.auth.as_ref().filter(|c| !c.user.is_empty()),
+            auth: auth.as_ref(),
             checksum: t.checksum.as_ref(),
         })?;
+        if let (Some(store), Some(c)) = (&secrets, &t.auth) {
+            if auth.is_some() {
+                if let Err(e) = store.set(&secret_key(id), &c.password) {
+                    // Keep the download usable: fall back to the database.
+                    tracing::warn!(task = %id, error = %e, "keychain unavailable, storing password locally");
+                    self.inner.db.set_auth(
+                        id,
+                        &crate::auth::StoredAuth {
+                            user: c.user.clone(),
+                            password: c.password.clone(),
+                            keychain: false,
+                        },
+                    )?;
+                }
+            }
+        }
         self.emit(Event::Added { id });
         self.inner.wake.notify_one();
         Ok(id)
@@ -562,6 +598,13 @@ impl Manager {
                 }
                 if delete_file && t.status == TaskStatus::Completed {
                     crate::download::remove_if_exists(target)?;
+                }
+            }
+        }
+        if let (Ok(Some(a)), Some(store)) = (self.inner.db.task_auth(id), self.secret_store()) {
+            if a.keychain {
+                if let Err(e) = store.delete(&secret_key(id)) {
+                    tracing::warn!(task = %id, error = %e, "failed to delete keychain item");
                 }
             }
         }
@@ -763,13 +806,7 @@ impl Manager {
         req.min_split = self.inner.cfg.min_split;
         req.rate_limit = Some(rate);
         req.checksum = task.checksum.clone();
-        req.auth = match self.inner.db.task_auth(id) {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(task = %id, error = %e, "failed to read credentials");
-                None
-            }
-        };
+        req.auth = self.credentials(id);
 
         let store = Arc::new(TaskStore {
             db: self.inner.db.clone(),
@@ -850,6 +887,41 @@ impl Manager {
     }
 
     /// Explicit ffmpeg path (settings); `None` = search at runtime.
+    /// Keep task passwords in `store` (e.g. the macOS Keychain) instead of
+    /// the database. Applies to tasks added afterwards.
+    pub fn set_secret_store(&self, store: Option<Arc<dyn crate::auth::SecretStore>>) {
+        if let Ok(mut s) = self.inner.secrets.lock() {
+            *s = store;
+        }
+    }
+
+    fn secret_store(&self) -> Option<Arc<dyn crate::auth::SecretStore>> {
+        self.inner.secrets.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// A task's user name and password (from the database or the store).
+    fn credentials(&self, id: TaskId) -> Option<crate::Credentials> {
+        let a = match self.inner.db.task_auth(id) {
+            Ok(a) => a?,
+            Err(e) => {
+                tracing::warn!(task = %id, error = %e, "failed to read credentials");
+                return None;
+            }
+        };
+        let password = if a.keychain {
+            match self.secret_store().map(|s| s.get(&secret_key(id))) {
+                Some(Ok(Some(p))) => p,
+                other => {
+                    tracing::warn!(task = %id, ?other, "password not found in keychain");
+                    String::new()
+                }
+            }
+        } else {
+            a.password
+        };
+        Some(crate::Credentials::new(a.user, password))
+    }
+
     pub fn set_ffmpeg(&self, path: Option<PathBuf>) {
         if let Ok(mut f) = self.inner.ffmpeg.lock() {
             *f = path;

@@ -89,6 +89,8 @@ pub struct Settings {
     pub proxy: crate::ProxySettings,
     pub schedules: Vec<crate::schedule::Schedule>,
     pub on_conflict: ConflictPolicy,
+    /// Look for a new YDM version at startup.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -116,6 +118,7 @@ impl Default for Settings {
             proxy: crate::ProxySettings::default(),
             schedules: Vec::new(),
             on_conflict: ConflictPolicy::Rename,
+            check_updates: true,
         }
     }
 }

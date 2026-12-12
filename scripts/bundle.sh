@@ -22,6 +22,10 @@ universal=0
 bin=app/src-tauri/binaries
 mkdir -p "$bin"
 args=(--config src-tauri/tauri.bundle.json)
+# Updater artifacts (.app.tar.gz + .sig, latest.json) need the signing key.
+if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  args+=(--config src-tauri/tauri.updater.json)
+fi
 if [[ $universal == 1 ]]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
   for t in aarch64-apple-darwin x86_64-apple-darwin; do

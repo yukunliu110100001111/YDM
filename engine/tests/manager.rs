@@ -598,3 +598,50 @@ async fn schedules_start_and_stop_queues_and_report_when_done() {
     let now = m.local_time().unwrap();
     assert!(now.weekday < 7 && now.minute < 1440);
 }
+
+#[tokio::test]
+async fn passwords_go_to_the_secret_store() {
+    use std::{collections::HashMap, sync::Mutex};
+    #[derive(Default)]
+    struct Mem(Mutex<HashMap<String, String>>);
+    use engine::auth::SecretStore as _;
+    impl engine::auth::SecretStore for Mem {
+        fn set(&self, k: &str, v: &str) -> engine::Result<()> {
+            self.0.lock().unwrap().insert(k.into(), v.into());
+            Ok(())
+        }
+        fn get(&self, k: &str) -> engine::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().get(k).cloned())
+        }
+        fn delete(&self, k: &str) -> engine::Result<()> {
+            self.0.lock().unwrap().remove(k);
+            Ok(())
+        }
+    }
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-keychain");
+    let db_path = dir.join("t.db");
+    let store = std::sync::Arc::new(Mem::default());
+    let m = Manager::open(&db_path, engine(), cfg()).unwrap();
+    m.set_secret_store(Some(store.clone()));
+    let mut t = NewTask::new(
+        format!("{}/file?size=50K&seed=95&auth=basic&name=k.bin", s.url()),
+        &dir,
+    );
+    t.auth = Some(engine::Credentials::new("ydm", "secret"));
+    let id = m.add(t).unwrap();
+    m.wait_idle().await.unwrap();
+    let info = m.task(id).unwrap().unwrap();
+    assert_eq!(info.status, TaskStatus::Completed, "{:?}", info.error);
+    assert_eq!(
+        store.get(&format!("task-{id}")).unwrap().as_deref(),
+        Some("secret")
+    );
+    // The database file does not contain the password.
+    m.shutdown().await;
+    let raw = std::fs::read(&db_path).unwrap();
+    let wal = std::fs::read(dir.join("t.db-wal")).unwrap_or_default();
+    assert!(!raw.windows(6).chain(wal.windows(6)).any(|w| w == b"secret"));
+    m.remove(id, false).await.unwrap();
+    assert!(store.0.lock().unwrap().is_empty());
+}

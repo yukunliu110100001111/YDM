@@ -5,11 +5,13 @@ mod clipboard;
 mod commands;
 mod i18n;
 mod ipc;
+mod keychain;
 mod logging;
 mod paths;
 mod power;
 mod scheduler;
 mod tray;
+mod updater;
 
 use std::sync::{Mutex, RwLock};
 
@@ -55,6 +57,7 @@ fn build_manager(settings: &Settings) -> engine::Result<Manager> {
     m.set_categories(settings.categories.clone());
     m.set_ffmpeg(settings.ffmpeg());
     m.set_ytdlp(settings.ytdlp());
+    m.set_secret_store(keychain::store());
     m.set_queue_limit(DEFAULT_QUEUE, settings.max_concurrent_downloads)?;
     Ok(m)
 }
@@ -139,6 +142,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(updater::plugin())
         .setup(|app| {
             let settings = Settings::load(&paths::settings_path()).unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "bad settings file, using defaults");
@@ -161,6 +165,7 @@ pub fn run() {
             power::spawn(manager);
             scheduler::spawn(app.handle().clone());
             clipboard::spawn(app.handle().clone());
+            updater::check_on_startup(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -203,6 +208,8 @@ pub fn run() {
             commands::grab_site,
             commands::file_exists,
             scheduler::cancel_power_action,
+            updater::check_update,
+            updater::install_update,
         ])
         .build(tauri::generate_context!());
 

@@ -56,6 +56,25 @@ impl Credentials {
     }
 }
 
+/// Where a password lives: in the database row (`keychain = false`) or in
+/// the app's [`SecretStore`] (macOS Keychain), with an empty `password` here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StoredAuth {
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub keychain: bool,
+}
+
+/// Secure storage for task passwords (the desktop app uses the macOS
+/// Keychain). Keys look like `task-42`.
+pub trait SecretStore: Send + Sync {
+    fn set(&self, key: &str, secret: &str) -> crate::Result<()>;
+    fn get(&self, key: &str) -> crate::Result<Option<String>>;
+    fn delete(&self, key: &str) -> crate::Result<()>;
+}
+
 /// `url` without user name and password.
 pub fn strip_credentials(url: &Url) -> Url {
     let mut u = url.clone();

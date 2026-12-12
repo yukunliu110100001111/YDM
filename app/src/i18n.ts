@@ -164,6 +164,13 @@ const en = {
   cancelAction: "Cancel",
   clipboardMonitor: "Watch the clipboard for download links",
   weekdays: "Mon,Tue,Wed,Thu,Fri,Sat,Sun",
+  updates: "Updates",
+  checkUpdates: "Check for updates at startup",
+  checkNow: "Check now",
+  upToDate: "YDM is up to date.",
+  updateAvailable: "YDM {v} is available.",
+  installUpdate: "Install and restart",
+  installing: "Downloading update…",
 };
 
 export type Key = keyof typeof en;
@@ -331,6 +338,13 @@ const zh: Record<Key, string> = {
   cancelAction: "取消",
   clipboardMonitor: "监视剪贴板中的下载链接",
   weekdays: "一,二,三,四,五,六,日",
+  updates: "更新",
+  checkUpdates: "启动时检查更新",
+  checkNow: "立即检查",
+  upToDate: "已是最新版本。",
+  updateAvailable: "YDM {v} 已发布。",
+  installUpdate: "安装并重启",
+  installing: "正在下载更新…",
 };
 
 export const dictionaries = { en, zh };

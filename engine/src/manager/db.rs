@@ -111,7 +111,7 @@ pub(crate) struct NewRow<'a> {
     pub headers: &'a [(String, String)],
     pub category: &'a str,
     pub media: Option<&'a super::MediaSpec>,
-    pub auth: Option<&'a crate::Credentials>,
+    pub auth: Option<&'a crate::auth::StoredAuth>,
     pub checksum: Option<&'a crate::Checksum>,
 }
 
@@ -265,7 +265,7 @@ impl Db {
                 .and_then(|m| serde_json::from_str(&m).ok()),
             auth_user: r
                 .get::<_, Option<String>>("auth")?
-                .and_then(|a| serde_json::from_str::<crate::Credentials>(&a).ok())
+                .and_then(|a| serde_json::from_str::<crate::auth::StoredAuth>(&a).ok())
                 .map(|c| c.user),
             checksum: r
                 .get::<_, Option<String>>("checksum")?
@@ -275,12 +275,21 @@ impl Db {
 
     /// Stored credentials of a task (kept out of [`TaskInfo`] so the
     /// password never reaches the UI).
-    pub(crate) fn task_auth(&self, id: TaskId) -> Result<Option<crate::Credentials>> {
+    pub(crate) fn task_auth(&self, id: TaskId) -> Result<Option<crate::auth::StoredAuth>> {
         let a: Option<Option<String>> = self
             .lock()
             .query_row("SELECT auth FROM tasks WHERE id = ?1", [id.0], |r| r.get(0))
             .optional()?;
         Ok(a.flatten().and_then(|a| serde_json::from_str(&a).ok()))
+    }
+
+    pub(crate) fn set_auth(&self, id: TaskId, auth: &crate::auth::StoredAuth) -> Result<()> {
+        let json = serde_json::to_string(auth).map_err(|e| Error::State(e.to_string()))?;
+        self.lock().execute(
+            "UPDATE tasks SET auth = ?2 WHERE id = ?1",
+            params![id.0, json],
+        )?;
+        Ok(())
     }
 
     pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {

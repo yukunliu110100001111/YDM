@@ -131,6 +131,7 @@ export default function SettingsDialog({
               <option value="ask">{t("conflictAsk")}</option>
             </select>
           </label>
+          <Updates checked={s.check_updates} onChange={(v) => set("check_updates", v)} />
           <label className="check">
             <input type="checkbox" checked={s.notify_on_complete} onChange={(e) => set("notify_on_complete", e.target.checked)} />
             {t("notifyDone")}
@@ -530,5 +531,55 @@ function Schedules({
       </div>
       <p className="muted">{t("powerNote")}</p>
     </div>
+  );
+}
+
+/** Startup update check toggle and a "check now" button. */
+function Updates({ checked, onChange }: { checked: boolean; onChange(v: boolean): void }) {
+  const t = useT();
+  const [msg, setMsg] = useState<string | null>(null);
+  const [version, setVersion] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const check = () => {
+    setBusy(true);
+    api
+      .checkUpdate()
+      .then((u) => {
+        setVersion(u?.version ?? null);
+        setMsg(u ? t("updateAvailable").replace("{v}", u.version) : t("upToDate"));
+      })
+      .catch((e) => setMsg(String(e)))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <fieldset>
+      <legend>{t("updates")}</legend>
+      <label className="check">
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        {t("checkUpdates")}
+      </label>
+      <div className="row">
+        <button disabled={busy} onClick={check}>
+          {t("checkNow")}
+        </button>
+        {version && (
+          <button
+            className="primary"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              setMsg(t("installing"));
+              api.installUpdate().catch((e) => {
+                setMsg(String(e));
+                setBusy(false);
+              });
+            }}
+          >
+            {t("installUpdate")}
+          </button>
+        )}
+        {msg && <span className="muted">{msg}</span>}
+      </div>
+    </fieldset>
   );
 }

@@ -51,6 +51,7 @@ export default function App() {
   const [captures, setCaptures] = useState<Capture[]>([]);
   const [power, setPower] = useState<{ action: PowerCountdown["action"]; until: number } | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [update, setUpdate] = useState<string | null>(null);
   const tracker = useRef(new SpeedTracker());
 
   const t = useMemo(() => translator(resolveLang(settings?.language ?? "")), [settings?.language]);
@@ -73,6 +74,7 @@ export default function App() {
         .catch(() => {});
     fetchCaptures();
     const unCap = api.onCapture(fetchCaptures);
+    const unUpdate = api.onUpdateAvailable((u) => setUpdate(u.version));
     const unPower = api.onPowerCountdown((c) =>
       setPower(c ? { action: c.action, until: Date.now() + c.seconds * 1000 } : null),
     );
@@ -80,6 +82,7 @@ export default function App() {
       un.then((f) => f());
       unCap.then((f) => f());
       unPower.then((fs) => fs.forEach((f) => f()));
+      unUpdate.then((f) => f());
     };
   }, [reload, report]);
 
@@ -231,6 +234,21 @@ export default function App() {
           onSettings={() => setDialog({ kind: "settings" })}
           onGrab={() => setDialog({ kind: "grab" })}
         />
+        {update && (
+          <div className="power-banner" role="status">
+            <span className="grow">{t("updateAvailable").replace("{v}", update)}</span>
+            <button
+              className="primary"
+              onClick={() => {
+                setUpdate(null);
+                act(api.installUpdate);
+              }}
+            >
+              {t("installUpdate")}
+            </button>
+            <button onClick={() => setUpdate(null)}>✕</button>
+          </div>
+        )}
         {power && (
           <div className="power-banner" role="alert">
             <span className="grow">
