@@ -523,3 +523,78 @@ async fn tasks_keep_credentials_and_verify_checksums() {
     assert_eq!(b.status, TaskStatus::Failed);
     assert!(b.error.unwrap().contains("checksum"));
 }
+
+#[tokio::test]
+async fn schedules_start_and_stop_queues_and_report_when_done() {
+    use engine::schedule::{AfterDone, LocalTime, Outcome, Runner, Schedule};
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("mgr-sched");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let night = m.create_queue("night", 2).unwrap();
+    let mut ids = Vec::new();
+    for seed in [91, 92] {
+        let mut t = NewTask::new(
+            format!("{}/file?size=100K&seed={seed}&name=n{seed}.bin", s.url()),
+            &dir,
+        );
+        t.queue = night;
+        t.paused = true;
+        ids.push(m.add(t).unwrap());
+    }
+    // A slow task in the same queue that the stop time will pause.
+    let mut slow = NewTask::new(
+        format!("{}/file?size=4M&seed=93&rate=256K&name=slow.bin", s.url()),
+        &dir,
+    );
+    slow.queue = night;
+    slow.paused = true;
+    let slow = m.add(slow).unwrap();
+
+    let schedules = vec![Schedule {
+        enabled: true,
+        queue: night,
+        start: "02:00".into(),
+        stop: "06:30".into(),
+        days: vec![],
+        when_done: AfterDone::Sleep,
+    }];
+    let mut r = Runner::new();
+    let t = LocalTime::new;
+    assert!(
+        r.tick(&m, &schedules, t(2, 1, 59))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let out = r.tick(&m, &schedules, t(2, 2, 0)).await.unwrap();
+    assert_eq!(out, vec![Outcome::Started(night)]);
+    for id in &ids {
+        wait_status(&m, *id, TaskStatus::Completed).await;
+    }
+    wait_status(&m, slow, TaskStatus::Downloading).await;
+    // Still busy: no after-done action yet.
+    assert!(r.tick(&m, &schedules, t(2, 2, 1)).await.unwrap().is_empty());
+
+    // Stop time pauses the slow task and disarms the after-done action.
+    let out = r.tick(&m, &schedules, t(2, 6, 30)).await.unwrap();
+    assert_eq!(out, vec![Outcome::Stopped(night)]);
+    assert_eq!(m.task(slow).unwrap().unwrap().status, TaskStatus::Paused);
+    assert!(r.armed().is_empty());
+
+    // Next night: start again, let it finish, then the action fires once.
+    r.tick(&m, &schedules, t(3, 1, 59)).await.unwrap();
+    assert_eq!(
+        r.tick(&m, &schedules, t(3, 2, 0)).await.unwrap(),
+        vec![Outcome::Started(night)]
+    );
+    m.set_task_rate_limit(slow, 0).unwrap();
+    wait_status(&m, slow, TaskStatus::Completed).await;
+    assert_eq!(
+        r.tick(&m, &schedules, t(3, 2, 1)).await.unwrap(),
+        vec![Outcome::WhenDone(AfterDone::Sleep)]
+    );
+    assert!(r.tick(&m, &schedules, t(3, 2, 2)).await.unwrap().is_empty());
+    // Local time comes from SQLite.
+    let now = m.local_time().unwrap();
+    assert!(now.weekday < 7 && now.minute < 1440);
+}

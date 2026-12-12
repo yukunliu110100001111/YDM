@@ -51,16 +51,36 @@ pub struct ProbeResult {
     pub suggested_dir: PathBuf,
 }
 
+/// Login entered in the "new download" dialog.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Login {
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl Login {
+    fn credentials(&self) -> Option<engine::Credentials> {
+        (!self.user.trim().is_empty())
+            .then(|| engine::Credentials::new(self.user.trim(), self.password.clone()))
+    }
+}
+
 #[tauri::command]
 pub async fn probe_url(
     state: State<'_, AppState>,
     url: String,
     headers: Option<Vec<(String, String)>>,
+    login: Option<Login>,
 ) -> CmdResult<ProbeResult> {
     let info = state
         .manager
         .engine()
-        .probe(&url, &headers.unwrap_or_default())
+        .probe_auth(
+            &url,
+            &headers.unwrap_or_default(),
+            login.and_then(|l| l.credentials()),
+        )
         .await
         .map_err(err)?;
     let (rules, default_dir) = {
@@ -91,6 +111,14 @@ pub struct AddTask {
     /// HLS/DASH video download.
     #[serde(default)]
     pub media: Option<engine::MediaSpec>,
+    #[serde(default)]
+    pub login: Option<Login>,
+    /// `sha256:<hex>`, `md5:<hex>` or bare hex.
+    #[serde(default)]
+    pub checksum: Option<String>,
+    /// Replace an existing file with the same name instead of numbering.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 fn yes() -> bool {
@@ -117,8 +145,24 @@ pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
     let dir = task
         .dir
         .unwrap_or_else(|| category::dir_for(&s.categories, &cat, &s.download_dir));
+    let checksum = task
+        .checksum
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::parse::<engine::Checksum>)
+        .transpose()
+        .map_err(err)?;
+    let overwrite = task.overwrite || s.on_conflict == engine::settings::ConflictPolicy::Overwrite;
+    let mut file_name = task.file_name.filter(|n| !n.trim().is_empty());
+    if overwrite && file_name.is_none() && task.media.is_none() {
+        // A fixed name makes the engine write to exactly that path.
+        file_name = category::guess_name(&task.url);
+    }
     let mut nt = NewTask::new(task.url, dir);
-    nt.file_name = task.file_name.filter(|n| !n.trim().is_empty());
+    nt.file_name = file_name;
+    nt.auth = task.login.and_then(|l| l.credentials());
+    nt.checksum = checksum;
     nt.category = Some(cat);
     nt.connections = task.connections.unwrap_or(s.connections);
     nt.queue = task.queue.unwrap_or(engine::DEFAULT_QUEUE);
@@ -239,8 +283,57 @@ pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> CmdR
         .map_err(err)?;
     m.set_ffmpeg(settings.ffmpeg());
     m.set_ytdlp(settings.ytdlp());
+    m.engine().set_proxy(settings.proxy.clone()).map_err(err)?;
     *state.settings.write().map_err(err)? = settings.clone();
     Ok(settings)
+}
+
+/// Expand a batch template (`https://x/img[001-120].jpg`).
+#[tauri::command]
+pub fn expand_batch(template: String) -> CmdResult<Vec<String>> {
+    engine::batch::expand(&template).map_err(err)
+}
+
+/// Add one task per URL (batch download / site grabber), all with the
+/// same options. Returns the new task ids.
+#[tauri::command]
+pub fn add_batch(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    task: AddTask,
+) -> CmdResult<Vec<TaskId>> {
+    urls.into_iter()
+        .map(|url| {
+            add_task_to(
+                &state,
+                AddTask {
+                    url,
+                    file_name: None,
+                    checksum: None,
+                    ..task.clone()
+                },
+            )
+        })
+        .collect()
+}
+
+/// Site grabber: list matching file links on a page.
+#[tauri::command]
+pub async fn grab_site(
+    state: State<'_, AppState>,
+    url: String,
+    rules: engine::grabber::GrabRules,
+) -> CmdResult<engine::grabber::GrabResult> {
+    engine::grabber::grab(state.manager.engine(), &url, &rules)
+        .await
+        .map_err(err)
+}
+
+/// Whether `dir/name` already exists (for the "file exists" question).
+#[tauri::command]
+pub fn file_exists(dir: PathBuf, name: String) -> bool {
+    let name = engine::filename::sanitize(&name);
+    dir.join(name).exists()
 }
 
 #[tauri::command]

@@ -1,7 +1,15 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type Capture, type MediaProbe, type ProbeResult, type QueueInfo, type Settings, type TaskInfo } from "../api";
-import { displayName, formatBytes, formatDuration, streamLabel, videoFileName } from "../format";
+import {
+  displayName,
+  formatBytes,
+  formatDuration,
+  isBatchTemplate,
+  streamLabel,
+  validChecksum,
+  videoFileName,
+} from "../format";
 import { categoryLabel, useT } from "../i18n";
 import Modal from "./Modal";
 
@@ -43,9 +51,30 @@ export default function NewTaskDialog({
   const [video, setVideo] = useState("");
   const [audio, setAudio] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [showLogin, setShowLogin] = useState(false);
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const [user, setUser] = useState("");
+  const [password, setPassword] = useState("");
+  const [checksum, setChecksum] = useState("");
+  const [expanded, setExpanded] = useState<string[] | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [probeNonce, setProbeNonce] = useState(0);
 
-  const list = url.split(/\s+/).filter(Boolean);
+  const typed = url.split(/\s+/).filter(Boolean);
+  const template = typed.length === 1 && isBatchTemplate(typed[0]) ? typed[0] : null;
+  const list = template && expanded ? expanded : typed;
   const single = list.length === 1 ? list[0] : null;
+  const login = user.trim() ? { user: user.trim(), password } : null;
+
+  // A batch template expands into many URLs.
+  useEffect(() => {
+    setExpanded(null);
+    if (!template) return;
+    api
+      .expandBatch(template)
+      .then((u) => setExpanded(u))
+      .catch((e) => setError(String(e)));
+  }, [template]);
   // Browser headers (cookies, referrer) only apply to the captured URL.
   const headers = capture && single === capture.url ? capture.headers : undefined;
   // Expired tasks for the same file: offer to refresh instead of re-downloading.
@@ -59,14 +88,15 @@ export default function NewTaskDialog({
     setMedia(null);
     setError(null);
     setDups([]);
-    if (!single || !/^https?:\/\//i.test(single)) return;
+    setNeedsLogin(false);
+    if (!single || !/^(https?|ftp):\/\//i.test(single)) return;
     const timer = setTimeout(async () => {
       setProbing(true);
       api.findDuplicates(single).then(setDups).catch(() => {});
       try {
         // A playlist (HLS/DASH) becomes a video task with a quality choice.
         const mime = single === capture?.url ? capture.mime : null;
-        const m = await api.inspectMedia(single, mime, headers);
+        const m = /^ftp:/i.test(single) ? null : await api.inspectMedia(single, mime, headers);
         if (m) {
           setMedia(m);
           setVideo(m.video[0]?.id ?? "");
@@ -76,22 +106,54 @@ export default function NewTaskDialog({
           setDir((d) => d || m.suggested_dir);
           return;
         }
-        const p = await api.probeUrl(single, headers);
+        const p = await api.probeUrl(single, headers, login);
         setProbe(p);
         setName((n) => n || p.filename);
         setCategory((c) => c || p.category);
         setDir((d) => d || p.suggested_dir);
       } catch (e) {
-        setError(String(e));
+        const msg = String(e);
+        // 401 (HTTP) or 530 login incorrect (FTP): ask for a login.
+        if (/HTTP 401|login|530/i.test(msg)) {
+          setNeedsLogin(true);
+          setShowLogin(true);
+        } else {
+          setError(msg);
+        }
       } finally {
         setProbing(false);
       }
     }, 400);
     return () => clearTimeout(timer);
-  }, [single]);
+  }, [single, probeNonce]);
 
-  const submit = async () => {
+  const submit = async (overwrite?: boolean) => {
+    if (single && !validChecksum(checksum)) {
+      setError(t("badChecksum"));
+      return;
+    }
     try {
+      // Ask before replacing / renaming an existing file.
+      const folder = dir || probe?.suggested_dir || settings.download_dir;
+      if (overwrite === undefined && single && name && !media && settings.on_conflict === "ask") {
+        if (await api.fileExists(folder, name)) {
+          setConflict(true);
+          return;
+        }
+      }
+      if (list.length > 1) {
+        await api.addBatch(list, {
+          url: "",
+          dir: dir || null,
+          category: category || null,
+          connections,
+          queue,
+          start,
+          login,
+        });
+        onAdded();
+        return;
+      }
       for (const u of list) {
         await api.addTask({
           url: u,
@@ -106,6 +168,9 @@ export default function NewTaskDialog({
             single && media
               ? { kind: media.kind, video: video || null, audio: audio || null }
               : null,
+          login,
+          checksum: single ? checksum.trim() || null : null,
+          overwrite: overwrite ?? false,
         });
       }
       onAdded();
@@ -127,7 +192,7 @@ export default function NewTaskDialog({
       footer={
         <>
           <button onClick={onClose}>{t("cancel")}</button>
-          <button className="primary" disabled={list.length === 0} onClick={submit}>
+          <button className="primary" disabled={list.length === 0} onClick={() => submit()}>
             {t("start")}
           </button>
         </>
@@ -157,6 +222,11 @@ export default function NewTaskDialog({
           <button onClick={() => single && onRefresh?.(x.id, single)}>{t("useToRefresh")}</button>
         </p>
       ))}
+      {template && expanded && (
+        <p className="muted" title={`${expanded[0]}\n…\n${expanded[expanded.length - 1]}`}>
+          {t("batchCount").replace("{n}", String(expanded.length))}
+        </p>
+      )}
       {probing && <p className="muted">{t("probing")}</p>}
       {probe && (
         <p className="muted">
@@ -191,7 +261,16 @@ export default function NewTaskDialog({
         </div>
       )}
       {dups.length > 0 && <p className="warn">{t("duplicate")}</p>}
+      {conflict && (
+        <p className="warn row">
+          <span className="grow">{t("fileExists")}</span>
+          <button onClick={() => submit(false)}>{t("autoRename")}</button>
+          <button onClick={() => submit(true)}>{t("overwrite")}</button>
+          <button onClick={() => setConflict(false)}>{t("cancel")}</button>
+        </p>
+      )}
       {error && <p className="error">{error}</p>}
+      {needsLogin && <p className="warn">{t("needsLogin")}</p>}
       {single && (
         <label>
           {t("fileName")}
@@ -247,6 +326,36 @@ export default function NewTaskDialog({
           </select>
         </label>
       </div>
+      <details open={showLogin} onToggle={(e) => setShowLogin((e.target as HTMLDetailsElement).open)}>
+        <summary>{t("login")}</summary>
+        <div className="row">
+          <label className="grow">
+            {t("user")}
+            <input value={user} autoComplete="off" onChange={(e) => setUser(e.target.value)} />
+          </label>
+          <label className="grow">
+            {t("password")}
+            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          </label>
+          {single && (
+            <button disabled={!user.trim()} onClick={() => setProbeNonce((n) => n + 1)}>
+              {t("retryProbe")}
+            </button>
+          )}
+        </div>
+      </details>
+      {single && !media && (
+        <label>
+          {t("checksum")}
+          <input
+            className={validChecksum(checksum) ? "" : "invalid"}
+            value={checksum}
+            spellCheck={false}
+            placeholder="sha256:…"
+            onChange={(e) => setChecksum(e.target.value)}
+          />
+        </label>
+      )}
       <label className="check">
         <input type="checkbox" checked={start} onChange={(e) => setStart(e.target.checked)} />
         {t("startNow")}

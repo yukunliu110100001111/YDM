@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type Capture, type QueueInfo, type Settings, type TaskInfo, type TaskProgress } from "./api";
+import {
+  api,
+  type Capture,
+  type PowerCountdown,
+  type QueueInfo,
+  type Settings,
+  type TaskInfo,
+  type TaskProgress,
+} from "./api";
 import {
   SpeedTracker,
   displayName,
@@ -17,12 +25,14 @@ import TaskTable from "./components/TaskTable";
 import DetailPanel from "./components/DetailPanel";
 import NewTaskDialog from "./components/NewTaskDialog";
 import SettingsDialog from "./components/SettingsDialog";
+import GrabDialog from "./components/GrabDialog";
 import { ConfirmRemoveDialog, RefreshDialog } from "./components/SmallDialogs";
 
 type Dialog =
   | { kind: "none" }
   | { kind: "new"; urls: string[]; capture?: Capture }
   | { kind: "settings" }
+  | { kind: "grab" }
   | { kind: "remove"; ids: number[] }
   | { kind: "refresh"; id: number };
 
@@ -39,6 +49,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [captures, setCaptures] = useState<Capture[]>([]);
+  const [power, setPower] = useState<{ action: PowerCountdown["action"]; until: number } | null>(null);
+  const [now, setNow] = useState(Date.now());
   const tracker = useRef(new SpeedTracker());
 
   const t = useMemo(() => translator(resolveLang(settings?.language ?? "")), [settings?.language]);
@@ -61,9 +73,13 @@ export default function App() {
         .catch(() => {});
     fetchCaptures();
     const unCap = api.onCapture(fetchCaptures);
+    const unPower = api.onPowerCountdown((c) =>
+      setPower(c ? { action: c.action, until: Date.now() + c.seconds * 1000 } : null),
+    );
     return () => {
       un.then((f) => f());
       unCap.then((f) => f());
+      unPower.then((fs) => fs.forEach((f) => f()));
     };
   }, [reload, report]);
 
@@ -75,6 +91,13 @@ export default function App() {
       setDialog({ kind: "new", urls: [next.url], capture: next });
     }
   }, [dialog.kind, captures, settings]);
+
+  // Tick the "sleep/shut down in N s" countdown.
+  useEffect(() => {
+    if (!power) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [power]);
 
   // Poll live progress.
   useEffect(() => {
@@ -204,7 +227,34 @@ export default function App() {
           onPauseAll={() => act(api.pauseAll)}
           onResumeAll={() => act(api.resumeAll)}
           onSettings={() => setDialog({ kind: "settings" })}
+          onGrab={() => setDialog({ kind: "grab" })}
         />
+        {power && (
+          <div className="power-banner" role="alert">
+            <span className="grow">
+              {t("powerCountdown")
+                .replace(
+                  "{action}",
+                  t(
+                    power.action === "sleep"
+                      ? "doneSleep"
+                      : power.action === "shutdown"
+                        ? "doneShutdown"
+                        : "doneQuit",
+                  ),
+                )
+                .replace("{s}", String(Math.max(0, Math.ceil((power.until - now) / 1000))))}
+            </span>
+            <button
+              onClick={() => {
+                setPower(null);
+                act(api.cancelPowerAction);
+              }}
+            >
+              {t("cancelAction")}
+            </button>
+          </div>
+        )}
         <div className="main">
           <Sidebar
             tasks={tasks}
@@ -269,10 +319,22 @@ export default function App() {
         {dialog.kind === "settings" && (
           <SettingsDialog
             settings={settings}
+            queues={queues}
             onClose={() => setDialog({ kind: "none" })}
             onSaved={(s) => {
               setSettings(s);
               setDialog({ kind: "none" });
+            }}
+          />
+        )}
+        {dialog.kind === "grab" && (
+          <GrabDialog
+            settings={settings}
+            queues={queues}
+            onClose={() => setDialog({ kind: "none" })}
+            onAdded={() => {
+              setDialog({ kind: "none" });
+              reload();
             }}
           />
         )}

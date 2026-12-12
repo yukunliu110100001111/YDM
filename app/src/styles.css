@@ -143,3 +143,45 @@ fieldset.browsers { border: 1px solid var(--border); border-radius: 6px; padding
 fieldset.browsers table { width: 100%; border-collapse: collapse; margin: 4px 0 8px; }
 fieldset.browsers td { padding: 2px 4px; }
 p.warn.row { align-items: center; gap: 8px; }
+
+/* Phase 6 */
+.power-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--warn-bg, #fff4d6);
+  color: var(--warn-fg, #7a5300);
+  border-bottom: 1px solid var(--border, #ddd);
+}
+.grab-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border, #ddd);
+  border-radius: 6px;
+}
+.grab-list li {
+  padding: 2px 8px;
+}
+.grab-list li:nth-child(odd) {
+  background: var(--row-alt, rgba(127, 127, 127, 0.06));
+}
+input.invalid {
+  outline: 1px solid #d33;
+}
+fieldset.schedule {
+  border: 1px solid var(--border, #ddd);
+  border-radius: 6px;
+  margin: 0 0 8px;
+}
+.row.days {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+details > summary {
+  cursor: pointer;
+  margin: 6px 0;
+}

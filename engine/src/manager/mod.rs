@@ -425,6 +425,43 @@ impl Manager {
         Ok(())
     }
 
+    /// Start a queue: resume its paused tasks (used by schedules).
+    pub fn start_queue(&self, queue: QueueId) -> Result<usize> {
+        let mut n = 0;
+        for t in self.tasks()? {
+            if t.queue == queue && t.status == TaskStatus::Paused {
+                self.resume(t.id)?;
+                n += 1;
+            }
+        }
+        tracing::info!(queue = %queue, resumed = n, "queue started");
+        Ok(n)
+    }
+
+    /// Stop a queue: pause its queued and running tasks (progress is kept).
+    pub async fn stop_queue(&self, queue: QueueId) -> Result<usize> {
+        let mut n = 0;
+        for t in self.tasks()? {
+            if t.queue == queue && matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
+            {
+                self.pause(t.id).await?;
+                n += 1;
+            }
+        }
+        tracing::info!(queue = %queue, paused = n, "queue stopped");
+        Ok(n)
+    }
+
+    /// Whether failed tasks in `queue` are waiting for an automatic retry.
+    pub fn has_pending_retries(&self, queue: QueueId) -> Result<bool> {
+        self.inner.db.pending_retries(queue)
+    }
+
+    /// Current local time (for schedules).
+    pub fn local_time(&self) -> Result<crate::schedule::LocalTime> {
+        self.inner.db.local_time()
+    }
+
     pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {
         self.inner.db.task(id)
     }

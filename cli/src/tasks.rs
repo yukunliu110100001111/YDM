@@ -38,6 +38,15 @@ enum TaskCmd {
         /// Add without starting.
         #[arg(long)]
         paused: bool,
+        /// Verify the finished file: sha256:<hex>, md5:<hex> or bare hex.
+        #[arg(long)]
+        checksum: Option<String>,
+        /// Don't expand `[001-120]`-style ranges in the URL (batch templates
+        /// are expanded into one task per URL by default).
+        #[arg(long)]
+        no_batch: bool,
+        #[command(flatten)]
+        net: crate::NetArgs,
     },
     /// List tasks.
     List,
@@ -129,17 +138,38 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
             headers,
             queue,
             paused,
+            checksum,
+            no_batch,
+            net,
         } => {
             let headers = crate::parse_headers(&headers).map_err(engine::Error::InvalidHeader)?;
             let dir = std::path::absolute(&dir)?;
-            let mut nt = NewTask::new(url, dir);
-            nt.file_name = name;
-            nt.connections = connections as usize;
-            nt.headers = headers;
-            nt.queue = QueueId(queue);
-            nt.paused = paused;
-            let id = m.add(nt)?;
-            println!("added task {id}");
+            let urls = if !no_batch && engine::batch::is_template(&url) {
+                engine::batch::expand(&url)?
+            } else {
+                vec![url]
+            };
+            if urls.len() > 1 && (name.is_some() || checksum.is_some()) {
+                return Err(engine::Error::State(
+                    "--name and --checksum cannot be used with a batch template".into(),
+                ));
+            }
+            let checksum = checksum
+                .as_deref()
+                .map(str::parse::<engine::Checksum>)
+                .transpose()?;
+            for url in urls {
+                let mut nt = NewTask::new(url, dir.clone());
+                nt.file_name = name.clone();
+                nt.connections = connections as usize;
+                nt.headers = headers.clone();
+                nt.queue = QueueId(queue);
+                nt.paused = paused;
+                nt.auth = net.credentials();
+                nt.checksum = checksum.clone();
+                let id = m.add(nt)?;
+                println!("added task {id}");
+            }
         }
         TaskCmd::List => {
             let tasks = m.tasks()?;

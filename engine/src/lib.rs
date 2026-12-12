@@ -21,10 +21,12 @@ pub mod batch;
 pub mod cancel;
 pub mod category;
 pub mod checksum;
+pub mod clipboard;
 pub mod download;
 pub mod error;
 pub mod filename;
 pub mod ftp;
+pub mod grabber;
 pub mod limit;
 pub mod manager;
 pub mod media;
@@ -32,6 +34,7 @@ pub mod probe;
 pub mod progress;
 pub mod proxy;
 pub mod retry;
+pub mod schedule;
 pub mod settings;
 pub mod state;
 pub mod store;
@@ -52,6 +55,7 @@ pub use manager::{
 pub use probe::RemoteInfo;
 pub use progress::{Progress, ProgressSnapshot, SegmentState};
 pub use proxy::{ProxyMode, ProxySettings};
+pub use reqwest::Url;
 pub use retry::RetryPolicy;
 pub use store::{FileStore, StateStore};
 

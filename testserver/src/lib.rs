@@ -40,6 +40,10 @@
 //! `/redirect/{n}/{rest}` answers `302` to `/redirect/{n-1}/{rest}`, and
 //! `/redirect/0/{rest}` redirects to `/{rest}`; the query string is kept.
 //!
+//! `/dl/{name}` is `/file` with a file name in the path (for link
+//! extraction tests); `/site/{page}.html` serves a small linked site for
+//! the site grabber.
+//!
 //! `/hls/...` serves synthetic HLS streams, see [`media`]. `/static/...`
 //! serves files from a directory (see [`TestServer::spawn_local_with_static`]).
 
@@ -532,6 +536,30 @@ async fn concurrent_handler(
         .to_string()
 }
 
+/// Three linked pages for the site grabber tests.
+async fn site_handler(Path(page): Path<String>) -> Response {
+    let body = match page.as_str() {
+        "index.html" => {
+            r#"<html><body><h1>Files</h1>
+            <a href="/dl/a.zip?size=10K&amp;seed=1">Archive A</a>
+            <a href="/dl/b.pdf?size=5K&seed=2">Doc B</a>
+            <a href="page2.html">More</a>
+            <a href="http://external.test/x.zip">External</a>
+            <img src="/dl/pic.png?size=1K">
+            </body></html>"#
+        }
+        "page2.html" => {
+            r#"<html><body><a href="/dl/c.zip?size=20K&seed=3">C</a>
+            <a href="/site/page3.html">Deeper</a><a href="index.html">Back</a></body></html>"#
+        }
+        "page3.html" => {
+            r#"<a href="/dl/d.zip?size=1K&seed=4">D</a><a href="/site/missing.html">x</a>"#
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
 async fn proxied_handler(State(state): State<AppState>) -> String {
     state.get(PROXIED).to_string()
 }
@@ -580,6 +608,8 @@ fn router_with(state: AppState) -> Router {
         .route("/stats", get(stats_handler))
         .route("/stats/concurrent", get(concurrent_handler))
         .route("/file", get(file_handler).head(file_handler))
+        .route("/dl/{*name}", get(file_handler).head(file_handler))
+        .route("/site/{page}", get(site_handler))
         .route(
             "/redirect/{n}/{*rest}",
             get(redirect_handler).head(redirect_handler),

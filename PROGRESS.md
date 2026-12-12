@@ -1,8 +1,40 @@
 # PROGRESS
 
-当前阶段：**Phase 5 完成**（视频：HLS、DASH、ffmpeg、yt-dlp、嗅探），下一阶段 Phase 6（高级功能）。前端框架 React（用户已确认）。
+当前阶段：**Phase 6 完成**（计划任务、批量、剪贴板、代理/认证、校验、FTP、站点抓取），下一阶段 Phase 7（打磨与发布；Safari 扩展开始前先和用户确认方案）。前端框架 React（用户已确认）。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## Phase 6 高级功能（2026-12-12）
+
+### 做了什么
+- engine：`auth`（Basic/Digest）、`proxy`（系统/无/手动 HTTP/HTTPS/SOCKS5，运行中可切换）、`checksum`（MD5/SHA-256）、`ftp`（多连接 + 续传，复用分段下载）、`batch`（编号模板）、`schedule`（定时开始/停止队列 + 完成后动作判断，本地时间取自 SQLite）、`clipboard`（链接识别）、`grabber`（站点抓取）。
+- 任务管理器：任务保存账号（密码不出现在 `TaskInfo`）和校验值（数据库加 `auth`、`checksum` 列）；`start_queue` / `stop_queue`。
+- 设置：`proxy`、`schedules`、`on_conflict`；剪贴板监视开关有了界面。
+- 桌面应用：新建对话框支持批量模板、登录（401 时自动提示）、校验值、"文件已存在"询问；工具栏"站点抓取"；设置新增"网络""计划任务"页；睡眠/关机/退出前 60 秒倒计时横幅可取消；剪贴板监视（`pbpaste` 轮询）。
+- CLI：`ydm expand`、`ydm grab`；`download`/`probe` 加 `--proxy --user --password`，`download` 加 `--checksum`；`task add` 自动展开模板并支持认证和校验。
+- testserver：`/file?auth=...`、`/stats/proxied`（兼作 HTTP 代理）、`/dl/{name}`、`/site/*.html`；新增 SOCKS5 代理和 FTP 服务器。
+- 新依赖（用户已确认）：reqwest `socks` 特性、`md-5`、`sha2`、`suppaftp`。详见 `docs/advanced.md`。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- expand 'http://127.0.0.1:8080/dl/img[001-003].jpg?size=10K'
+cargo run -p ydm-cli -- download 'http://127.0.0.1:8080/file?size=1M&auth=digest&name=a.bin' \
+    --user ydm --password secret --proxy none -d /tmp
+cargo run -p ydm-cli -- grab 'http://127.0.0.1:8080/site/index.html' -e zip,pdf --depth 2 --proxy none
+cargo run -p ydm-cli -- download 'ftp://ftp.example.org/pub/file.iso' -n 4 -d /tmp   # 真实 FTP
+cargo test -p ydm-engine --test features      # 认证/代理/校验/FTP/抓取
+```
+
+### 没做什么
+- FTPS、FTP 主动模式。
+- 站点抓取不执行 JavaScript；不支持登录后的网页（可以手动加 Cookie 头，界面暂未提供）。
+- 账号密码存在本机 SQLite（明文），改存钥匙串放到 Phase 7。
+
+### 已知问题
+- 关机依赖 AppleScript 控制 System Events，第一次需要用户在系统弹窗里允许；被拒绝后关机会失败（日志里有记录）。
+- 剪贴板监视只在 macOS 上工作（`pbpaste`）。
+- 改了代理后，正在下载的连接要等重连才走新代理。
 
 ## Phase 5 视频（2026-12-12）
 

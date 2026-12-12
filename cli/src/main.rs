@@ -32,6 +32,8 @@ enum Command {
         /// Extra request header, e.g. -H 'Cookie: a=b' (repeatable).
         #[arg(short = 'H', long = "header")]
         headers: Vec<String>,
+        #[command(flatten)]
+        net: NetArgs,
     },
     /// Download a URL (resumes automatically if a previous run was interrupted).
     Download(DownloadArgs),
@@ -39,6 +41,101 @@ enum Command {
     Task(tasks::TaskArgs),
     /// Download a video: HLS/DASH playlist, or a page via yt-dlp (merged with ffmpeg).
     Video(video::VideoArgs),
+    /// Site grabber: list links to files of given types on a web page.
+    Grab(GrabArgs),
+    /// Expand a batch template like 'https://x/img[001-120].jpg' and print the URLs.
+    Expand { template: String },
+}
+
+/// Proxy and authentication options.
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct NetArgs {
+    /// Proxy: 'system' (default), 'none', or a URL such as
+    /// http://host:3128 or socks5h://user:pass@host:1080.
+    #[arg(long, default_value = "system")]
+    proxy: String,
+    /// User name for HTTP Basic/Digest or FTP.
+    #[arg(long)]
+    user: Option<String>,
+    /// Password (default: $YDM_PASSWORD).
+    #[arg(long)]
+    password: Option<String>,
+}
+
+impl NetArgs {
+    pub(crate) fn proxy(&self) -> Result<engine::ProxySettings, Error> {
+        use engine::{ProxyMode, ProxySettings};
+        Ok(match self.proxy.trim() {
+            "" | "system" => ProxySettings::default(),
+            "none" | "direct" => ProxySettings {
+                mode: ProxyMode::None,
+                ..ProxySettings::default()
+            },
+            url => {
+                let mut p = ProxySettings::manual(url);
+                // user:pass in the proxy URL go to the proxy's own login.
+                if let Ok(u) = reqwest_url(url) {
+                    if let Some(c) = engine::Credentials::from_url(&u) {
+                        p.username = c.user;
+                        p.password = c.password;
+                        p.url = engine::auth::strip_credentials(&u).to_string();
+                    }
+                }
+                p.normalized_url()?;
+                p
+            }
+        })
+    }
+
+    pub(crate) fn credentials(&self) -> Option<engine::Credentials> {
+        let user = self.user.clone()?;
+        let password = self
+            .password
+            .clone()
+            .or_else(|| std::env::var("YDM_PASSWORD").ok())
+            .unwrap_or_default();
+        Some(engine::Credentials::new(user, password))
+    }
+
+    pub(crate) fn engine(&self) -> Result<Engine, Error> {
+        Engine::new(EngineConfig {
+            proxy: self.proxy()?,
+            ..EngineConfig::default()
+        })
+    }
+}
+
+fn reqwest_url(s: &str) -> Result<engine::Url, ()> {
+    let full = if s.contains("://") {
+        s.to_string()
+    } else {
+        format!("http://{s}")
+    };
+    engine::Url::parse(&full).map_err(|_| ())
+}
+
+#[derive(Debug, clap::Args)]
+struct GrabArgs {
+    /// Web page to start from.
+    url: String,
+    /// File extensions to collect, comma separated (e.g. zip,pdf).
+    #[arg(short = 'e', long, value_delimiter = ',', required = true)]
+    ext: Vec<String>,
+    /// Follow links to other pages this many levels deep.
+    #[arg(long, default_value_t = 0)]
+    depth: u32,
+    /// Also follow pages on other hosts.
+    #[arg(long)]
+    any_host: bool,
+    /// Only collect files hosted on the same host as the page.
+    #[arg(long)]
+    same_host_files: bool,
+    #[arg(long, default_value_t = 50)]
+    max_pages: usize,
+    #[arg(short = 'H', long = "header")]
+    headers: Vec<String>,
+    #[command(flatten)]
+    net: NetArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -66,6 +163,11 @@ struct DownloadArgs {
     /// Do not print progress.
     #[arg(short, long)]
     quiet: bool,
+    /// Verify the finished file: sha256:<hex>, md5:<hex> or bare hex.
+    #[arg(long)]
+    checksum: Option<String>,
+    #[command(flatten)]
+    net: NetArgs,
 }
 
 pub(crate) fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -91,18 +193,62 @@ async fn main() -> ExitCode {
             println!("{}", engine::version_string());
             ExitCode::SUCCESS
         }
-        Command::Probe { url, headers } => probe(url, headers).await,
+        Command::Probe { url, headers, net } => probe(url, headers, net).await,
         Command::Download(args) => download(args).await,
         Command::Task(args) => tasks::run(args).await,
         Command::Video(args) => video::run(args).await,
+        Command::Grab(args) => grab(args).await,
+        Command::Expand { template } => match engine::batch::expand(&template) {
+            Ok(urls) => {
+                for u in urls {
+                    println!("{u}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
     }
 }
 
-fn make_engine() -> Result<Engine, Error> {
-    Engine::new(EngineConfig::default())
+async fn grab(args: GrabArgs) -> ExitCode {
+    let headers = match parse_headers(&args.headers) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rules = engine::grabber::GrabRules {
+        extensions: args.ext,
+        depth: args.depth,
+        same_host: !args.any_host,
+        same_host_files: args.same_host_files,
+        max_pages: args.max_pages,
+        headers,
+    };
+    let res = match args.net.engine() {
+        Ok(e) => engine::grabber::grab(&e, &args.url, &rules).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(r) => {
+            for f in &r.files {
+                println!("{}", f.url);
+            }
+            eprintln!("{} file(s) on {} page(s)", r.files.len(), r.pages_visited);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-async fn probe(url: String, headers: Vec<String>) -> ExitCode {
+async fn probe(url: String, headers: Vec<String>, net: NetArgs) -> ExitCode {
     let headers = match parse_headers(&headers) {
         Ok(h) => h,
         Err(e) => {
@@ -110,8 +256,8 @@ async fn probe(url: String, headers: Vec<String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let res = match make_engine() {
-        Ok(e) => e.probe(&url, &headers).await,
+    let res = match net.engine() {
+        Ok(e) => e.probe_auth(&url, &headers, net.credentials()).await,
         Err(e) => Err(e),
     };
     match res {
@@ -154,11 +300,18 @@ async fn download(args: DownloadArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let engine = match make_engine() {
+    let engine = match args.net.engine() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
+        }
+    };
+    let checksum = match args.checksum.as_deref().map(str::parse).transpose() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
         }
     };
     let output = match args.output {
@@ -169,6 +322,8 @@ async fn download(args: DownloadArgs) -> ExitCode {
     req.connections = args.connections as usize;
     req.headers = headers;
     req.restart = args.restart;
+    req.auth = args.net.credentials();
+    req.checksum = checksum;
     req.retry = RetryPolicy {
         max_retries: args.retries,
         ..RetryPolicy::default()

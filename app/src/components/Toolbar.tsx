@@ -11,6 +11,7 @@ interface Props {
   onPauseAll(): void;
   onResumeAll(): void;
   onSettings(): void;
+  onGrab(): void;
 }
 
 export default function Toolbar(p: Props) {
@@ -33,6 +34,8 @@ export default function Toolbar(p: Props) {
       <span className="sep" />
       <button onClick={p.onResumeAll}>{t("resumeAll")}</button>
       <button onClick={p.onPauseAll}>{t("pauseAll")}</button>
+      <span className="sep" />
+      <button onClick={p.onGrab}>⌕ {t("grab")}</button>
       <span className="spacer" data-tauri-drag-region />
       <button onClick={p.onSettings} title="⌘,">
         ⚙ {t("settings")}

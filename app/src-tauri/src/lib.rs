@@ -1,11 +1,13 @@
 //! YDM desktop app: Tauri 2 shell around the engine's task manager.
 
 mod browser;
+mod clipboard;
 mod commands;
 mod ipc;
 mod logging;
 mod paths;
 mod power;
+mod scheduler;
 mod tray;
 
 use std::sync::{Mutex, RwLock};
@@ -29,7 +31,17 @@ fn build_manager(settings: &Settings) -> engine::Result<Manager> {
     let engine = Engine::new(EngineConfig {
         max_connections_per_host: settings.max_connections_per_host,
         global_rate_limit: settings.global_rate_limit,
+        proxy: settings.proxy.clone(),
         ..EngineConfig::default()
+    })
+    .or_else(|e| {
+        // A bad manual proxy must not keep the app from starting.
+        tracing::warn!(error = %e, "invalid proxy settings, using the system proxy");
+        Engine::new(EngineConfig {
+            max_connections_per_host: settings.max_connections_per_host,
+            global_rate_limit: settings.global_rate_limit,
+            ..EngineConfig::default()
+        })
     })?;
     let cfg = ManagerConfig {
         retry: RetryPolicy {
@@ -131,6 +143,7 @@ pub fn run() {
                 settings: RwLock::new(settings),
                 captures: Mutex::new(Vec::new()),
             });
+            app.manage(scheduler::Pending::default());
             if let Err(e) = browser::repair() {
                 tracing::warn!(error = %e, "could not install browser integration");
             }
@@ -138,6 +151,8 @@ pub fn run() {
             tray::create(app.handle())?;
             forward_events(app.handle().clone(), manager.clone());
             power::spawn(manager);
+            scheduler::spawn(app.handle().clone());
+            clipboard::spawn(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -175,6 +190,11 @@ pub fn run() {
             browser::take_captures,
             commands::inspect_media,
             commands::ffmpeg_status,
+            commands::expand_batch,
+            commands::add_batch,
+            commands::grab_site,
+            commands::file_exists,
+            scheduler::cancel_power_action,
         ])
         .build(tauri::generate_context!());
 

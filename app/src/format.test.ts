@@ -9,7 +9,7 @@ import {
   sortRows,
   type Row,
 } from "./format";
-import { streamLabel, videoFileName } from "./format";
+import { isBatchTemplate, parseExtensions, streamLabel, validChecksum, validTime, videoFileName } from "./format";
 import type { TaskInfo } from "./api";
 
 const task = (over: Partial<TaskInfo>): TaskInfo => ({
@@ -107,5 +107,29 @@ describe("video helpers", () => {
     expect(videoFileName(null, "https://h/x/lecture-03.m3u8?t=1")).toBe("lecture-03.mp4");
     expect(videoFileName("", "https://h/x/master.m3u8")).toBe("video-master.mp4");
     expect(videoFileName(null, "not a url")).toBe("video.mp4");
+  });
+});
+
+describe("phase 6 helpers", () => {
+  it("detects batch templates", () => {
+    expect(isBatchTemplate("https://x/img[001-120].jpg")).toBe(true);
+    expect(isBatchTemplate("https://x/[a-z]/[0-100:5]")).toBe(true);
+    expect(isBatchTemplate("http://[::1]:8080/x")).toBe(false);
+    expect(isBatchTemplate("https://x/a.zip")).toBe(false);
+  });
+  it("parses extensions", () => {
+    expect(parseExtensions("zip, .PDF  mp4,zip")).toEqual(["zip", "pdf", "mp4"]);
+    expect(parseExtensions("  ")).toEqual([]);
+  });
+  it("validates times and checksums", () => {
+    expect(validTime("02:30")).toBe(true);
+    expect(validTime("")).toBe(true);
+    expect(validTime("24:00")).toBe(false);
+    expect(validTime("7")).toBe(false);
+    expect(validChecksum("d41d8cd98f00b204e9800998ecf8427e")).toBe(true);
+    expect(validChecksum(`SHA-256:${"a".repeat(64)}`)).toBe(true);
+    expect(validChecksum(`md5:${"a".repeat(64)}`)).toBe(false);
+    expect(validChecksum("xyz")).toBe(false);
+    expect(validChecksum("")).toBe(true);
   });
 });

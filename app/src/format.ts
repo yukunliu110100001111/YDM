@@ -197,3 +197,38 @@ export function videoFileName(title: string | null | undefined, url: string): st
   }
   return `${base}.mp4`;
 }
+
+/** Does the URL contain a batch range like `[001-120]` or `[a-z]`? */
+export function isBatchTemplate(url: string): boolean {
+  return /\[(\d+-\d+|[a-zA-Z]-[a-zA-Z])(:\d+)?\]/.test(url);
+}
+
+/** Lower-case extensions from "zip, .PDF  mp4" (comma/space separated). */
+export function parseExtensions(s: string): string[] {
+  return Array.from(
+    new Set(
+      s
+        .split(/[\s,;]+/)
+        .map((e) => e.trim().replace(/^\./, "").toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+}
+
+/** "HH:MM" validation for schedule times ("" = not set). */
+export function validTime(s: string): boolean {
+  if (s === "") return true;
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  return !!m && Number(m[1]) < 24 && Number(m[2]) < 60;
+}
+
+/** Recognisable checksum: md5/sha256 hex with optional "algo:" prefix. */
+export function validChecksum(s: string): boolean {
+  const v = s.trim();
+  if (v === "") return true;
+  const m = v.match(/^(?:(md5|sha-?256):)?([0-9a-f]+)$/i);
+  if (!m) return false;
+  const algo = m[1]?.toLowerCase().replace("-", "");
+  const len = m[2].length;
+  return algo === "md5" ? len === 32 : algo === "sha256" ? len === 64 : len === 32 || len === 64;
+}

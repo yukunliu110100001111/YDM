@@ -345,6 +345,38 @@ impl Db {
         rows.collect::<rusqlite::Result<_>>().map_err(db_err)
     }
 
+    /// Failed tasks in `queue` waiting for an automatic retry.
+    pub fn pending_retries(&self, queue: QueueId) -> Result<bool> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM tasks WHERE queue_id = ?1 AND status = 'failed'
+                 AND retry_at IS NOT NULL LIMIT 1",
+                [queue.0],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Local wall-clock time from SQLite (which uses the C library's
+    /// time-zone rules), so the engine needs no time-zone dependency.
+    pub fn local_time(&self) -> Result<crate::schedule::LocalTime> {
+        let (w, h, m): (i64, i64, i64) = self.lock().query_row(
+            "SELECT CAST(strftime('%w','now','localtime') AS INTEGER),
+                    CAST(strftime('%H','now','localtime') AS INTEGER),
+                    CAST(strftime('%M','now','localtime') AS INTEGER)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        // SQLite: 0 = Sunday. Ours: 0 = Monday.
+        Ok(crate::schedule::LocalTime::new(
+            ((w + 6) % 7) as u8,
+            h as u16,
+            m as u16,
+        ))
+    }
+
     pub fn set_started(
         &self,
         id: TaskId,

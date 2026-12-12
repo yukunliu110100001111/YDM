@@ -30,6 +30,8 @@ export interface TaskInfo {
   completed_at: number | null;
   category: string;
   media: MediaSpec | null;
+  auth_user?: string | null;
+  checksum?: string | null;
 }
 
 export type MediaKind = "hls" | "dash" | "ytdlp";
@@ -119,6 +121,63 @@ export interface Settings {
   ffmpeg_path: string;
   use_ytdlp: boolean;
   ytdlp_path: string;
+  proxy: ProxySettings;
+  schedules: Schedule[];
+  on_conflict: ConflictPolicy;
+}
+
+export type ProxyMode = "system" | "none" | "manual";
+
+export interface ProxySettings {
+  mode: ProxyMode;
+  url: string;
+  username: string;
+  password: string;
+}
+
+export type AfterDone = "nothing" | "sleep" | "shutdown" | "quit";
+
+export interface Schedule {
+  enabled: boolean;
+  queue: number;
+  /** "HH:MM" or "" */
+  start: string;
+  stop: string;
+  /** 0 = Monday … 6 = Sunday; empty = every day */
+  days: number[];
+  when_done: AfterDone;
+}
+
+export type ConflictPolicy = "rename" | "overwrite" | "ask";
+
+export interface Login {
+  user: string;
+  password: string;
+}
+
+export interface GrabRules {
+  extensions: string[];
+  depth: number;
+  same_host: boolean;
+  same_host_files: boolean;
+  max_pages: number;
+  headers: [string, string][];
+}
+
+export interface GrabbedFile {
+  url: string;
+  page: string;
+  text: string | null;
+}
+
+export interface GrabResult {
+  files: GrabbedFile[];
+  pages_visited: number;
+}
+
+export interface PowerCountdown {
+  action: AfterDone;
+  seconds: number;
 }
 
 export interface ProbeResult {
@@ -143,6 +202,9 @@ export interface AddTask {
   start?: boolean;
   headers?: [string, string][];
   media?: MediaSpec | null;
+  login?: Login | null;
+  checksum?: string | null;
+  overwrite?: boolean;
 }
 
 /** A download captured from the browser, waiting for the dialog. */
@@ -172,8 +234,8 @@ export type TaskEvent =
 export const api = {
   getTasks: () => invoke<TaskInfo[]>("get_tasks"),
   getProgress: () => invoke<TaskProgress[]>("get_progress"),
-  probeUrl: (url: string, headers?: [string, string][]) =>
-    invoke<ProbeResult>("probe_url", { url, headers: headers ?? null }),
+  probeUrl: (url: string, headers?: [string, string][], login?: Login | null) =>
+    invoke<ProbeResult>("probe_url", { url, headers: headers ?? null, login: login ?? null }),
   addTask: (task: AddTask) => invoke<number>("add_task", { task }),
   pauseTask: (id: number) => invoke<void>("pause_task", { id }),
   resumeTask: (id: number) => invoke<void>("resume_task", { id }),
@@ -204,6 +266,16 @@ export const api = {
   takeCaptures: () => invoke<Capture[]>("take_captures"),
   browserStatus: () => invoke<BrowserStatus[]>("browser_integration_status"),
   repairBrowsers: () => invoke<BrowserStatus[]>("repair_browser_integration"),
+  expandBatch: (template: string) => invoke<string[]>("expand_batch", { template }),
+  addBatch: (urls: string[], task: AddTask) => invoke<number[]>("add_batch", { urls, task }),
+  grabSite: (url: string, rules: GrabRules) => invoke<GrabResult>("grab_site", { url, rules }),
+  fileExists: (dir: string, name: string) => invoke<boolean>("file_exists", { dir, name }),
+  cancelPowerAction: () => invoke<boolean>("cancel_power_action"),
+  onPowerCountdown: (cb: (c: PowerCountdown | null) => void): Promise<UnlistenFn[]> =>
+    Promise.all([
+      listen<PowerCountdown>("power-countdown", (e) => cb(e.payload)),
+      listen("power-countdown-end", () => cb(null)),
+    ]),
   onCapture: (cb: () => void): Promise<UnlistenFn> => listen("capture", () => cb()),
   onTaskEvent: (cb: (e: TaskEvent) => void): Promise<UnlistenFn> =>
     listen<TaskEvent>("task-event", (e) => cb(e.payload)),

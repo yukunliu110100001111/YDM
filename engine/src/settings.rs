@@ -10,6 +10,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, category::Category};
 
+/// What to do when the file to download already exists (SPEC §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    /// Save as `name (1).ext`, `name (2).ext`, ...
+    #[default]
+    Rename,
+    /// Replace the existing file.
+    Overwrite,
+    /// Ask in the "new download" dialog (downloads started without the
+    /// dialog fall back to `Rename`).
+    Ask,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
@@ -72,6 +86,9 @@ pub struct Settings {
     pub use_ytdlp: bool,
     /// Path to yt-dlp ("" = find it at runtime).
     pub ytdlp_path: String,
+    pub proxy: crate::ProxySettings,
+    pub schedules: Vec<crate::schedule::Schedule>,
+    pub on_conflict: ConflictPolicy,
 }
 
 impl Default for Settings {
@@ -96,6 +113,9 @@ impl Default for Settings {
             ffmpeg_path: String::new(),
             use_ytdlp: true,
             ytdlp_path: String::new(),
+            proxy: crate::ProxySettings::default(),
+            schedules: Vec::new(),
+            on_conflict: ConflictPolicy::Rename,
         }
     }
 }
@@ -139,6 +159,14 @@ impl Settings {
         }
         self.ffmpeg_path = self.ffmpeg_path.trim().to_string();
         self.ytdlp_path = self.ytdlp_path.trim().to_string();
+        self.proxy.url = self.proxy.url.trim().to_string();
+        for s in &mut self.schedules {
+            s.start = s.start.trim().to_string();
+            s.stop = s.stop.trim().to_string();
+            s.days.retain(|d| *d < 7);
+            s.days.sort_unstable();
+            s.days.dedup();
+        }
     }
 
     /// Configured ffmpeg, if any.

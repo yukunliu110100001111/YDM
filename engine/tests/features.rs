@@ -447,3 +447,64 @@ async fn ftp_without_size_streams_on_one_connection() {
     assert!(!done.resumable);
     assert_eq!(ftp.retr_count(), 1);
 }
+
+// ---------------------------------------------------------------- site grabber
+
+#[tokio::test]
+async fn site_grabber_collects_files_by_depth() {
+    use engine::grabber::{GrabRules, grab};
+    let s = server().await;
+    let e = engine();
+    let start = format!("{}/site/index.html", s.url());
+    let names = |r: &engine::grabber::GrabResult| -> Vec<String> {
+        r.files
+            .iter()
+            .map(|f| {
+                f.url
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    let mut rules = GrabRules {
+        extensions: vec!["zip".into()],
+        ..GrabRules::default()
+    };
+    let r = grab(&e, &start, &rules).await.unwrap();
+    assert_eq!(names(&r), ["a.zip", "x.zip"]);
+    assert_eq!(r.pages_visited, 1);
+    assert_eq!(r.files[0].text.as_deref(), Some("Archive A"));
+    assert_eq!(r.files[0].page, start);
+
+    rules.depth = 2;
+    rules.same_host_files = true;
+    rules.extensions.push("PDF".into());
+    let r = grab(&e, &start, &rules).await.unwrap();
+    assert_eq!(names(&r), ["a.zip", "b.pdf", "c.zip", "d.zip"]);
+    assert_eq!(r.pages_visited, 3);
+
+    // A grabbed link downloads like any other.
+    let a = &r.files[0].url;
+    let dir = tempdir("grab");
+    let done = e
+        .download(
+            request(a.clone(), &dir),
+            Progress::new(),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.path, dir.join("a.zip"));
+    assert_eq!(file_sha(&done.path), expected_sha(1, 10 * 1024));
+
+    // A missing start page is an error.
+    let err = grab(&e, &format!("{}/site/none.html", s.url()), &rules)
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), Some(404));
+}

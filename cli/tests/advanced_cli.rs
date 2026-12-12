@@ -1,0 +1,168 @@
+//! Phase 6 CLI features: batch templates, site grabber, auth, proxy,
+//! checksums and FTP.
+
+use std::{path::Path, process::Command};
+
+use sha2::{Digest, Sha256};
+use testserver::{TestServer, content, ftp::FtpServer};
+
+fn hex_sha(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn ydm(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ydm"))
+        .args(args)
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("ALL_PROXY")
+        .output()
+        .unwrap()
+}
+
+fn tmp(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("ydm-cli6-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn expand_prints_urls() {
+    let out = ydm(&["expand", "https://x/img[08-10].jpg"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "https://x/img08.jpg\nhttps://x/img09.jpg\nhttps://x/img10.jpg\n"
+    );
+    // More than 10 000 URLs is refused.
+    assert!(!ydm(&["expand", "https://x/[1-20000]"]).status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_with_auth_checksum_and_proxy() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = tmp("auth");
+    let size = 64 * 1024;
+    let sha = hex_sha(&content::bytes(5, 0, size));
+    // Through the test server acting as an HTTP proxy, to a host that does
+    // not exist, with Digest auth and a checksum.
+    let url = format!("http://cli.test/file?size={size}&seed=5&auth=digest&name=a.bin");
+    let out = ydm(&[
+        "download",
+        &url,
+        "-q",
+        "-d",
+        s(&dir),
+        "--user",
+        "ydm",
+        "--password",
+        "secret",
+        "--proxy",
+        &server.url(),
+        "--checksum",
+        &format!("sha256:{sha}"),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(hex_sha(&std::fs::read(dir.join("a.bin")).unwrap()), sha);
+
+    // Wrong checksum fails.
+    let out = ydm(&[
+        "download",
+        &format!("{}/file?size=1K&name=b.bin", server.url()),
+        "-q",
+        "-d",
+        s(&dir),
+        "--checksum",
+        &"0".repeat(32),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
+
+    // Probe with credentials.
+    let out = ydm(&[
+        "probe",
+        &format!("{}/file?size=777&auth=basic", server.url()),
+        "--user",
+        "ydm",
+        "--password",
+        "secret",
+        "--proxy",
+        "none",
+    ]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("777 bytes"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grab_lists_files() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let out = ydm(&[
+        "grab",
+        &format!("{}/site/index.html", server.url()),
+        "-e",
+        "zip,pdf",
+        "--depth",
+        "1",
+        "--same-host-files",
+        "--proxy",
+        "none",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let names: Vec<&str> = text
+        .lines()
+        .map(|l| l.split('?').next().unwrap().rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(names, ["a.zip", "b.pdf", "c.zip"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_add_expands_batch_and_ftp_downloads() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let ftp = FtpServer::spawn(Default::default()).await.unwrap();
+    let dir = tmp("batch");
+    let db = dir.join("t.db");
+    let url = format!("{}/file?size=10K&seed=[1-3]&name=f[1-3].bin", server.url());
+    let out = ydm(&["task", "--db", s(&db), "add", &url, "-d", s(&dir)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 9);
+    let ftp_url = format!("{}/data/50K/9/ftp.bin", ftp.url());
+    assert!(
+        ydm(&["task", "--db", s(&db), "add", &ftp_url, "-d", s(&dir)])
+            .status
+            .success()
+    );
+    let out = ydm(&["task", "--db", s(&db), "run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list = String::from_utf8_lossy(&ydm(&["task", "--db", s(&db), "list"]).stdout).to_string();
+    assert_eq!(list.matches("completed").count(), 10, "{list}");
+    assert_eq!(
+        std::fs::read(dir.join("ftp.bin")).unwrap(),
+        content::bytes(9, 0, 50 * 1024)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

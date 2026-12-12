@@ -1,18 +1,39 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type BrowserStatus, type Settings, type ToolStatus } from "../api";
-import { formatBytes, parseRate } from "../format";
+import { api, type AfterDone, type BrowserStatus, type QueueInfo, type Schedule, type Settings, type ToolStatus } from "../api";
+import { formatBytes, parseRate, validTime } from "../format";
 import { categoryLabel, useT, type Key } from "../i18n";
 import Modal from "./Modal";
 
-type Tab = "general" | "speedTab" | "categoriesTab" | "captureTab" | "videoTab" | "appearanceTab";
+type Tab =
+  | "general"
+  | "speedTab"
+  | "networkTab"
+  | "categoriesTab"
+  | "captureTab"
+  | "videoTab"
+  | "scheduleTab"
+  | "appearanceTab";
+
+const TABS: Tab[] = [
+  "general",
+  "speedTab",
+  "networkTab",
+  "categoriesTab",
+  "captureTab",
+  "videoTab",
+  "scheduleTab",
+  "appearanceTab",
+];
 
 export default function SettingsDialog({
   settings,
+  queues = [],
   onClose,
   onSaved,
 }: {
   settings: Settings;
+  queues?: QueueInfo[];
   onClose(): void;
   onSaved(s: Settings): void;
 }) {
@@ -29,6 +50,11 @@ export default function SettingsDialog({
     const bps = parseRate(rate);
     if (bps == null) {
       setError(t("globalLimit"));
+      return;
+    }
+    if (s.schedules.some((x) => !validTime(x.start) || !validTime(x.stop))) {
+      setTab("scheduleTab");
+      setError(t("badTime"));
       return;
     }
     api
@@ -63,7 +89,7 @@ export default function SettingsDialog({
       }
     >
       <div className="tabs">
-        {(["general", "speedTab", "categoriesTab", "captureTab", "videoTab", "appearanceTab"] as Tab[]).map((x) => (
+        {TABS.map((x) => (
           <button key={x} className={tab === x ? "active" : ""} onClick={() => setTab(x)}>
             {t(x as Key)}
           </button>
@@ -97,6 +123,14 @@ export default function SettingsDialog({
           <label>
             {t("retries")} {num("max_retries", 100)}
           </label>
+          <label>
+            {t("onConflict")}
+            <select value={s.on_conflict} onChange={(e) => set("on_conflict", e.target.value as Settings["on_conflict"])}>
+              <option value="rename">{t("conflictRename")}</option>
+              <option value="overwrite">{t("conflictOverwrite")}</option>
+              <option value="ask">{t("conflictAsk")}</option>
+            </select>
+          </label>
           <label className="check">
             <input type="checkbox" checked={s.notify_on_complete} onChange={(e) => set("notify_on_complete", e.target.checked)} />
             {t("notifyDone")}
@@ -114,6 +148,55 @@ export default function SettingsDialog({
             <input value={rate} onChange={(e) => setRate(e.target.value)} />
           </label>
         </div>
+      )}
+      {tab === "networkTab" && (
+        <div className="form">
+          <fieldset>
+            <legend>{t("proxy")}</legend>
+            {(["system", "none", "manual"] as const).map((m) => (
+              <label key={m} className="check">
+                <input
+                  type="radio"
+                  name="proxy"
+                  checked={s.proxy.mode === m}
+                  onChange={() => set("proxy", { ...s.proxy, mode: m })}
+                />
+                {t(m === "system" ? "proxySystem" : m === "none" ? "proxyNone" : "proxyManual")}
+              </label>
+            ))}
+            {s.proxy.mode === "manual" && (
+              <>
+                <label>
+                  {t("proxyUrl")}
+                  <input
+                    value={s.proxy.url}
+                    placeholder="socks5h://127.0.0.1:1080"
+                    spellCheck={false}
+                    onChange={(e) => set("proxy", { ...s.proxy, url: e.target.value })}
+                  />
+                </label>
+                <div className="row">
+                  <label className="grow">
+                    {t("user")}
+                    <input value={s.proxy.username} onChange={(e) => set("proxy", { ...s.proxy, username: e.target.value })} />
+                  </label>
+                  <label className="grow">
+                    {t("password")}
+                    <input
+                      type="password"
+                      value={s.proxy.password}
+                      onChange={(e) => set("proxy", { ...s.proxy, password: e.target.value })}
+                    />
+                  </label>
+                </div>
+                <p className="muted">{t("proxyHint")}</p>
+              </>
+            )}
+          </fieldset>
+        </div>
+      )}
+      {tab === "scheduleTab" && (
+        <Schedules schedules={s.schedules} queues={queues} onChange={(v) => set("schedules", v)} />
       )}
       {tab === "categoriesTab" && (
         <div className="form">
@@ -226,6 +309,10 @@ export default function SettingsDialog({
               onChange={(e) => set("capture", { ...s.capture, allowed_domains: unlines(e.target.value) })}
             />
           </label>
+          <label className="check">
+            <input type="checkbox" checked={s.clipboard_monitor} onChange={(e) => set("clipboard_monitor", e.target.checked)} />
+            {t("clipboardMonitor")}
+          </label>
           <BrowserIntegration />
         </div>
       )}
@@ -334,5 +421,114 @@ function FfmpegStatus() {
     </p>
   ) : (
     <p className="warn">{t("ffmpegMissing")}</p>
+  );
+}
+
+const doneKey: Record<AfterDone, Key> = {
+  nothing: "doneNothing",
+  sleep: "doneSleep",
+  shutdown: "doneShutdown",
+  quit: "doneQuit",
+};
+
+/** Scheduled queues: start/stop times, weekdays, action when done. */
+function Schedules({
+  schedules,
+  queues,
+  onChange,
+}: {
+  schedules: Schedule[];
+  queues: QueueInfo[];
+  onChange(v: Schedule[]): void;
+}) {
+  const t = useT();
+  const days = t("weekdays").split(",");
+  const upd = (i: number, patch: Partial<Schedule>) =>
+    onChange(schedules.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+  return (
+    <div className="form">
+      <h4>{t("schedules")}</h4>
+      {schedules.map((sc, i) => (
+        <fieldset key={i} className="schedule">
+          <div className="row">
+            <label className="check">
+              <input type="checkbox" checked={sc.enabled} onChange={(e) => upd(i, { enabled: e.target.checked })} />
+              {t("enabled")}
+            </label>
+            <label className="grow">
+              {t("queue")}
+              <select value={sc.queue} onChange={(e) => upd(i, { queue: Number(e.target.value) })}>
+                {queues.map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {q.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button onClick={() => onChange(schedules.filter((_, j) => j !== i))}>✕</button>
+          </div>
+          <div className="row">
+            <label>
+              {t("startAt")}
+              <input
+                className={validTime(sc.start) ? "" : "invalid"}
+                value={sc.start}
+                placeholder="02:00"
+                onChange={(e) => upd(i, { start: e.target.value.trim() })}
+              />
+            </label>
+            <label>
+              {t("stopAt")}
+              <input
+                className={validTime(sc.stop) ? "" : "invalid"}
+                value={sc.stop}
+                placeholder="07:00"
+                onChange={(e) => upd(i, { stop: e.target.value.trim() })}
+              />
+            </label>
+            <label className="grow">
+              {t("whenDone")}
+              <select value={sc.when_done} onChange={(e) => upd(i, { when_done: e.target.value as AfterDone })}>
+                {(Object.keys(doneKey) as AfterDone[]).map((d) => (
+                  <option key={d} value={d}>
+                    {t(doneKey[d])}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="row days">
+            <span className="muted">{t("days")}</span>
+            {days.map((d, k) => (
+              <label key={k} className="check">
+                <input
+                  type="checkbox"
+                  checked={sc.days.includes(k)}
+                  onChange={(e) =>
+                    upd(i, {
+                      days: e.target.checked ? [...sc.days, k].sort() : sc.days.filter((x) => x !== k),
+                    })
+                  }
+                />
+                {d}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      ))}
+      <div className="row">
+        <button
+          onClick={() =>
+            onChange([
+              ...schedules,
+              { enabled: true, queue: queues[0]?.id ?? 1, start: "02:00", stop: "", days: [], when_done: "nothing" },
+            ])
+          }
+        >
+          {t("addSchedule")}
+        </button>
+      </div>
+      <p className="muted">{t("powerNote")}</p>
+    </div>
   );
 }

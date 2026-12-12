@@ -30,6 +30,9 @@ cargo run -p ydm-cli -- download URL -n 8 -d /tmp   # 下载；Ctrl-C 暂停，�
 cargo run -p ydm-cli -- probe URL
 cargo run -p ydm-cli -- task --db /tmp/t.db add URL -d /tmp && cargo run -p ydm-cli -- task --db /tmp/t.db run
 cargo run -p ydm-cli -- video URL.m3u8 --list      # 视频：HLS/DASH/--ytdlp，需要 ffmpeg
+cargo run -p ydm-cli -- expand 'URL[001-120]'      # 批量模板；task add 会自动展开
+cargo run -p ydm-cli -- grab URL -e zip,pdf --depth 1   # 站点抓取
+# download/probe 通用：--proxy system|none|URL --user U --password P；download 还有 --checksum
 ```
 
 前端（`app/`，React + TS + Vite）：
@@ -73,4 +76,5 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - `engine::store` / `engine::state`：续传状态（`.ydm` 文件或 SQLite）。
 - `engine::manager`：`Manager` 任务/队列、SQLite（`manager::db`）。
 - `engine::media`：视频（`hls`、`dash`、`crypt` AES-128、`fetch` 分片下载、`ffmpeg`、`ytdlp`），见 `docs/video.md`。遇到 DRM 一律 `Error::Drm`，绝不尝试绕过。
-- 测试在 `engine/tests/{download,advanced,manager,media}.rs`，公共工具 `engine/tests/common/mod.rs`。
+- Phase 6：`engine::auth`（Basic/Digest）、`proxy`、`checksum`、`ftp`（复用 `download::segmented`，`Ctx.ftp` 决定走 FTP）、`batch`、`schedule`（`Runner`，本地时间取自 SQLite）、`clipboard`、`grabber`，见 `docs/advanced.md`。testserver 另有 `ftp::FtpServer`、`socks::Socks5Server`。
+- 测试在 `engine/tests/{download,advanced,manager,media,features}.rs`，公共工具 `engine/tests/common/mod.rs`。
