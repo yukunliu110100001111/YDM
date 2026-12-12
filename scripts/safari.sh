@@ -71,11 +71,15 @@ $pb -c "Add :$key:0 string /Library/Application Support/YDM/" "$ent"
 echo "entitlements: $ent"; $pb -c Print "$ent"
 
 project=$(find "$proj_dir" -maxdepth 1 -name '*.xcodeproj' | head -1)
+# The converter's template targets an old macOS; the handler uses
+# NSWorkspace.OpenConfiguration (10.15+) and the extension needs Safari 16.4,
+# which runs on macOS 12 and later.
+sed -i '' -E 's/MACOSX_DEPLOYMENT_TARGET = [0-9.]+;/MACOSX_DEPLOYMENT_TARGET = 12.0;/' "$project/project.pbxproj"
 scheme=$(xcodebuild -list -project "$project" | awk '/Schemes:/{f=1;next} f&&NF{gsub(/^ +/,"");print;exit}')
 sign=(CODE_SIGNING_ALLOWED=NO)
 if [[ -n "${TEAM_ID:-}" ]]; then
   sign=(DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic)
 fi
 xcodebuild -project "$project" -scheme "$scheme" -configuration Release \
-  -derivedDataPath "$out/build" "${sign[@]}" build
+  -derivedDataPath "$out/build" MACOSX_DEPLOYMENT_TARGET=12.0 "${sign[@]}" build
 find "$out/build/Build/Products/Release" -maxdepth 1 -name '*.app' -print
