@@ -66,6 +66,12 @@ pub struct Settings {
     pub notify_on_complete: bool,
     pub notify_on_error: bool,
     pub clipboard_monitor: bool,
+    /// Path to ffmpeg ("" = find it at runtime).
+    pub ffmpeg_path: String,
+    /// Use yt-dlp (if installed) for pages YDM can't read itself.
+    pub use_ytdlp: bool,
+    /// Path to yt-dlp ("" = find it at runtime).
+    pub ytdlp_path: String,
 }
 
 impl Default for Settings {
@@ -87,6 +93,9 @@ impl Default for Settings {
             notify_on_complete: true,
             notify_on_error: true,
             clipboard_monitor: false,
+            ffmpeg_path: String::new(),
+            use_ytdlp: true,
+            ytdlp_path: String::new(),
         }
     }
 }
@@ -128,6 +137,18 @@ impl Settings {
         if self.categories.is_empty() {
             self.categories = crate::category::defaults();
         }
+        self.ffmpeg_path = self.ffmpeg_path.trim().to_string();
+        self.ytdlp_path = self.ytdlp_path.trim().to_string();
+    }
+
+    /// Configured ffmpeg, if any.
+    pub fn ffmpeg(&self) -> Option<PathBuf> {
+        (!self.ffmpeg_path.is_empty()).then(|| PathBuf::from(&self.ffmpeg_path))
+    }
+
+    /// Configured yt-dlp, if any.
+    pub fn ytdlp(&self) -> Option<PathBuf> {
+        (!self.ytdlp_path.is_empty()).then(|| PathBuf::from(&self.ytdlp_path))
     }
 }
 

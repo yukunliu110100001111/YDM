@@ -80,5 +80,20 @@
         "content": "$1"
       }
     }
+  },
+  "videoButton": {
+    "message": "Download this video with YDM"
+  },
+  "videoSent": {
+    "message": "Sent to YDM"
+  },
+  "videoFailed": {
+    "message": "YDM could not take this video"
+  },
+  "popupMedia": {
+    "message": "Media on this page"
+  },
+  "popupDownload": {
+    "message": "Download"
   }
 }

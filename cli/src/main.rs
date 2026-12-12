@@ -3,6 +3,7 @@
 
 mod format;
 mod tasks;
+mod video;
 
 use std::{io::Write, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
@@ -36,6 +37,8 @@ enum Command {
     Download(DownloadArgs),
     /// Manage persistent download tasks and queues (SQLite).
     Task(tasks::TaskArgs),
+    /// Download a video: HLS/DASH playlist, or a page via yt-dlp (merged with ffmpeg).
+    Video(video::VideoArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -91,6 +94,7 @@ async fn main() -> ExitCode {
         Command::Probe { url, headers } => probe(url, headers).await,
         Command::Download(args) => download(args).await,
         Command::Task(args) => tasks::run(args).await,
+        Command::Video(args) => video::run(args).await,
     }
 }
 

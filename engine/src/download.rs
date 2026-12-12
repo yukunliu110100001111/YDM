@@ -164,9 +164,9 @@ pub struct Started {
 /// per-host limits and the global speed limit apply to all downloads.
 #[derive(Debug, Clone)]
 pub struct Engine {
-    client: Client,
-    hosts: Arc<HostLimiter>,
-    global: Arc<RateLimiter>,
+    pub(crate) client: Client,
+    pub(crate) hosts: Arc<HostLimiter>,
+    pub(crate) global: Arc<RateLimiter>,
     slow: SlowPolicy,
 }
 
@@ -337,7 +337,7 @@ impl Engine {
     }
 }
 
-fn parse_url(s: &str) -> Result<Url> {
+pub(crate) fn parse_url(s: &str) -> Result<Url> {
     let url = Url::parse(s).map_err(|e| Error::InvalidUrl(format!("{s}: {e}")))?;
     match url.scheme() {
         "http" | "https" => Ok(url),
@@ -345,7 +345,7 @@ fn parse_url(s: &str) -> Result<Url> {
     }
 }
 
-fn header_map(headers: &[(String, String)]) -> Result<HeaderMap> {
+pub(crate) fn header_map(headers: &[(String, String)]) -> Result<HeaderMap> {
     let mut map = HeaderMap::new();
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.trim().as_bytes())
@@ -459,7 +459,7 @@ fn check_resume(saved: &SavedState, info: &RemoteInfo, size: u64, part: &Path) -
 }
 
 /// Map local I/O errors to clearer messages where we can.
-fn io_context(e: io::Error, what: &Path) -> Error {
+pub(crate) fn io_context(e: io::Error, what: &Path) -> Error {
     let msg = match e.kind() {
         io::ErrorKind::StorageFull => format!("disk full while writing {}", what.display()),
         io::ErrorKind::PermissionDenied => {
@@ -816,7 +816,7 @@ async fn write_at(file: &Arc<File>, buf: Vec<u8>, offset: u64) -> Result<()> {
     Ok(())
 }
 
-fn retry_after(resp: &Response) -> Option<Duration> {
+pub(crate) fn retry_after(resp: &Response) -> Option<Duration> {
     resp.headers()
         .get(header::RETRY_AFTER)?
         .to_str()

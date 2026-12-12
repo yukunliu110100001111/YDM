@@ -32,10 +32,12 @@
 //! `/redirect/{n}/{rest}` answers `302` to `/redirect/{n-1}/{rest}`, and
 //! `/redirect/0/{rest}` redirects to `/{rest}`; the query string is kept.
 //!
-//! Later phases add: slow start, wrong Content-Length,
-//! mid-download 403 expiry, ETag change, 429 throttling, HLS/DASH.
+//! `/hls/...` serves synthetic HLS streams, see [`media`]. `/static/...`
+//! serves files from a directory (see [`TestServer::spawn_local_with_static`]).
 
 pub mod content;
+mod crypt;
+pub mod media;
 
 use std::{
     collections::HashMap,
@@ -279,7 +281,9 @@ fn bad_request(msg: String) -> Response {
 
 /// Shared server state: per-key request counters and concurrency gauges.
 #[derive(Clone, Default)]
-struct AppState {
+pub(crate) struct AppState {
+    /// Directory served under `/static/` (real media for ffmpeg tests).
+    static_root: Option<Arc<std::path::PathBuf>>,
     counters: Arc<Mutex<HashMap<String, u32>>>,
     /// key → (currently streaming, max seen)
     concurrent: Arc<Mutex<HashMap<String, (u32, u32)>>>,
@@ -342,7 +346,7 @@ fn if_range_matches(headers: &HeaderMap, opts: &FileOptions) -> bool {
     (opts.etag && v == opts.etag_value()) || (opts.lastmod && v == LAST_MODIFIED)
 }
 
-async fn file_handler(
+pub(crate) async fn file_handler(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
@@ -479,8 +483,32 @@ async fn concurrent_handler(
         .to_string()
 }
 
+async fn static_handler(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    let Some(root) = &state.static_root else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if path.split('/').any(|c| c == "..") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match tokio::fs::read(root.join(&path)).await {
+        Ok(b) => b.into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub fn router() -> Router {
+    router_with(AppState::default())
+}
+
+fn router_with(state: AppState) -> Router {
     Router::new()
+        .route("/hls/master.m3u8", get(media::master))
+        .route("/hls/key.bin", get(media::key))
+        .route("/hls/{track}/index.m3u8", get(media::media))
+        .route("/hls/{track}/init.mp4", get(media::init))
+        .route("/hls/{track}/all.bin", get(media::all))
+        .route("/hls/{track}/seg/{i}", get(media::segment))
+        .route("/static/{*path}", get(static_handler))
         .route("/stats", get(stats_handler))
         .route("/stats/concurrent", get(concurrent_handler))
         .route("/file", get(file_handler).head(file_handler))
@@ -489,7 +517,7 @@ pub fn router() -> Router {
             get(redirect_handler).head(redirect_handler),
         )
         .route("/health", get(|| async { "ok" }))
-        .with_state(AppState::default())
+        .with_state(state)
 }
 
 /// A running test server.
@@ -502,10 +530,23 @@ impl TestServer {
     /// Bind to `addr` (use port 0 for a random free port) and serve in the
     /// background.
     pub async fn spawn(addr: SocketAddr) -> std::io::Result<Self> {
+        Self::spawn_with(addr, AppState::default()).await
+    }
+
+    /// Also serve files from `dir` under `/static/`.
+    pub async fn spawn_local_with_static(dir: std::path::PathBuf) -> std::io::Result<Self> {
+        let state = AppState {
+            static_root: Some(Arc::new(dir)),
+            ..AppState::default()
+        };
+        Self::spawn_with(SocketAddr::from(([127, 0, 0, 1], 0)), state).await
+    }
+
+    async fn spawn_with(addr: SocketAddr, state: AppState) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router()).await {
+            if let Err(e) = axum::serve(listener, router_with(state)).await {
                 tracing::error!("testserver stopped: {e}");
             }
         });

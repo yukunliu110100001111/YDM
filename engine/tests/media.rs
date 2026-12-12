@@ -1,0 +1,531 @@
+//! HLS downloads against the testserver's synthetic streams.
+//!
+//! A stand-in "ffmpeg" (a shell script that concatenates its inputs) makes
+//! the merged output a pure function of the downloaded tracks, so results
+//! are compared by SHA-256. `real_ffmpeg_*` uses the real ffmpeg on real
+//! media (skipped when ffmpeg is missing, unless `YDM_REQUIRE_FFMPEG=1`).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::{engine, fast_retry, file_sha, tempdir};
+use engine::media::{self, MediaKind, MediaRequest};
+use engine::{CancelToken, Error, Progress};
+use sha2::{Digest, Sha256};
+use testserver::{TestServer, media as tsm};
+
+const SEG: u64 = 32 * 1024;
+
+fn fake_ffmpeg(dir: &Path) -> PathBuf {
+    let p = dir.join("fake-ffmpeg");
+    std::fs::write(
+        &p,
+        "#!/bin/sh\n# test stand-in: concatenate all -i inputs into the last argument\n\
+         if [ \"$1\" = -version ]; then echo 'ffmpeg version fake'; exit 0; fi\n\
+         for out; do :; done\n\
+         : > \"$out\"\n\
+         while [ $# -gt 0 ]; do if [ \"$1\" = -i ]; then cat \"$2\" >> \"$out\"; shift 2; else shift; fi; done\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn sha(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().to_vec()
+}
+
+fn request(url: String, dir: &Path) -> MediaRequest {
+    let mut r = MediaRequest::new(url, MediaKind::Hls, dir.join("video.mp4"));
+    r.ffmpeg = Some(fake_ffmpeg(dir));
+    r.retry = fast_retry();
+    r.connections = 4;
+    r
+}
+
+async fn run(req: &MediaRequest) -> (Result<PathBuf, Error>, engine::ProgressSnapshot) {
+    let progress = Progress::new();
+    let r = media::download_media(&engine(), req, progress.clone(), CancelToken::new()).await;
+    (r, progress.snapshot())
+}
+
+#[tokio::test]
+async fn hls_best_quality_with_separate_audio() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-best");
+    let url = format!(
+        "{}/hls/master.m3u8?seed=3&segments=6&seg_size=32K&audio=1",
+        srv.url()
+    );
+    let req = request(url.clone(), &dir);
+
+    let info = media::inspect(&engine(), &url, MediaKind::Hls, &[])
+        .await
+        .unwrap();
+    assert_eq!(info.video.len(), 2);
+    assert_eq!(info.video[0].height, Some(720), "best first");
+    assert_eq!(info.audio.len(), 1);
+    assert_eq!(info.audio[0].language.as_deref(), Some("en"));
+
+    let (out, snap) = run(&req).await;
+    let out = out.unwrap();
+    let want = sha(&[
+        tsm::expected_track(3, "v1", 6, SEG, false),
+        tsm::expected_track(3, "a0", 6, SEG, false),
+    ]);
+    assert_eq!(file_sha(&out), want);
+    assert_eq!((snap.parts_done, snap.parts_total), (12, 12));
+    assert!(!media::work_dir(&out).exists(), "work dir cleaned up");
+}
+
+#[tokio::test]
+async fn hls_selected_quality_and_init_section() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-pick");
+    let url = format!(
+        "{}/hls/master.m3u8?seed=4&segments=3&seg_size=32K&map=1",
+        srv.url()
+    );
+    let info = media::inspect(&engine(), &url, MediaKind::Hls, &[])
+        .await
+        .unwrap();
+    let low = info.video.iter().find(|v| v.height == Some(360)).unwrap();
+    let mut req = request(url, &dir);
+    req.video = Some(low.id.clone());
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(4, "v0", 3, SEG, true)])
+    );
+}
+
+#[tokio::test]
+async fn hls_media_playlist_with_byte_ranges() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-br");
+    let url = format!(
+        "{}/hls/v0/index.m3u8?seed=5&segments=7&seg_size=32K&br=1",
+        srv.url()
+    );
+    let (out, snap) = run(&request(url, &dir)).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(5, "v0", 7, SEG, false)])
+    );
+    assert_eq!(snap.parts_total, 7);
+}
+
+#[tokio::test]
+async fn hls_failed_segment_is_retried() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-retry");
+    let url = format!(
+        "{}/hls/v1/index.m3u8?seed=6&segments=5&seg_size=32K&fail_seg=2&fail=2",
+        srv.url()
+    );
+    let (out, _) = run(&request(url, &dir)).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(6, "v1", 5, SEG, false)])
+    );
+}
+
+#[tokio::test]
+async fn hls_aes128_segments_are_decrypted() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-aes");
+    // 32K + 0 is block aligned; use an odd size too so padding matters.
+    for (seed, seg_size) in [(7u64, 32 * 1024u64), (8, 1000)] {
+        let url = format!(
+            "{}/hls/v0/index.m3u8?seed={seed}&segments=4&seg_size={seg_size}&aes=1",
+            srv.url()
+        );
+        let mut req = request(url, &dir);
+        req.output = dir.join(format!("aes-{seed}.mp4"));
+        let (out, _) = run(&req).await;
+        assert_eq!(
+            file_sha(&out.unwrap()),
+            sha(&[tsm::expected_track(seed, "v0", 4, seg_size, false)]),
+            "seg_size {seg_size}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hls_drm_and_live_are_refused() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-drm");
+    let url = format!("{}/hls/master.m3u8?seed=9&drm=1", srv.url());
+    let (r, snap) = run(&request(url.clone(), &dir)).await;
+    assert!(matches!(r, Err(Error::Drm(_))), "{r:?}");
+    assert_eq!(snap.downloaded, 0);
+    let inspect = media::inspect(
+        &engine(),
+        &format!("{}/hls/v0/index.m3u8?drm=1", srv.url()),
+        MediaKind::Hls,
+        &[],
+    )
+    .await;
+    assert!(matches!(inspect, Err(Error::Drm(_))));
+    assert!(!Error::Drm(String::new()).is_retryable());
+
+    let url = format!("{}/hls/v0/index.m3u8?live=1", srv.url());
+    let (r, _) = run(&request(url, &dir)).await;
+    assert!(
+        matches!(r, Err(Error::Media(ref m)) if m.contains("live")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_ffmpeg_fails_before_downloading() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-noff");
+    let url = format!("{}/hls/v0/index.m3u8?seed=10", srv.url());
+    let mut req = request(url, &dir);
+    req.ffmpeg = Some(dir.join("no-such-ffmpeg"));
+    if std::env::var_os("YDM_FFMPEG").is_some() {
+        return; // the env override wins over the request
+    }
+    let (r, snap) = run(&req).await;
+    assert!(
+        matches!(r, Err(Error::Tool(ref m)) if m.contains("brew install ffmpeg")),
+        "{r:?}"
+    );
+    assert_eq!(snap.downloaded, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_pause_and_resume_keeps_finished_segments() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-resume");
+    let url = format!(
+        "{}/hls/v1/index.m3u8?seed=11&segments=8&seg_size=32K&rate=64K",
+        srv.url()
+    );
+    let mut req = request(url, &dir);
+    req.connections = 2;
+    let progress = Progress::new();
+    let cancel = CancelToken::new();
+    let e = engine();
+    let task = {
+        let (req, progress, cancel, e) = (req.clone(), progress.clone(), cancel.clone(), e.clone());
+        tokio::spawn(async move { media::download_media(&e, &req, progress, cancel).await })
+    };
+    // Each segment takes ~0.5 s at 64K/s; let a few finish.
+    let start = std::time::Instant::now();
+    while progress.snapshot().parts_done < 3 {
+        assert!(start.elapsed() < Duration::from_secs(20), "no progress");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cancel.cancel();
+    assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+    let done_before = std::fs::read_dir(media::work_dir(&req.output))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "part")
+        })
+        .count();
+    assert!(done_before >= 3, "finished parts kept: {done_before}");
+    assert!(
+        !std::fs::read_dir(media::work_dir(&req.output))
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "tmp")),
+        "partial segments removed"
+    );
+
+    let hits_before: u64 = reqwest::get(format!("{}/stats?key=hls-seg", srv.url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    req.rate_limit = None;
+    let progress2 = Progress::new();
+    let out = media::download_media(&e, &req, progress2.clone(), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        file_sha(&out),
+        sha(&[tsm::expected_track(11, "v1", 8, SEG, false)])
+    );
+    let hits_after: u64 = reqwest::get(format!("{}/stats?key=hls-seg", srv.url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        hits_after - hits_before,
+        8 - done_before as u64,
+        "only missing segments fetched again"
+    );
+}
+
+/// Real ffmpeg on real media: generate a short HLS stream with ffmpeg,
+/// serve it, download it, check the result is a valid MP4 of the right length.
+#[tokio::test]
+async fn real_ffmpeg_merges_hls_into_mp4() {
+    let Some(ffmpeg) = media::ffmpeg::find_ffmpeg(None) else {
+        assert!(
+            std::env::var("YDM_REQUIRE_FFMPEG").is_err(),
+            "ffmpeg required but not found"
+        );
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    };
+    let src = tempdir("hls-real-src");
+    let status = std::process::Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=4:size=320x240:rate=25")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "25",
+            "-c:a",
+            "aac",
+        ])
+        .args(["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod"])
+        .arg(src.join("index.m3u8"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let srv = TestServer::spawn_local_with_static(src.clone())
+        .await
+        .unwrap();
+    let dir = tempdir("hls-real");
+    let mut req = MediaRequest::new(
+        format!("{}/static/index.m3u8", srv.url()),
+        MediaKind::Hls,
+        dir.join("real.mp4"),
+    );
+    req.ffmpeg = Some(ffmpeg);
+    let out = media::download_media(&engine(), &req, Progress::new(), CancelToken::new())
+        .await
+        .unwrap();
+    let probe = std::process::Command::new(
+        media::ffmpeg::find_tool("ffprobe", None).expect("ffprobe next to ffmpeg"),
+    )
+    .args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(&out)
+    .output()
+    .unwrap();
+    let text = String::from_utf8_lossy(&probe.stdout);
+    assert!(text.contains("video") && text.contains("audio"), "{text}");
+    let duration: f64 = text
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .next()
+        .unwrap();
+    assert!((duration - 4.0).abs() < 0.5, "duration {duration}");
+}
+
+#[tokio::test]
+async fn manager_runs_video_tasks_and_expired_links_need_refresh() {
+    use engine::manager::Db;
+    use engine::{Manager, ManagerConfig, MediaSpec, NewTask, TaskStatus};
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("hls-mgr");
+    let cfg = ManagerConfig {
+        retry: fast_retry(),
+        ..ManagerConfig::default()
+    };
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg).unwrap();
+    m.set_ffmpeg(Some(fake_ffmpeg(&dir)));
+
+    let mut nt = NewTask::new(
+        format!(
+            "{}/hls/master.m3u8?seed=12&segments=4&seg_size=32K&audio=1",
+            srv.url()
+        ),
+        &dir,
+    );
+    nt.media = Some(MediaSpec {
+        kind: MediaKind::Hls,
+        video: None,
+        audio: None,
+    });
+    nt.file_name = Some("My Clip.m3u8".into());
+    let id = m.add(nt).unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.category, "video");
+    assert_eq!(t.target, Some(dir.join("My Clip.mp4")));
+    assert_eq!(
+        file_sha(&dir.join("My Clip.mp4")),
+        sha(&[
+            tsm::expected_track(12, "v1", 4, SEG, false),
+            tsm::expected_track(12, "a0", 4, SEG, false),
+        ])
+    );
+    assert!(t.media.is_some());
+
+    // The server starts answering 403 after 2 more segments: link expired.
+    let mut nt = NewTask::new(
+        format!(
+            "{}/hls/v0/index.m3u8?seed=13&segments=6&seg_size=32K&expire=10",
+            srv.url()
+        ),
+        &dir,
+    );
+    nt.connections = 1;
+    nt.media = Some(MediaSpec {
+        kind: MediaKind::Hls,
+        video: None,
+        audio: None,
+    });
+    let id = m.add(nt).unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::NeedsRefresh, "{:?}", t.error);
+    let target = t.target.clone().unwrap();
+    assert!(media::work_dir(&target).exists());
+    // A fresh link continues with the segments already on disk.
+    m.refresh_url(
+        id,
+        &format!(
+            "{}/hls/v0/index.m3u8?seed=13&segments=6&seg_size=32K",
+            srv.url()
+        ),
+    )
+    .await
+    .unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(
+        file_sha(&target),
+        sha(&[tsm::expected_track(13, "v0", 6, SEG, false)])
+    );
+    m.remove(id, true).await.unwrap();
+    assert!(!target.exists(), "completed file deleted with the task");
+}
+
+/// Stand-in yt-dlp: records its arguments and prints a canned `-J` result.
+fn fake_ytdlp(dir: &Path, json: &str) -> PathBuf {
+    let info = dir.join("info.json");
+    std::fs::write(&info, json).unwrap();
+    let p = dir.join("fake-yt-dlp");
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}'\ncat '{}'\n",
+            dir.join("args.txt").display(),
+            info.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[tokio::test]
+async fn ytdlp_page_downloads_best_video_and_audio() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("ytdlp");
+    let u = srv.url();
+    let json = format!(
+        r#"{{"title":"Page Video","formats":[
+        {{"format_id":"low","url":"{u}/file?size=200K&seed=31","protocol":"https","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":360,"tbr":500}},
+        {{"format_id":"hi","url":"{u}/file?size=1M&seed=32","protocol":"https","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080,"tbr":4000,"http_headers":{{"Referer":"https://page/"}}}},
+        {{"format_id":"aud","url":"{u}/file?size=300K&seed=33","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a","tbr":128}},
+        {{"format_id":"hls","url":"{u}/hls/v0/index.m3u8?seed=34&segments=3&seg_size=32K","protocol":"m3u8_native","vcodec":"avc1","acodec":"mp4a","height":480,"tbr":900}}
+    ]}}"#
+    );
+    let yt = fake_ytdlp(&dir, &json);
+    let page = "https://video.example/watch?v=1";
+
+    let info = media::inspect_with(
+        &engine(),
+        page,
+        MediaKind::Ytdlp,
+        &[("Cookie".into(), "s=1".into())],
+        Some(&yt),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info.title.as_deref(), Some("Page Video"));
+    assert_eq!(info.video[0].id, "hi");
+    assert_eq!(info.audio[0].id, "aud");
+    let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+    assert!(
+        args.contains("Cookie:s=1") && args.trim_end().ends_with(page),
+        "{args}"
+    );
+
+    let mut req = request(page.to_string(), &dir);
+    req.kind = MediaKind::Ytdlp;
+    req.ytdlp = Some(yt.clone());
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[
+            testserver::content::bytes(32, 0, 1 << 20),
+            testserver::content::bytes(33, 0, 300 << 10),
+        ])
+    );
+
+    // An HLS format goes through the segment downloader.
+    let mut req = request(page.to_string(), &dir);
+    req.kind = MediaKind::Ytdlp;
+    req.ytdlp = Some(yt);
+    req.video = Some("hls".into());
+    req.output = dir.join("hls.mp4");
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(34, "v0", 3, SEG, false)])
+    );
+}
+
+#[tokio::test]
+async fn ytdlp_drm_and_missing_tool() {
+    let dir = tempdir("ytdlp-drm");
+    let yt = fake_ytdlp(
+        &dir,
+        r#"{"formats":[{"format_id":"a","url":"https://h/a","has_drm":true}]}"#,
+    );
+    let r = media::inspect_with(&engine(), "https://h/p", MediaKind::Ytdlp, &[], Some(&yt)).await;
+    assert!(matches!(r, Err(Error::Drm(_))), "{r:?}");
+    if std::env::var_os("YDM_YTDLP").is_none() {
+        let r = media::inspect_with(
+            &engine(),
+            "https://h/p",
+            MediaKind::Ytdlp,
+            &[],
+            Some(&dir.join("none")),
+        )
+        .await;
+        assert!(matches!(r, Err(Error::Tool(_))), "{r:?}");
+    }
+}

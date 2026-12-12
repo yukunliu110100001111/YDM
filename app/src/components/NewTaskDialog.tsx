@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type Capture, type ProbeResult, type QueueInfo, type Settings, type TaskInfo } from "../api";
-import { displayName, formatBytes } from "../format";
+import { api, type Capture, type MediaProbe, type ProbeResult, type QueueInfo, type Settings, type TaskInfo } from "../api";
+import { displayName, formatBytes, formatDuration, streamLabel, videoFileName } from "../format";
 import { categoryLabel, useT } from "../i18n";
 import Modal from "./Modal";
 
@@ -39,6 +39,9 @@ export default function NewTaskDialog({
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [dups, setDups] = useState<TaskInfo[]>([]);
+  const [media, setMedia] = useState<MediaProbe | null>(null);
+  const [video, setVideo] = useState("");
+  const [audio, setAudio] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const list = url.split(/\s+/).filter(Boolean);
@@ -53,22 +56,36 @@ export default function NewTaskDialog({
   // Probe a single URL to fill in name, size, category and folder.
   useEffect(() => {
     setProbe(null);
+    setMedia(null);
     setError(null);
     setDups([]);
     if (!single || !/^https?:\/\//i.test(single)) return;
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       setProbing(true);
       api.findDuplicates(single).then(setDups).catch(() => {});
-      api
-        .probeUrl(single, headers)
-        .then((p) => {
-          setProbe(p);
-          setName((n) => n || p.filename);
-          setCategory((c) => c || p.category);
-          setDir((d) => d || p.suggested_dir);
-        })
-        .catch((e) => setError(String(e)))
-        .finally(() => setProbing(false));
+      try {
+        // A playlist (HLS/DASH) becomes a video task with a quality choice.
+        const mime = single === capture?.url ? capture.mime : null;
+        const m = await api.inspectMedia(single, mime, headers);
+        if (m) {
+          setMedia(m);
+          setVideo(m.video[0]?.id ?? "");
+          setAudio(m.audio[0]?.id ?? "");
+          setName((n) => (n && n.endsWith(".mp4") ? n : videoFileName(capture?.title ?? m.title, single)));
+          setCategory("video");
+          setDir((d) => d || m.suggested_dir);
+          return;
+        }
+        const p = await api.probeUrl(single, headers);
+        setProbe(p);
+        setName((n) => n || p.filename);
+        setCategory((c) => c || p.category);
+        setDir((d) => d || p.suggested_dir);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setProbing(false);
+      }
     }, 400);
     return () => clearTimeout(timer);
   }, [single]);
@@ -85,6 +102,10 @@ export default function NewTaskDialog({
           queue,
           start,
           headers: u === capture?.url ? capture.headers : [],
+          media:
+            single && media
+              ? { kind: media.kind, video: video || null, audio: audio || null }
+              : null,
         });
       }
       onAdded();
@@ -141,6 +162,33 @@ export default function NewTaskDialog({
         <p className="muted">
           {formatBytes(probe.size ?? capture?.file_size ?? null)} · {probe.resumable ? t("resumable") : t("notResumable")}
         </p>
+      )}
+      {media && (
+        <div className="row">
+          <label className="grow">
+            {t("quality")}
+            <select value={video} onChange={(e) => setVideo(e.target.value)}>
+              {media.video.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {streamLabel(v)}
+                </option>
+              ))}
+            </select>
+          </label>
+          {media.audio.length > 0 && (
+            <label className="grow">
+              {t("audioTrack")}
+              <select value={audio} onChange={(e) => setAudio(e.target.value)}>
+                {media.audio.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {streamLabel(a)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {media.duration != null && <span className="muted">{formatDuration(media.duration)}</span>}
+        </div>
       )}
       {dups.length > 0 && <p className="warn">{t("duplicate")}</p>}
       {error && <p className="error">{error}</p>}

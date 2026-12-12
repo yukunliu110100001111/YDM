@@ -2,6 +2,15 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-12 · Phase 5 视频（进行中，本地保存）
+
+- engine `media`：HLS 解析（master/media 播放列表、清晰度和独立音轨、字节范围、`EXT-X-MAP`、AES-128 密钥信息、DRM 识别：SAMPLE-AES / FairPlay / Widevine / PlayReady 一律拒绝并提示）、分片并发下载（共享主机限连和限速、失败重试、按分片续传）、ffmpeg 运行时检测（PATH、Homebrew 路径、设置、`YDM_FFMPEG`）和无损合并（`-c copy`）。
+- 可选 yt-dlp：装了就用它解析网页里的视频地址，再由 YDM 多线程下载视频轨和音轨并合并；DRM 格式拒绝。
+- 任务管理器支持视频任务（分类"视频"，链接过期可刷新后继续用已下载的分片）；`ydm video` 命令。
+- 桌面应用：新建对话框识别 m3u8/mpd（和 yt-dlp 能解析的网页），可选清晰度和音轨；设置新增"视频"页；详情显示分片进度。
+- 扩展：`webRequest` 只读嗅探视频/音频、`.m3u8`、`.mpd`，网页视频上浮出"用 YDM 下载此视频"按钮，弹窗列出本页媒体。
+- 待用户确认依赖后完成：AES-128 解密、DASH。
+
 ## 2026-12-12 · Phase 4 浏览器集成
 
 - 原生消息宿主 `ydm-native-host`：Chrome/Firefox 原生消息（4 字节长度 + JSON，单条最大 1 MiB），每条消息原样转发到 YDM 的 Unix socket（`~/Library/Application Support/YDM/ydm.sock`，权限 0600）；YDM 没运行时在后台启动它并最多等 15 秒；连不上就回 `app_unavailable`。支持 `--install`、`--check`、`--uninstall`、`--version`。

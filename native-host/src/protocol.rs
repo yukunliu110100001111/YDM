@@ -29,6 +29,8 @@ pub struct DownloadItem {
     pub mime: Option<String>,
     /// Page the download started from.
     pub page_url: Option<String>,
+    /// Page title (used to name sniffed videos).
+    pub title: Option<String>,
 }
 
 impl DownloadItem {
@@ -56,6 +58,8 @@ impl DownloadItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// One short-lived message at a time: boxing would only complicate matching.
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Handshake: returns versions and the capture rules.
     Hello { ext_version: Option<String> },

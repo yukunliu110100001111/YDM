@@ -104,6 +104,16 @@ const en = {
   bsRepair: "Needs repair",
   bsFailed: "Failed",
   extensionHint: "Install the YDM extension in your browser, then click Repair if a browser shows a problem.",
+  quality: "Quality",
+  audioTrack: "Audio",
+  mediaParts: "Video segments",
+  videoTab: "Video",
+  ffmpegPath: "ffmpeg path",
+  auto: "Automatic",
+  ffmpegMissing: "ffmpeg not found. Install it with “brew install ffmpeg” (needed to save HLS/DASH videos).",
+  useYtdlp: "Use yt-dlp for video sites when it is installed",
+  ytdlpPath: "yt-dlp path",
+  drmNote: "DRM-protected videos (Widevine, FairPlay, PlayReady) cannot be downloaded.",
 };
 
 export type Key = keyof typeof en;
@@ -211,6 +221,16 @@ const zh: Record<Key, string> = {
   bsRepair: "需要修复",
   bsFailed: "失败",
   extensionHint: "先在浏览器里安装 YDM 扩展；某个浏览器显示有问题时点“修复”。",
+  quality: "清晰度",
+  audioTrack: "音轨",
+  mediaParts: "视频分片",
+  videoTab: "视频",
+  ffmpegPath: "ffmpeg 路径",
+  auto: "自动查找",
+  ffmpegMissing: "没有找到 ffmpeg。请用“brew install ffmpeg”安装（保存 HLS/DASH 视频需要它）。",
+  useYtdlp: "装有 yt-dlp 时，用它解析视频网站",
+  ytdlpPath: "yt-dlp 路径",
+  drmNote: "受 DRM 保护的视频（Widevine、FairPlay、PlayReady）无法下载。",
 };
 
 export const dictionaries = { en, zh };

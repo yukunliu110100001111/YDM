@@ -163,3 +163,37 @@ export function extractUrls(text: string): string[] {
   }
   return [...new Set(out)];
 }
+
+/** "1080p · 4.5 Mbps" / "English · en". */
+export function streamLabel(o: {
+  height: number | null;
+  bandwidth: number;
+  name: string | null;
+  language: string | null;
+}): string {
+  const parts: string[] = [];
+  if (o.height) parts.push(`${o.height}p`);
+  if (o.name) parts.push(o.name);
+  else if (o.language) parts.push(o.language);
+  if (o.bandwidth > 0) parts.push(`${(o.bandwidth / 1e6).toFixed(1)} Mbps`);
+  return parts.join(" · ") || "—";
+}
+
+/** File name for a video: page title or URL stem, with .mp4. */
+export function videoFileName(title: string | null | undefined, url: string): string {
+  const clean = (s: string) =>
+    s.replace(/[/\\:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 150);
+  let base = title ? clean(title) : "";
+  if (!base) {
+    try {
+      const last = decodeURIComponent(new URL(url).pathname.split("/").pop() || "");
+      base = clean(last.replace(/\.[^.]*$/, ""));
+    } catch {
+      base = "";
+    }
+  }
+  if (!base || base === "index" || base === "master" || base === "playlist" || base === "manifest") {
+    base = base ? `video-${base}` : "video";
+  }
+  return `${base}.mp4`;
+}

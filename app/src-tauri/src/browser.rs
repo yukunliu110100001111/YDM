@@ -22,6 +22,10 @@ pub struct Capture {
     pub file_size: Option<u64>,
     pub headers: Vec<(String, String)>,
     pub page_url: Option<String>,
+    /// Set when the URL is an HLS/DASH playlist (sniffed video).
+    pub media: Option<engine::media::MediaKind>,
+    pub mime: Option<String>,
+    pub title: Option<String>,
 }
 
 /// Browser-suggested names may be full paths; keep only the last component.
@@ -37,6 +41,9 @@ impl From<DownloadItem> for Capture {
             file_size: item.file_size,
             headers: item.request_headers(),
             page_url: item.page_url.clone(),
+            media: engine::media::MediaKind::detect(&item.url, item.mime.as_deref()),
+            mime: item.mime.clone(),
+            title: item.title.clone(),
             url: item.url,
         }
     }
@@ -52,9 +59,25 @@ impl ipc::Backend for AppBackend {
 
     fn add(&self, item: &DownloadItem) -> Result<i64, String> {
         let state = self.0.state::<AppState>();
+        let media = engine::media::MediaKind::detect(&item.url, item.mime.as_deref()).map(|kind| {
+            engine::MediaSpec {
+                kind,
+                video: None,
+                audio: None,
+            }
+        });
+        let file_name = match &media {
+            Some(_) => item
+                .title
+                .as_deref()
+                .map(|t| format!("{}.mp4", t.trim()))
+                .filter(|t| t.len() > 4),
+            None => base_name(item.filename.as_deref()),
+        };
         let task = AddTask {
             url: item.url.clone(),
-            file_name: base_name(item.filename.as_deref()),
+            file_name,
+            media,
             headers: item.request_headers(),
             start: true,
             ..AddTask::default()

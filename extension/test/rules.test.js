@@ -99,3 +99,44 @@ test("reply status", () => {
   assert.equal(replyStatus({ ok: false, v: 1, error: "x" }).error, "x");
   assert.equal(replyStatus(undefined).state, "error");
 });
+
+import { addSniffed, classifyMedia, pickVideoSource } from "../src/rules.js";
+
+test("media classification", () => {
+  assert.deepEqual(classifyMedia({ url: "https://h/v/master.m3u8?t=1" }), { kind: "hls", type: "stream" });
+  assert.deepEqual(classifyMedia({ url: "https://h/play", mime: "application/vnd.apple.mpegurl" }), {
+    kind: "hls",
+    type: "stream",
+  });
+  assert.equal(classifyMedia({ url: "https://h/m.mpd" }).kind, "dash");
+  assert.equal(classifyMedia({ url: "https://h/p", mime: "application/dash+xml" }).kind, "dash");
+  assert.deepEqual(classifyMedia({ url: "https://h/a.mp4", mime: "video/mp4", size: 10e6 }), {
+    kind: "file",
+    type: "video",
+  });
+  assert.equal(classifyMedia({ url: "https://h/a.mp3", mime: "audio/mpeg" }).type, "audio");
+  assert.equal(classifyMedia({ url: "https://h/click.mp3", mime: "audio/mpeg", size: 2000 }), null);
+  assert.equal(classifyMedia({ url: "https://h/seg12.ts", mime: "video/mp2t" }), null);
+  assert.equal(classifyMedia({ url: "https://h/chunk.m4s", mime: "video/mp4" }), null);
+  assert.equal(classifyMedia({ url: "https://h/page", mime: "text/html" }), null);
+  assert.equal(classifyMedia({ url: "blob:https://h/1", mime: "video/mp4" }), null);
+});
+
+test("sniffed list and video source choice", () => {
+  let l = [];
+  l = addSniffed(l, { url: "a", kind: "hls" });
+  l = addSniffed(l, { url: "b", kind: "hls" });
+  l = addSniffed(l, { url: "a", kind: "hls" });
+  assert.deepEqual(l.map((x) => x.url), ["b", "a"]);
+  assert.equal(addSniffed(l, { url: "c" }, 2).length, 2);
+
+  const sniffed = [
+    { url: "https://h/v.mp4", kind: "file", type: "video" },
+    { url: "https://h/master.m3u8", kind: "hls" },
+    { url: "https://h/720.m3u8", kind: "hls" },
+  ];
+  assert.deepEqual(pickVideoSource("https://cdn/x.mp4", sniffed), { url: "https://cdn/x.mp4", kind: "file" });
+  assert.deepEqual(pickVideoSource("blob:https://h/1", sniffed), { url: "https://h/master.m3u8", kind: "hls" });
+  assert.deepEqual(pickVideoSource("blob:https://h/1", [sniffed[0]]), { url: "https://h/v.mp4", kind: "file" });
+  assert.equal(pickVideoSource("blob:x", []), null);
+});

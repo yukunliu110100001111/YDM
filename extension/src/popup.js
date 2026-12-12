@@ -1,4 +1,5 @@
 import { localize, t } from "./i18n.js";
+import { baseName } from "./rules.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
@@ -55,3 +56,34 @@ $("enabled").addEventListener("change", (e) =>
   ext.runtime.sendMessage({ type: "setEnabled", enabled: e.target.checked }),
 );
 $("retry").addEventListener("click", refresh);
+
+// Media sniffed on the current tab.
+async function showMedia() {
+  const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
+  if (!tab) return;
+  const list = await ext.runtime.sendMessage({ type: "sniffed", tabId: tab.id });
+  const ul = $("mediaList");
+  ul.replaceChildren();
+  $("media").hidden = !list?.length;
+  for (const m of [...(list ?? [])].reverse()) {
+    const li = document.createElement("li");
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = m.kind === "file" ? m.type : m.kind;
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = baseName(m.url) || m.url;
+    name.title = m.url;
+    const btn = document.createElement("button");
+    btn.textContent = t("popupDownload");
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const r = await ext.runtime.sendMessage({ type: "downloadSniffed", tabId: tab.id, url: m.url });
+      btn.textContent = r?.ok ? "✓" : "!";
+      if (!r?.ok) btn.title = r?.error ?? "";
+    });
+    li.append(tag, name, btn);
+    ul.append(li);
+  }
+}
+showMedia();

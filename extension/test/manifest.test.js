@@ -67,6 +67,7 @@ test("all message keys exist in every locale", () => {
     const text = read(`src/${f}`);
     for (const [, k] of text.matchAll(/data-i18n="(\w+)"/g)) used.add(k);
     for (const [, k] of text.matchAll(/\bt\("(\w+)"/g)) used.add(k);
+    for (const [, k] of text.matchAll(/getMessage\("(\w+)"/g)) used.add(k);
   }
   for (const v of Object.values(chrome)) {
     const m = typeof v === "string" && v.match(/^__MSG_(\w+)__$/);

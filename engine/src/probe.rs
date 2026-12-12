@@ -24,6 +24,9 @@ pub struct RemoteInfo {
     pub last_modified: Option<String>,
     /// Sanitised file name from Content-Disposition or the URL.
     pub filename: String,
+    /// `Content-Type`, if sent.
+    #[serde(default)]
+    pub content_type: Option<String>,
 }
 
 fn ser_url<S: serde::Serializer>(u: &Url, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -110,6 +113,7 @@ pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<Re
                 etag: header_str(h, header::ETAG),
                 last_modified: header_str(h, header::LAST_MODIFIED),
                 filename: name_for(h, resp.url()),
+                content_type: header_str(h, header::CONTENT_TYPE),
             };
             // Explicit "none" is trusted; anything other than a clear
             // "bytes" + size gets verified with a range request.
@@ -142,6 +146,7 @@ pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<Re
         etag: header_str(h, header::ETAG),
         last_modified: header_str(h, header::LAST_MODIFIED),
         filename: name_for(h, &final_url),
+        content_type: header_str(h, header::CONTENT_TYPE),
     };
     if resp.status() == StatusCode::PARTIAL_CONTENT {
         let cr = header_str(h, header::CONTENT_RANGE)
@@ -160,6 +165,7 @@ pub async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Result<Re
     if let Some(i) = info {
         got.etag = got.etag.or(i.etag);
         got.last_modified = got.last_modified.or(i.last_modified);
+        got.content_type = got.content_type.or(i.content_type);
         if got.size.is_none() && got.accepts_ranges {
             got.size = i.size;
         }

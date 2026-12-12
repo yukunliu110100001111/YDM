@@ -119,6 +119,19 @@ pub struct TaskInfo {
     pub completed_at: Option<i64>,
     /// Category id (see [`crate::category`]).
     pub category: String,
+    /// Set for HLS/DASH video tasks.
+    pub media: Option<MediaSpec>,
+}
+
+/// What to download from an HLS/DASH playlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSpec {
+    pub kind: crate::media::MediaKind,
+    /// [`crate::media::StreamOption::id`]; `None` = best.
+    #[serde(default)]
+    pub video: Option<String>,
+    #[serde(default)]
+    pub audio: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +154,8 @@ pub struct NewTask {
     pub paused: bool,
     /// Category id; `None` = classify by the file name guessed from the URL.
     pub category: Option<String>,
+    /// HLS/DASH video: download and merge into an MP4.
+    pub media: Option<MediaSpec>,
 }
 
 impl NewTask {
@@ -154,6 +169,7 @@ impl NewTask {
             headers: Vec::new(),
             paused: false,
             category: None,
+            media: None,
         }
     }
 }
@@ -228,6 +244,8 @@ struct Inner {
     wake: Notify,
     shutdown: CancelToken,
     categories: Mutex<Vec<crate::category::Category>>,
+    ffmpeg: Mutex<Option<PathBuf>>,
+    ytdlp: Mutex<Option<PathBuf>>,
 }
 
 /// The download manager. Cheap to clone.
@@ -258,6 +276,8 @@ impl Manager {
             wake: Notify::new(),
             shutdown: CancelToken::new(),
             categories: Mutex::new(crate::category::defaults()),
+            ffmpeg: Mutex::new(None),
+            ytdlp: Mutex::new(None),
         });
         let autostart = inner.cfg.autostart;
         let m = Self { inner };
@@ -311,6 +331,9 @@ impl Manager {
             TaskStatus::Queued
         };
         let category = t.category.clone().unwrap_or_else(|| {
+            if t.media.is_some() {
+                return "video".to_string();
+            }
             let name = t
                 .file_name
                 .clone()
@@ -327,6 +350,7 @@ impl Manager {
             connections: t.connections.clamp(1, crate::MAX_CONNECTIONS),
             headers: &t.headers,
             category: &category,
+            media: t.media.as_ref(),
         })?;
         self.emit(Event::Added { id });
         self.inner.wake.notify_one();
@@ -478,6 +502,12 @@ impl Manager {
         if let Some(t) = self.task(id)? {
             if let Some(target) = &t.target {
                 crate::download::remove_if_exists(&part_path(target))?;
+                if t.media.is_some() {
+                    let dir = crate::media::work_dir(target);
+                    if dir.exists() {
+                        std::fs::remove_dir_all(&dir)?;
+                    }
+                }
                 if delete_file && t.status == TaskStatus::Completed {
                     crate::download::remove_if_exists(target)?;
                 }
@@ -658,6 +688,16 @@ impl Manager {
         stop: Arc<Mutex<Option<StopReason>>>,
     ) {
         let id = task.id;
+        if task.media.is_some() {
+            let result = self.run_media(&task, cancel, progress, rate).await;
+            let reason = stop.lock().ok().and_then(|s| *s);
+            self.running().remove(&id);
+            if let Err(e) = self.finish(id, result, reason) {
+                tracing::error!(task = %id, error = %e, "failed to record task result");
+            }
+            self.inner.wake.notify_one();
+            return;
+        }
         let output = match (&task.target, &task.file_name) {
             (Some(t), _) => Output::File(t.clone()),
             (None, Some(name)) => Output::File(task.dir.join(crate::filename::sanitize(name))),
@@ -693,6 +733,82 @@ impl Manager {
             tracing::error!(task = %id, error = %e, "failed to record task result");
         }
         self.inner.wake.notify_one();
+    }
+
+    /// HLS/DASH task: segments + ffmpeg merge into `<dir>/<name>.mp4`.
+    async fn run_media(
+        &self,
+        task: &TaskInfo,
+        cancel: CancelToken,
+        progress: Arc<Progress>,
+        rate: Arc<RateLimiter>,
+    ) -> Result<crate::Completed> {
+        let Some(spec) = &task.media else {
+            return Err(Error::State("not a media task".into()));
+        };
+        let target = match &task.target {
+            Some(t) => t.clone(),
+            None => {
+                let name = task
+                    .file_name
+                    .clone()
+                    .or_else(|| crate::category::guess_name(&task.url))
+                    .unwrap_or_else(|| "video".to_string());
+                let stem = std::path::Path::new(&crate::filename::sanitize(&name))
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "video".to_string());
+                let mut target = task.dir.join(format!("{stem}.mp4"));
+                let mut n = 1;
+                while target.exists() || crate::media::work_dir(&target).exists() {
+                    target = task.dir.join(format!("{stem} ({n}).mp4"));
+                    n += 1;
+                }
+                std::fs::create_dir_all(&task.dir)?;
+                self.inner.db.set_started(task.id, &target, None, true)?;
+                target
+            }
+        };
+        let mut req = crate::media::MediaRequest::new(task.url.clone(), spec.kind, target);
+        req.video = spec.video.clone();
+        req.audio = spec.audio.clone();
+        req.headers = task.headers.clone();
+        req.connections = task.connections;
+        req.retry = self.inner.cfg.retry.clone();
+        req.rate_limit = Some(rate);
+        req.ffmpeg = self.ffmpeg();
+        req.ytdlp = self.ytdlp();
+        let path = crate::media::download_media(&self.inner.engine, &req, progress, cancel).await?;
+        let size = std::fs::metadata(&path)?.len();
+        Ok(crate::Completed {
+            path,
+            size,
+            resumed_from: 0,
+            resumable: true,
+            connections: task.connections,
+        })
+    }
+
+    /// Explicit ffmpeg path (settings); `None` = search at runtime.
+    pub fn set_ffmpeg(&self, path: Option<PathBuf>) {
+        if let Ok(mut f) = self.inner.ffmpeg.lock() {
+            *f = path;
+        }
+    }
+
+    fn ffmpeg(&self) -> Option<PathBuf> {
+        self.inner.ffmpeg.lock().ok().and_then(|f| f.clone())
+    }
+
+    /// Explicit yt-dlp path (settings); `None` = search at runtime.
+    pub fn set_ytdlp(&self, path: Option<PathBuf>) {
+        if let Ok(mut f) = self.inner.ytdlp.lock() {
+            *f = path;
+        }
+    }
+
+    pub fn ytdlp(&self) -> Option<PathBuf> {
+        self.inner.ytdlp.lock().ok().and_then(|f| f.clone())
     }
 
     fn finish(
@@ -793,6 +909,7 @@ mod tests {
                 connections: 4,
                 headers: &[("Cookie".into(), "a=b".into())],
                 category: "other",
+                media: None,
             })
             .unwrap();
         let t = db.task(id).unwrap().unwrap();
@@ -819,6 +936,7 @@ mod tests {
                 connections: 4,
                 headers: &[],
                 category: "other",
+                media: None,
             })
             .unwrap();
         let store = TaskStore { db: db.clone(), id };

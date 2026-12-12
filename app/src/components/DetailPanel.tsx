@@ -52,6 +52,14 @@ export default function DetailPanel({ row, progress, onOpen, onReveal, onRefresh
           {progress ? `${progress.active_connections} / ${task.connections}` : task.connections}
           {task.resumable === false && ` · ${t("notResumable")}`}
         </dd>
+        {progress && progress.parts_total > 0 && (
+          <>
+            <dt>{t("mediaParts")}</dt>
+            <dd>
+              {progress.parts_done} / {progress.parts_total}
+            </dd>
+          </>
+        )}
         {task.error && (
           <>
             <dt>{t("error")}</dt>

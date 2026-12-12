@@ -40,6 +40,8 @@ fn build_manager(settings: &Settings) -> engine::Result<Manager> {
     };
     let m = Manager::open(&paths::db_path(), engine, cfg)?;
     m.set_categories(settings.categories.clone());
+    m.set_ffmpeg(settings.ffmpeg());
+    m.set_ytdlp(settings.ytdlp());
     m.set_queue_limit(DEFAULT_QUEUE, settings.max_concurrent_downloads)?;
     Ok(m)
 }
@@ -171,6 +173,8 @@ pub fn run() {
             browser::browser_integration_status,
             browser::repair_browser_integration,
             browser::take_captures,
+            commands::inspect_media,
+            commands::ffmpeg_status,
         ])
         .build(tauri::generate_context!());
 

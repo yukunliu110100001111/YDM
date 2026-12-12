@@ -1,0 +1,637 @@
+//! Video downloads (SPEC §6): HLS and DASH playlists, segment downloads and
+//! merging with ffmpeg. DRM-protected media is refused, never decrypted.
+//!
+//! Flow: [`inspect`] a playlist URL to list the qualities, then
+//! [`download_media`] one choice. Parts go to `<output>.ydm-media/`; finished
+//! parts survive pauses and crashes, so a rerun resumes.
+
+pub mod crypt;
+pub mod fetch;
+pub mod ffmpeg;
+pub mod hls;
+pub mod ytdlp;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+use crate::cancel::CancelToken;
+use crate::download::{Engine, header_map, parse_url};
+use crate::error::{Error, Result};
+use crate::limit::RateLimiter;
+use crate::progress::Progress;
+use crate::retry::RetryPolicy;
+use fetch::{FetchCtx, Part, PartKey};
+use hls::{KeyMethod, MediaPlaylist, MediaType, Playlist};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Hls,
+    Dash,
+    /// A web page resolved by yt-dlp at download time.
+    Ytdlp,
+}
+
+impl MediaKind {
+    /// Guess from a URL or MIME type (`.m3u8`, `.mpd`).
+    pub fn detect(url: &str, mime: Option<&str>) -> Option<Self> {
+        let mime = mime.unwrap_or_default().to_ascii_lowercase();
+        let path = Url::parse(url)
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_default();
+        if path.ends_with(".m3u8") || path.ends_with(".m3u") || mime.contains("mpegurl") {
+            Some(Self::Hls)
+        } else if path.ends_with(".mpd") || mime.contains("dash+xml") {
+            Some(Self::Dash)
+        } else {
+            None
+        }
+    }
+}
+
+/// One selectable stream (a video quality or an audio track).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamOption {
+    /// Pass back in [`MediaRequest::video`] / [`MediaRequest::audio`].
+    pub id: String,
+    pub bandwidth: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub codecs: Option<String>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+}
+
+impl StreamOption {
+    /// "1080p · 4.5 Mbps" style label.
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(h) = self.height {
+            parts.push(format!("{h}p"));
+        }
+        if let Some(n) = &self.name {
+            parts.push(n.clone());
+        } else if let Some(l) = &self.language {
+            parts.push(l.clone());
+        }
+        if self.bandwidth > 0 {
+            parts.push(format!("{:.1} Mbps", self.bandwidth as f64 / 1e6));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// What a playlist offers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    pub kind: MediaKind,
+    /// Best first.
+    pub video: Vec<StreamOption>,
+    /// Separate audio tracks (empty when audio is muxed into the video).
+    pub audio: Vec<StreamOption>,
+    /// Seconds, when known.
+    pub duration: Option<f64>,
+    /// Title, when the source has one (yt-dlp).
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// One media download.
+#[derive(Debug, Clone)]
+pub struct MediaRequest {
+    pub url: String,
+    pub kind: MediaKind,
+    /// [`StreamOption::id`]; `None` = best quality.
+    pub video: Option<String>,
+    /// `None` = default/first audio track.
+    pub audio: Option<String>,
+    /// Final file (normally `.mp4`).
+    pub output: PathBuf,
+    pub headers: Vec<(String, String)>,
+    pub connections: usize,
+    pub retry: RetryPolicy,
+    pub rate_limit: Option<Arc<RateLimiter>>,
+    /// Explicit ffmpeg; otherwise found at runtime.
+    pub ffmpeg: Option<PathBuf>,
+    /// Explicit yt-dlp (for [`MediaKind::Ytdlp`]); otherwise found at runtime.
+    pub ytdlp: Option<PathBuf>,
+}
+
+impl MediaRequest {
+    pub fn new(url: impl Into<String>, kind: MediaKind, output: impl Into<PathBuf>) -> Self {
+        Self {
+            url: url.into(),
+            kind,
+            video: None,
+            audio: None,
+            output: output.into(),
+            headers: Vec::new(),
+            connections: 8,
+            retry: RetryPolicy::default(),
+            rate_limit: None,
+            ffmpeg: None,
+            ytdlp: None,
+        }
+    }
+}
+
+/// A track ready to fetch: optional init section + segments.
+#[derive(Debug, Clone)]
+struct Track {
+    name: &'static str,
+    init: Option<Part>,
+    parts: Vec<Part>,
+    ext: String,
+    /// Estimated size (bandwidth × duration), if known.
+    estimate: Option<u64>,
+}
+
+/// Work directory for an output file.
+pub fn work_dir(output: &Path) -> PathBuf {
+    let mut s = output.as_os_str().to_owned();
+    s.push(".ydm-media");
+    PathBuf::from(s)
+}
+
+async fn fetch_text(engine: &Engine, url: &Url, headers: &[(String, String)]) -> Result<String> {
+    let resp = engine
+        .client
+        .get(url.clone())
+        .headers(header_map(headers)?)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Http {
+            status: status.as_u16(),
+            url: resp.url().to_string(),
+        });
+    }
+    // Playlists are small; cap anyway so a wrong URL can't eat memory.
+    let len = resp.content_length().unwrap_or(0);
+    if len > 32 * 1024 * 1024 {
+        return Err(Error::Media("playlist is too large".into()));
+    }
+    let final_url = resp.url().clone();
+    let text = resp.text().await?;
+    if final_url != *url {
+        tracing::debug!(%url, %final_url, "playlist redirected");
+    }
+    Ok(text)
+}
+
+async fn fetch_hls(engine: &Engine, url: &Url, headers: &[(String, String)]) -> Result<Playlist> {
+    let text = fetch_text(engine, url, headers).await?;
+    hls::parse(&text, url)
+}
+
+/// List the qualities and tracks of a playlist (or, for
+/// [`MediaKind::Ytdlp`], of a page via yt-dlp).
+pub async fn inspect(
+    engine: &Engine,
+    url: &str,
+    kind: MediaKind,
+    headers: &[(String, String)],
+) -> Result<MediaInfo> {
+    inspect_with(engine, url, kind, headers, None).await
+}
+
+/// [`inspect`] with an explicit yt-dlp path.
+pub async fn inspect_with(
+    engine: &Engine,
+    url: &str,
+    kind: MediaKind,
+    headers: &[(String, String)],
+    ytdlp: Option<&Path>,
+) -> Result<MediaInfo> {
+    let parsed = parse_url(url)?;
+    match kind {
+        MediaKind::Hls => inspect_hls(engine, &parsed, headers).await,
+        MediaKind::Dash => Err(Error::Media("DASH is not supported yet".into())),
+        MediaKind::Ytdlp => {
+            let bin = ytdlp::find_ytdlp(ytdlp).ok_or_else(ytdlp_missing)?;
+            Ok(ytdlp::extract(&bin, url, headers).await?.media_info())
+        }
+    }
+}
+
+fn ytdlp_missing() -> Error {
+    Error::Tool("yt-dlp is not installed (brew install yt-dlp)".into())
+}
+
+async fn inspect_hls(
+    engine: &Engine,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<MediaInfo> {
+    match fetch_hls(engine, url, headers).await? {
+        Playlist::Media(p) => {
+            check_hls_drm(&p)?;
+            Ok(MediaInfo {
+                kind: MediaKind::Hls,
+                video: vec![StreamOption {
+                    id: url.to_string(),
+                    bandwidth: 0,
+                    width: None,
+                    height: None,
+                    codecs: None,
+                    language: None,
+                    name: None,
+                }],
+                audio: Vec::new(),
+                duration: p.end_list.then(|| p.duration()),
+                title: None,
+            })
+        }
+        Playlist::Master(m) => {
+            for k in &m.session_keys {
+                k.check_drm()?;
+            }
+            let mut video: Vec<StreamOption> = m
+                .variants
+                .iter()
+                .map(|v| StreamOption {
+                    id: v.uri.to_string(),
+                    bandwidth: v.bandwidth,
+                    width: v.resolution.map(|r| r.0),
+                    height: v.resolution.map(|r| r.1),
+                    codecs: v.codecs.clone(),
+                    language: None,
+                    name: None,
+                })
+                .collect();
+            video.sort_by_key(|v| std::cmp::Reverse(v.bandwidth));
+            video.dedup_by(|a, b| a.id == b.id);
+            let audio = m
+                .renditions
+                .iter()
+                .filter(|r| r.kind == MediaType::Audio)
+                .filter_map(|r| {
+                    Some(StreamOption {
+                        id: r.uri.as_ref()?.to_string(),
+                        bandwidth: 0,
+                        width: None,
+                        height: None,
+                        codecs: None,
+                        language: r.language.clone(),
+                        name: Some(r.name.clone()),
+                    })
+                })
+                .collect();
+            Ok(MediaInfo {
+                kind: MediaKind::Hls,
+                video,
+                audio,
+                duration: None,
+                title: None,
+            })
+        }
+    }
+}
+
+fn check_hls_drm(p: &MediaPlaylist) -> Result<()> {
+    for s in &p.segments {
+        if let Some(k) = &s.key {
+            k.check_drm()?;
+        }
+    }
+    Ok(())
+}
+
+fn hls_track(name: &'static str, p: &MediaPlaylist, bandwidth: u64) -> Result<Track> {
+    if !p.end_list {
+        return Err(Error::Media(
+            "live streams are not supported (the playlist has no end)".into(),
+        ));
+    }
+    check_hls_drm(p)?;
+    let map = p.segments[0].map.clone();
+    if p.segments.iter().any(|s| s.map != map) {
+        return Err(Error::Media(
+            "playlists that switch init sections are not supported".into(),
+        ));
+    }
+    let parts = p
+        .segments
+        .iter()
+        .map(|s| Part {
+            url: s.uri.clone(),
+            range: s.byte_range,
+            key: s.key.as_ref().and_then(|k| match k.method {
+                KeyMethod::Aes128 => Some(PartKey {
+                    uri: k.uri.clone()?,
+                    iv: s.iv(),
+                }),
+                _ => None,
+            }),
+        })
+        .collect::<Vec<_>>();
+    if let Some(s) = p.segments.iter().find(|s| {
+        s.key
+            .as_ref()
+            .is_some_and(|k| k.method == KeyMethod::Aes128 && k.uri.is_none())
+    }) {
+        return Err(Error::Media(format!(
+            "AES-128 key without URI at {}",
+            s.uri
+        )));
+    }
+    let ext = if map.is_some() {
+        "mp4".to_string()
+    } else {
+        let e = Path::new(p.segments[0].uri.path())
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match e.as_str() {
+            "aac" | "mp3" | "ac3" | "ec3" => e,
+            _ => "ts".to_string(),
+        }
+    };
+    Ok(Track {
+        name,
+        init: map.map(|m| Part {
+            url: m.uri,
+            range: m.byte_range,
+            key: None,
+        }),
+        parts,
+        ext,
+        estimate: (bandwidth > 0).then(|| (bandwidth as f64 * p.duration() / 8.0) as u64),
+    })
+}
+
+async fn hls_tracks(engine: &Engine, req: &MediaRequest) -> Result<Vec<Track>> {
+    let url = parse_url(&req.url)?;
+    let (media_url, bandwidth, audio_url) = match fetch_hls(engine, &url, &req.headers).await? {
+        Playlist::Media(p) => return Ok(vec![hls_track("video", &p, 0)?]),
+        Playlist::Master(m) => {
+            for k in &m.session_keys {
+                k.check_drm()?;
+            }
+            let variant = match &req.video {
+                Some(id) => m
+                    .variants
+                    .iter()
+                    .find(|v| v.uri.as_str() == id)
+                    .ok_or_else(|| Error::Media(format!("quality {id} not in playlist")))?,
+                None => m
+                    .variants
+                    .iter()
+                    .max_by_key(|v| v.bandwidth)
+                    .ok_or_else(|| Error::Media("no variants".into()))?,
+            };
+            let group: Vec<_> = m
+                .renditions
+                .iter()
+                .filter(|r| {
+                    r.kind == MediaType::Audio
+                        && r.uri.is_some()
+                        && Some(&r.group_id) == variant.audio.as_ref()
+                })
+                .collect();
+            let audio = match &req.audio {
+                Some(id) => m
+                    .renditions
+                    .iter()
+                    .find(|r| r.uri.as_ref().is_some_and(|u| u.as_str() == id)),
+                None => group
+                    .iter()
+                    .find(|r| r.default)
+                    .or_else(|| group.first())
+                    .copied(),
+            };
+            (
+                variant.uri.clone(),
+                variant.bandwidth,
+                audio.and_then(|r| r.uri.clone()),
+            )
+        }
+    };
+    let Playlist::Media(vp) = fetch_hls(engine, &media_url, &req.headers).await? else {
+        return Err(Error::Media("variant is not a media playlist".into()));
+    };
+    let mut tracks = vec![hls_track("video", &vp, bandwidth)?];
+    if let Some(a) = audio_url {
+        let Playlist::Media(ap) = fetch_hls(engine, &a, &req.headers).await? else {
+            return Err(Error::Media(
+                "audio rendition is not a media playlist".into(),
+            ));
+        };
+        tracks.push(hls_track("audio", &ap, 0)?);
+    }
+    Ok(tracks)
+}
+
+/// Download, merge and clean up. Returns the output path.
+pub async fn download_media(
+    engine: &Engine,
+    req: &MediaRequest,
+    progress: Arc<Progress>,
+    cancel: CancelToken,
+) -> Result<PathBuf> {
+    // Fail before downloading anything if we can't produce the file.
+    let ffmpeg = ffmpeg::find_ffmpeg(req.ffmpeg.as_deref())
+        .ok_or_else(|| Error::Tool(ffmpeg::INSTALL_HINT.into()))?;
+    let tracks = match req.kind {
+        MediaKind::Hls => hls_tracks(engine, req).await?,
+        MediaKind::Dash => return Err(Error::Media("DASH is not supported yet".into())),
+        MediaKind::Ytdlp => return download_ytdlp(engine, req, progress, cancel, &ffmpeg).await,
+    };
+    let total_parts: usize = tracks
+        .iter()
+        .map(|t| t.parts.len() + t.init.is_some() as usize)
+        .sum();
+    progress.set_parts(0, total_parts as u64);
+    let estimate: Option<u64> = tracks.iter().map(|t| t.estimate).sum();
+    progress.set_total(estimate);
+
+    let dir = work_dir(&req.output);
+    let inputs = fetch_tracks(engine, req, &req.headers, &tracks, &dir, &progress, &cancel).await?;
+    finish_merge(&ffmpeg, &inputs, req, &progress, &dir).await
+}
+
+/// Fetch tracks' parts into `dir` and join each into one file.
+async fn fetch_tracks(
+    engine: &Engine,
+    req: &MediaRequest,
+    headers: &[(String, String)],
+    tracks: &[Track],
+    dir: &Path,
+    progress: &Arc<Progress>,
+    cancel: &CancelToken,
+) -> Result<Vec<PathBuf>> {
+    let ctx = FetchCtx {
+        engine,
+        headers: header_map(headers)?,
+        connections: req.connections,
+        retry: req.retry.clone(),
+        cancel: cancel.clone(),
+        progress: progress.clone(),
+        rate_limit: req.rate_limit.clone(),
+    };
+    let mut inputs = Vec::new();
+    for t in tracks {
+        let mut files = Vec::new();
+        if let Some(init) = &t.init {
+            let prefix = format!("{}-init-", t.name);
+            files.extend(fetch::fetch_parts(&ctx, std::slice::from_ref(init), dir, &prefix).await?);
+        }
+        files.extend(fetch::fetch_parts(&ctx, &t.parts, dir, &format!("{}-", t.name)).await?);
+        let joined = dir.join(format!("{}.{}", t.name, t.ext));
+        fetch::concat(&files, &joined)?;
+        inputs.push(joined);
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(inputs)
+}
+
+async fn finish_merge(
+    ffmpeg: &Path,
+    inputs: &[PathBuf],
+    req: &MediaRequest,
+    progress: &Arc<Progress>,
+    dir: &Path,
+) -> Result<PathBuf> {
+    ffmpeg::merge(ffmpeg, inputs, &req.output).await?;
+    let size = std::fs::metadata(&req.output)?.len();
+    progress.set_total(Some(size));
+    progress.set_stream_bytes(size);
+    if let Err(e) = std::fs::remove_dir_all(dir) {
+        tracing::warn!(error = %e, dir = %dir.display(), "could not remove media work dir");
+    }
+    Ok(req.output.clone())
+}
+
+/// yt-dlp page: resolve formats now (their URLs expire), download the chosen
+/// video (+ audio) with YDM, merge.
+async fn download_ytdlp(
+    engine: &Engine,
+    req: &MediaRequest,
+    progress: Arc<Progress>,
+    cancel: CancelToken,
+    ffmpeg: &Path,
+) -> Result<PathBuf> {
+    use ytdlp::Transfer;
+    let bin = ytdlp::find_ytdlp(req.ytdlp.as_deref()).ok_or_else(ytdlp_missing)?;
+    let info = ytdlp::extract(&bin, &req.url, &req.headers).await?;
+    let (video, audio) = info.choose(req.video.as_deref(), req.audio.as_deref())?;
+    let dir = work_dir(&req.output);
+    std::fs::create_dir_all(&dir)?;
+    let chosen: Vec<(&str, &ytdlp::YtFormat)> = std::iter::once(("video", video))
+        .chain(audio.map(|a| ("audio", a)))
+        .collect();
+    let mut inputs = Vec::new();
+    for (i, (name, f)) in chosen.iter().enumerate() {
+        progress.set_parts(i as u64, chosen.len() as u64);
+        // The page's headers, overridden by what yt-dlp says the format needs.
+        let mut headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !f.http_headers.keys().any(|h| h.eq_ignore_ascii_case(k)))
+            .cloned()
+            .collect();
+        headers.extend(f.headers());
+        match f.transfer() {
+            Transfer::Direct => {
+                let ext = f.ext.clone().unwrap_or_else(|| "mp4".into());
+                let file = dir.join(format!("{name}.{ext}"));
+                let done = dir.join(format!("{name}.done"));
+                if !done.exists() {
+                    let mut dr = crate::DownloadRequest::new(
+                        f.url.clone(),
+                        crate::Output::File(file.clone()),
+                    );
+                    dr.headers = headers;
+                    dr.connections = req.connections;
+                    dr.retry = req.retry.clone();
+                    dr.rate_limit = req.rate_limit.clone();
+                    engine
+                        .download(dr, progress.clone(), cancel.clone())
+                        .await?;
+                    std::fs::write(&done, b"")?;
+                }
+                inputs.push(file);
+            }
+            Transfer::Hls => {
+                let mut sub = req.clone();
+                sub.url = f.url.clone();
+                sub.kind = MediaKind::Hls;
+                sub.video = None;
+                sub.audio = None;
+                sub.headers = headers.clone();
+                let tracks = hls_tracks(engine, &sub).await?;
+                let sub_dir = dir.join(format!("{name}-hls"));
+                inputs.extend(
+                    fetch_tracks(
+                        engine, &sub, &headers, &tracks, &sub_dir, &progress, &cancel,
+                    )
+                    .await?,
+                );
+            }
+            Transfer::Dash => {
+                return Err(Error::Media("DASH formats are not supported yet".into()));
+            }
+            Transfer::Unsupported => {
+                return Err(Error::Media(format!(
+                    "unsupported protocol {:?}",
+                    f.protocol
+                )));
+            }
+        }
+    }
+    progress.set_parts(chosen.len() as u64, chosen.len() as u64);
+    finish_merge(ffmpeg, &inputs, req, &progress, &dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_kind() {
+        assert_eq!(
+            MediaKind::detect("https://h/a/master.m3u8?x=1", None),
+            Some(MediaKind::Hls)
+        );
+        assert_eq!(
+            MediaKind::detect("https://h/manifest.mpd", None),
+            Some(MediaKind::Dash)
+        );
+        assert_eq!(
+            MediaKind::detect("https://h/play", Some("application/vnd.apple.mpegurl")),
+            Some(MediaKind::Hls)
+        );
+        assert_eq!(
+            MediaKind::detect("https://h/play", Some("application/dash+xml")),
+            Some(MediaKind::Dash)
+        );
+        assert_eq!(
+            MediaKind::detect("https://h/a.mp4", Some("video/mp4")),
+            None
+        );
+    }
+
+    #[test]
+    fn option_label() {
+        let o = StreamOption {
+            id: "x".into(),
+            bandwidth: 4_500_000,
+            width: Some(1920),
+            height: Some(1080),
+            codecs: None,
+            language: None,
+            name: None,
+        };
+        assert_eq!(o.label(), "1080p · 4.5 Mbps");
+        assert_eq!(
+            work_dir(Path::new("/d/v.mp4")),
+            PathBuf::from("/d/v.mp4.ydm-media")
+        );
+    }
+}

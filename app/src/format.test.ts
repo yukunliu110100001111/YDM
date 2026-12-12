@@ -9,6 +9,7 @@ import {
   sortRows,
   type Row,
 } from "./format";
+import { streamLabel, videoFileName } from "./format";
 import type { TaskInfo } from "./api";
 
 const task = (over: Partial<TaskInfo>): TaskInfo => ({
@@ -30,6 +31,7 @@ const task = (over: Partial<TaskInfo>): TaskInfo => ({
   created_at: 0,
   completed_at: null,
   category: "compressed",
+  media: null,
   ...over,
 });
 
@@ -57,7 +59,7 @@ describe("format", () => {
 describe("SpeedTracker", () => {
   it("computes moving average and forgets finished tasks", () => {
     const s = new SpeedTracker(3000);
-    const p = (b: number) => [{ id: 1, total: 100, downloaded: b, segments: [], active_connections: 1 }];
+    const p = (b: number) => [{ id: 1, total: 100, downloaded: b, segments: [], active_connections: 1, parts_done: 0, parts_total: 0 }];
     s.update(p(0), 0);
     expect(s.update(p(1000), 1000).get(1)).toBe(1000);
     expect(s.update(p(3000), 2000).get(1)).toBe(1500);
@@ -91,5 +93,19 @@ describe("extractUrls", () => {
     expect(
       extractUrls("# comment\nhttps://a.com/x.zip\nftp://no\nhttp://b.com/y  https://a.com/x.zip"),
     ).toEqual(["https://a.com/x.zip", "http://b.com/y"]);
+  });
+});
+
+describe("video helpers", () => {
+  it("labels streams", () => {
+    expect(streamLabel({ height: 1080, bandwidth: 4_500_000, name: null, language: null })).toBe("1080p · 4.5 Mbps");
+    expect(streamLabel({ height: null, bandwidth: 0, name: "English", language: "en" })).toBe("English");
+    expect(streamLabel({ height: null, bandwidth: 0, name: null, language: null })).toBe("—");
+  });
+  it("names video files", () => {
+    expect(videoFileName("My Trip: Day 1 / part 2", "https://h/x/master.m3u8")).toBe("My Trip Day 1 part 2.mp4");
+    expect(videoFileName(null, "https://h/x/lecture-03.m3u8?t=1")).toBe("lecture-03.mp4");
+    expect(videoFileName("", "https://h/x/master.m3u8")).toBe("video-master.mp4");
+    expect(videoFileName(null, "not a url")).toBe("video.mp4");
   });
 });

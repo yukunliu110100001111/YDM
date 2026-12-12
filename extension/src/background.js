@@ -6,11 +6,14 @@
 import {
   DEFAULT_RULES,
   HOST_NAME,
+  addSniffed,
   baseName,
+  classifyMedia,
   cookieHeader,
   envelope,
   isAltBypassed,
   isHttp,
+  pickVideoSource,
   replyStatus,
   shouldCapture,
   uniqueLinks,
@@ -102,6 +105,7 @@ async function buildItem(url, extra = {}) {
     file_size: extra.fileSize > 0 ? extra.fileSize : null,
     mime: extra.mime || null,
     page_url: extra.pageUrl || null,
+    title: extra.title || null,
   };
 }
 
@@ -208,6 +212,76 @@ if (ext.downloads.onDeterminingFilename) {
   });
 }
 
+// ---- video sniffing (read-only webRequest) ----
+
+const sniffKey = (tabId) => `media-${tabId}`;
+
+async function sniffed(tabId) {
+  const k = sniffKey(tabId);
+  return (await session.get(k))[k] ?? [];
+}
+
+async function updateBadge(tabId, list) {
+  const s = (await local.get({ status: null })).status;
+  if (s?.state === "mismatch") return; // keep the "!" warning
+  try {
+    await ext.action.setBadgeText({ tabId, text: list.length ? String(list.length) : "" });
+    await ext.action.setBadgeBackgroundColor({ tabId, color: "#0a66d8" });
+  } catch {
+    // tab closed
+  }
+}
+
+ext.webRequest.onHeadersReceived.addListener(
+  (d) => {
+    if (d.tabId < 0 || d.statusCode >= 400) return;
+    const h = (name) => d.responseHeaders?.find((x) => x.name.toLowerCase() === name)?.value;
+    const range = h("content-range");
+    const size = range ? Number(range.split("/")[1]) || -1 : Number(h("content-length") || -1);
+    const c = classifyMedia({ url: d.url, mime: h("content-type"), size });
+    if (!c) return;
+    (async () => {
+      const list = addSniffed(await sniffed(d.tabId), {
+        url: d.url,
+        ...c,
+        mime: h("content-type") || null,
+        size: size > 0 ? size : null,
+        time: Date.now(),
+      });
+      await session.set({ [sniffKey(d.tabId)]: list });
+      updateBadge(d.tabId, list);
+    })();
+  },
+  { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object"] },
+  ["responseHeaders"],
+);
+
+// A new page starts a new list.
+ext.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === "loading" && info.url) {
+    session.remove(sniffKey(tabId));
+    updateBadge(tabId, []);
+  }
+});
+ext.tabs.onRemoved.addListener((tabId) => session.remove(sniffKey(tabId)));
+
+/** Send a video (stream manifest or file) to YDM; the app shows qualities. */
+async function downloadVideo(url, tab, mime) {
+  const item = await buildItem(url, {
+    referrer: tab?.url,
+    pageUrl: tab?.url,
+    title: tab?.title,
+    mime,
+  });
+  const reply = await send({ type: "download", item, show_dialog: true });
+  if (!reply.ok) {
+    await setStatus(
+      reply.code === "host_unavailable" ? { state: "host_unavailable", error: reply.error } : replyStatus(reply),
+    );
+  }
+  return reply;
+}
+
 // ---- context menus ----
 
 function t(key) {
@@ -256,7 +330,12 @@ async function openLinkPicker(tab) {
 
 ext.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "ydm-link") downloadOne(info.linkUrl, info.pageUrl);
-  else if (info.menuItemId === "ydm-media") downloadOne(info.srcUrl, info.pageUrl);
+  else if (info.menuItemId === "ydm-media" && tab) {
+    sniffed(tab.id).then((list) => {
+      const pick = pickVideoSource(info.srcUrl, list);
+      if (pick) downloadVideo(pick.url, tab, list.find((x) => x.url === pick.url)?.mime);
+    });
+  }
   else if (info.menuItemId === "ydm-all" && tab) openLinkPicker(tab);
 });
 
@@ -276,6 +355,29 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
     case "setEnabled":
       local.set({ enabled: !!msg.enabled }).then(() => respond({ ok: true }));
       return true;
+    case "sniffed":
+      sniffed(msg.tabId).then(respond);
+      return true;
+    case "downloadSniffed":
+      ext.tabs.get(msg.tabId).then(async (tab) => {
+        const item = (await sniffed(msg.tabId)).find((x) => x.url === msg.url);
+        respond(await downloadVideo(msg.url, tab, item?.mime));
+      });
+      return true;
+    case "downloadVideo": {
+      // From the floating button on a page video.
+      const tab = sender.tab;
+      sniffed(tab.id).then(async (list) => {
+        const pick = pickVideoSource(msg.src, list);
+        if (!pick) {
+          respond({ ok: false, error: "no_source" });
+          return;
+        }
+        const item = list.find((x) => x.url === pick.url);
+        respond(await downloadVideo(pick.url, tab, item?.mime));
+      });
+      return true;
+    }
     case "downloadMany":
       (async () => {
         const items = [];

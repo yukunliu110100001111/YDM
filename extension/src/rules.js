@@ -177,3 +177,62 @@ export function replyStatus(reply) {
   if (!reply.ok) return { state: "error", error: reply.error || reply.code || "error" };
   return { state: "ok", app: reply.app_version };
 }
+
+// ---- video sniffing (SPEC §5.1) ----
+
+const MEDIA_MIME = /^(video|audio)\//;
+const HLS_MIME = /mpegurl/i;
+const DASH_MIME = /dash\+xml/i;
+/** Segment-like responses that are never worth listing. */
+const SEGMENT_MIME = /^(video\/mp2t|video\/iso\.segment|audio\/aac)$/i;
+const SEGMENT_EXT = /\.(ts|m4s|m4f|aac|cmfv|cmfa)$/i;
+
+/**
+ * Classify a response seen by webRequest. Returns null for anything that is
+ * not a downloadable media resource.
+ * @param {{url: string, mime?: string, size?: number}} r
+ * @returns {null | {kind: "hls" | "dash" | "file", type: "video" | "audio" | "stream"}}
+ */
+export function classifyMedia(r) {
+  if (!isHttp(r.url)) return null;
+  const mime = String(r.mime || "").split(";")[0].trim().toLowerCase();
+  let path = "";
+  try {
+    path = new URL(r.url).pathname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (HLS_MIME.test(mime) || path.endsWith(".m3u8")) return { kind: "hls", type: "stream" };
+  if (DASH_MIME.test(mime) || path.endsWith(".mpd")) return { kind: "dash", type: "stream" };
+  if (SEGMENT_MIME.test(mime) || SEGMENT_EXT.test(path)) return null;
+  if (MEDIA_MIME.test(mime)) {
+    // Tiny files are previews/sounds; unknown size is kept.
+    if (r.size > 0 && r.size < 512 * 1024) return null;
+    return { kind: "file", type: mime.startsWith("audio/") ? "audio" : "video" };
+  }
+  return null;
+}
+
+/**
+ * Add a sniffed item to a tab's list (newest last, de-duplicated by URL,
+ * capped). Returns the new list.
+ */
+export function addSniffed(list, item, max = 50) {
+  const out = (list || []).filter((x) => x.url !== item.url);
+  out.push(item);
+  return out.slice(-max);
+}
+
+/**
+ * What to download for a page video element. Direct http(s) sources are
+ * downloaded as-is; MSE players (`blob:`) map to the stream manifests the
+ * page loaded: the first HLS/DASH manifest seen is usually the master.
+ */
+export function pickVideoSource(src, sniffed) {
+  if (isHttp(src)) return { url: src, kind: classifyMedia({ url: src })?.kind ?? "file" };
+  const streams = (sniffed || []).filter((s) => s.kind === "hls" || s.kind === "dash");
+  if (streams.length) return { url: streams[0].url, kind: streams[0].kind };
+  const files = (sniffed || []).filter((s) => s.kind === "file" && s.type === "video");
+  if (files.length) return { url: files[files.length - 1].url, kind: "file" };
+  return null;
+}

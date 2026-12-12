@@ -79,5 +79,20 @@
         "content": "$1"
       }
     }
+  },
+  "videoButton": {
+    "message": "用 YDM 下载此视频"
+  },
+  "videoSent": {
+    "message": "已发送到 YDM"
+  },
+  "videoFailed": {
+    "message": "YDM 无法接收这个视频"
+  },
+  "popupMedia": {
+    "message": "本页媒体"
+  },
+  "popupDownload": {
+    "message": "下载"
   }
 }

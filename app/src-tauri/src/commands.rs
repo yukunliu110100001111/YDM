@@ -88,6 +88,9 @@ pub struct AddTask {
     pub start: bool,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// HLS/DASH video download.
+    #[serde(default)]
+    pub media: Option<engine::MediaSpec>,
 }
 
 fn yes() -> bool {
@@ -107,10 +110,10 @@ pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
         .clone()
         .or_else(|| category::guess_name(&task.url))
         .unwrap_or_default();
-    let cat = task
-        .category
-        .clone()
-        .unwrap_or_else(|| category::classify(&s.categories, &name).to_string());
+    let cat = task.category.clone().unwrap_or_else(|| match task.media {
+        Some(_) => "video".to_string(),
+        None => category::classify(&s.categories, &name).to_string(),
+    });
     let dir = task
         .dir
         .unwrap_or_else(|| category::dir_for(&s.categories, &cat, &s.download_dir));
@@ -121,6 +124,7 @@ pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
     nt.queue = task.queue.unwrap_or(engine::DEFAULT_QUEUE);
     nt.paused = !task.start;
     nt.headers = task.headers;
+    nt.media = task.media;
     state.manager.add(nt).map_err(err)
 }
 
@@ -233,6 +237,8 @@ pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> CmdR
     m.set_categories(settings.categories.clone());
     m.set_queue_limit(engine::DEFAULT_QUEUE, settings.max_concurrent_downloads)
         .map_err(err)?;
+    m.set_ffmpeg(settings.ffmpeg());
+    m.set_ytdlp(settings.ytdlp());
     *state.settings.write().map_err(err)? = settings.clone();
     Ok(settings)
 }
@@ -290,4 +296,97 @@ pub fn reveal_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
         let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or(p);
         open_with(&[dir.as_os_str()])
     }
+}
+
+#[derive(Serialize)]
+pub struct MediaProbe {
+    #[serde(flatten)]
+    pub info: engine::media::MediaInfo,
+    /// Suggested folder (the video category's).
+    pub suggested_dir: PathBuf,
+}
+
+/// Is this URL an HLS/DASH playlist (or a page yt-dlp understands)? Lists
+/// its qualities. Errors for DRM.
+#[tauri::command]
+pub async fn inspect_media(
+    state: State<'_, AppState>,
+    url: String,
+    mime: Option<String>,
+    headers: Option<Vec<(String, String)>>,
+) -> CmdResult<Option<MediaProbe>> {
+    use engine::media::{self, MediaKind};
+    let headers = headers.unwrap_or_default();
+    let (use_ytdlp, ytdlp_path) = {
+        let s = state.settings.read().map_err(err)?;
+        (s.use_ytdlp, s.ytdlp())
+    };
+    let engine = state.manager.engine();
+    let kind = match MediaKind::detect(&url, mime.as_deref()) {
+        Some(k) => k,
+        None => {
+            // Web pages only: ask yt-dlp, if the user has it.
+            if !use_ytdlp || media::ytdlp::find_ytdlp(ytdlp_path.as_deref()).is_none() {
+                return Ok(None);
+            }
+            let is_page = match &mime {
+                Some(m) => m.contains("text/html"),
+                None => engine
+                    .probe(&url, &headers)
+                    .await
+                    .ok()
+                    .and_then(|i| i.content_type)
+                    .is_some_and(|c| c.contains("text/html")),
+            };
+            if !is_page {
+                return Ok(None);
+            }
+            match media::inspect_with(
+                engine,
+                &url,
+                MediaKind::Ytdlp,
+                &headers,
+                ytdlp_path.as_deref(),
+            )
+            .await
+            {
+                Ok(info) => return Ok(Some(media_probe(&state, info)?)),
+                Err(e @ engine::Error::Drm(_)) => return Err(err(e)),
+                Err(e) => {
+                    tracing::info!(error = %e, "yt-dlp could not read the page");
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    let info = media::inspect(engine, &url, kind, &headers)
+        .await
+        .map_err(err)?;
+    Ok(Some(media_probe(&state, info)?))
+}
+
+fn media_probe(state: &AppState, info: engine::media::MediaInfo) -> CmdResult<MediaProbe> {
+    let s = state.settings.read().map_err(err)?;
+    Ok(MediaProbe {
+        info,
+        suggested_dir: category::dir_for(&s.categories, "video", &s.download_dir),
+    })
+}
+
+#[derive(Serialize)]
+pub struct ToolStatus {
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+}
+
+/// ffmpeg used for merging videos (Settings shows it).
+#[tauri::command]
+pub async fn ffmpeg_status(state: State<'_, AppState>) -> CmdResult<ToolStatus> {
+    let configured = state.settings.read().map_err(err)?.ffmpeg();
+    let path = engine::media::ffmpeg::find_ffmpeg(configured.as_deref());
+    let version = match &path {
+        Some(p) => engine::media::ffmpeg::version(p).await.ok(),
+        None => None,
+    };
+    Ok(ToolStatus { path, version })
 }

@@ -129,6 +129,11 @@ pub struct ProgressSnapshot {
     pub segments: Vec<SegmentState>,
     /// Number of connections currently transferring.
     pub active_connections: usize,
+    /// Media downloads: finished and total playlist segments (0 otherwise).
+    #[serde(default)]
+    pub parts_done: u64,
+    #[serde(default)]
+    pub parts_total: u64,
 }
 
 /// Shared progress tracker for one download.
@@ -139,6 +144,8 @@ pub struct Progress {
     /// Bytes written by a single-stream (non-segmented) download.
     stream_bytes: AtomicU64,
     active: AtomicU64,
+    parts_done: AtomicU64,
+    parts_total: AtomicU64,
 }
 
 impl Progress {
@@ -162,6 +169,8 @@ impl Progress {
             downloaded,
             segments,
             active_connections: self.active.load(Ordering::Acquire) as usize,
+            parts_done: self.parts_done.load(Ordering::Acquire),
+            parts_total: self.parts_total.load(Ordering::Acquire),
         }
     }
 
@@ -223,6 +232,23 @@ impl Progress {
 
     pub(crate) fn set_stream_bytes(&self, n: u64) {
         self.stream_bytes.store(n, Ordering::Release);
+    }
+
+    pub(crate) fn add_stream_bytes(&self, n: u64) {
+        self.stream_bytes.fetch_add(n, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sub_stream_bytes(&self, n: u64) {
+        self.stream_bytes.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    pub(crate) fn set_parts(&self, done: u64, total: u64) {
+        self.parts_done.store(done, Ordering::Release);
+        self.parts_total.store(total, Ordering::Release);
+    }
+
+    pub(crate) fn part_done(&self) -> u64 {
+        self.parts_done.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(crate) fn connection_started(&self) {

@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type BrowserStatus, type Settings } from "../api";
+import { api, type BrowserStatus, type Settings, type ToolStatus } from "../api";
 import { formatBytes, parseRate } from "../format";
 import { categoryLabel, useT, type Key } from "../i18n";
 import Modal from "./Modal";
 
-type Tab = "general" | "speedTab" | "categoriesTab" | "captureTab" | "appearanceTab";
+type Tab = "general" | "speedTab" | "categoriesTab" | "captureTab" | "videoTab" | "appearanceTab";
 
 export default function SettingsDialog({
   settings,
@@ -63,7 +63,7 @@ export default function SettingsDialog({
       }
     >
       <div className="tabs">
-        {(["general", "speedTab", "categoriesTab", "captureTab", "appearanceTab"] as Tab[]).map((x) => (
+        {(["general", "speedTab", "categoriesTab", "captureTab", "videoTab", "appearanceTab"] as Tab[]).map((x) => (
           <button key={x} className={tab === x ? "active" : ""} onClick={() => setTab(x)}>
             {t(x as Key)}
           </button>
@@ -229,6 +229,24 @@ export default function SettingsDialog({
           <BrowserIntegration />
         </div>
       )}
+      {tab === "videoTab" && (
+        <div className="form">
+          <label>
+            {t("ffmpegPath")}
+            <input value={s.ffmpeg_path} placeholder={t("auto")} onChange={(e) => set("ffmpeg_path", e.target.value)} />
+          </label>
+          <FfmpegStatus />
+          <label className="check">
+            <input type="checkbox" checked={s.use_ytdlp} onChange={(e) => set("use_ytdlp", e.target.checked)} />
+            {t("useYtdlp")}
+          </label>
+          <label>
+            {t("ytdlpPath")}
+            <input value={s.ytdlp_path} placeholder={t("auto")} onChange={(e) => set("ytdlp_path", e.target.value)} />
+          </label>
+          <p className="muted">{t("drmNote")}</p>
+        </div>
+      )}
       {tab === "appearanceTab" && (
         <div className="form">
           <label>
@@ -299,5 +317,22 @@ function BrowserIntegration() {
       {error && <p className="error">{error}</p>}
       <button onClick={repair}>{t("repair")}</button>
     </fieldset>
+  );
+}
+
+/** Which ffmpeg will be used (after saving a new path, reopen to refresh). */
+function FfmpegStatus() {
+  const t = useT();
+  const [st, setSt] = useState<ToolStatus | null>(null);
+  useEffect(() => {
+    api.ffmpegStatus().then(setSt).catch(() => setSt({ path: null, version: null }));
+  }, []);
+  if (!st) return null;
+  return st.path ? (
+    <p className="muted">
+      {st.version ?? "ffmpeg"} — {st.path}
+    </p>
+  ) : (
+    <p className="warn">{t("ffmpegMissing")}</p>
   );
 }

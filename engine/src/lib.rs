@@ -23,6 +23,7 @@ pub mod error;
 pub mod filename;
 pub mod limit;
 pub mod manager;
+pub mod media;
 pub mod probe;
 pub mod progress;
 pub mod retry;
@@ -38,8 +39,8 @@ pub use download::{
 pub use error::{Error, Result};
 pub use limit::RateLimiter;
 pub use manager::{
-    DEFAULT_QUEUE, Event, Manager, ManagerConfig, NewTask, QueueId, QueueInfo, TaskId, TaskInfo,
-    TaskStatus,
+    DEFAULT_QUEUE, Event, Manager, ManagerConfig, MediaSpec, NewTask, QueueId, QueueInfo, TaskId,
+    TaskInfo, TaskStatus,
 };
 pub use probe::RemoteInfo;
 pub use progress::{Progress, ProgressSnapshot, SegmentState};

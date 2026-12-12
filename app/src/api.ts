@@ -29,6 +29,39 @@ export interface TaskInfo {
   created_at: number;
   completed_at: number | null;
   category: string;
+  media: MediaSpec | null;
+}
+
+export type MediaKind = "hls" | "dash" | "ytdlp";
+
+export interface MediaSpec {
+  kind: MediaKind;
+  video?: string | null;
+  audio?: string | null;
+}
+
+export interface StreamOption {
+  id: string;
+  bandwidth: number;
+  width: number | null;
+  height: number | null;
+  codecs: string | null;
+  language: string | null;
+  name: string | null;
+}
+
+export interface MediaProbe {
+  kind: MediaKind;
+  video: StreamOption[];
+  audio: StreamOption[];
+  duration: number | null;
+  title?: string | null;
+  suggested_dir: string;
+}
+
+export interface ToolStatus {
+  path: string | null;
+  version: string | null;
 }
 
 export interface SegmentState {
@@ -43,6 +76,8 @@ export interface TaskProgress {
   downloaded: number;
   segments: SegmentState[];
   active_connections: number;
+  parts_done: number;
+  parts_total: number;
 }
 
 export interface QueueInfo {
@@ -81,6 +116,9 @@ export interface Settings {
   notify_on_complete: boolean;
   notify_on_error: boolean;
   clipboard_monitor: boolean;
+  ffmpeg_path: string;
+  use_ytdlp: boolean;
+  ytdlp_path: string;
 }
 
 export interface ProbeResult {
@@ -104,6 +142,7 @@ export interface AddTask {
   queue?: number | null;
   start?: boolean;
   headers?: [string, string][];
+  media?: MediaSpec | null;
 }
 
 /** A download captured from the browser, waiting for the dialog. */
@@ -113,6 +152,9 @@ export interface Capture {
   file_size: number | null;
   headers: [string, string][];
   page_url: string | null;
+  media: MediaKind | null;
+  mime: string | null;
+  title: string | null;
 }
 
 export interface BrowserStatus {
@@ -156,6 +198,9 @@ export const api = {
   findDuplicates: (url: string) => invoke<TaskInfo[]>("find_duplicates", { url }),
   openFile: (id: number) => invoke<void>("open_file", { id }),
   revealFile: (id: number) => invoke<void>("reveal_file", { id }),
+  inspectMedia: (url: string, mime?: string | null, headers?: [string, string][]) =>
+    invoke<MediaProbe | null>("inspect_media", { url, mime: mime ?? null, headers: headers ?? null }),
+  ffmpegStatus: () => invoke<ToolStatus>("ffmpeg_status"),
   takeCaptures: () => invoke<Capture[]>("take_captures"),
   browserStatus: () => invoke<BrowserStatus[]>("browser_integration_status"),
   repairBrowsers: () => invoke<BrowserStatus[]>("repair_browser_integration"),

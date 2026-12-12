@@ -60,6 +60,19 @@ pub enum Error {
     /// The download was cancelled (paused) by the caller.
     #[error("download cancelled")]
     Cancelled,
+
+    /// DRM-protected media (Widevine, FairPlay, PlayReady, SAMPLE-AES...).
+    /// YDM never tries to get around DRM (SPEC §6).
+    #[error("this video is DRM-protected ({0}) and cannot be downloaded")]
+    Drm(String),
+
+    /// A playlist / manifest could not be understood.
+    #[error("invalid media playlist: {0}")]
+    Media(String),
+
+    /// ffmpeg / yt-dlp missing or failed.
+    #[error("{0}")]
+    Tool(String),
 }
 
 impl From<reqwest::Error> for Error {
@@ -92,7 +105,10 @@ impl Error {
             | Error::RemoteChanged
             | Error::SizeMismatch { .. }
             | Error::State(_)
-            | Error::Cancelled => false,
+            | Error::Cancelled
+            | Error::Drm(_)
+            | Error::Media(_)
+            | Error::Tool(_) => false,
         }
     }
 

@@ -1,0 +1,115 @@
+//! Runtime ffmpeg detection and lossless merging (`-c copy`).
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use tokio::process::Command;
+
+use crate::error::{Error, Result};
+
+/// Where to look when `ffmpeg` is not on `PATH` (apps started from Finder get
+/// a minimal `PATH` without Homebrew).
+const EXTRA_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+pub const INSTALL_HINT: &str = "ffmpeg is required to merge videos. Install it with `brew install ffmpeg`, or set its path in Settings.";
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// Find an executable: explicit path, then `$PATH`, then common install dirs.
+pub fn find_tool(name: &str, configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = configured.filter(|p| !p.as_os_str().is_empty()) {
+        return is_executable(p).then(|| p.to_path_buf());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(EXTRA_DIRS.iter().map(PathBuf::from))
+        .map(|d| d.join(name))
+        .find(|p| is_executable(p))
+}
+
+/// `$YDM_FFMPEG`, the configured path, or a search.
+pub fn find_ffmpeg(configured: Option<&Path>) -> Option<PathBuf> {
+    let env = std::env::var_os("YDM_FFMPEG").map(PathBuf::from);
+    find_tool("ffmpeg", env.as_deref().or(configured))
+}
+
+/// First line of `ffmpeg -version`.
+pub async fn version(ffmpeg: &Path) -> Result<String> {
+    let out = Command::new(ffmpeg)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| Error::Tool(format!("cannot run {}: {e}", ffmpeg.display())))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().next().unwrap_or_default().to_string())
+}
+
+/// Copy the given inputs (one video track and optionally separate audio
+/// tracks) into one MP4 without re-encoding.
+pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<()> {
+    if inputs.is_empty() {
+        return Err(Error::Tool("nothing to merge".into()));
+    }
+    let tmp = output.with_extension("merging.mp4");
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    for i in inputs {
+        cmd.arg("-i").arg(i);
+    }
+    for n in 0..inputs.len() {
+        cmd.arg("-map").arg(format!("{n}"));
+    }
+    cmd.args(["-c", "copy"]);
+    // AAC in MPEG-TS is ADTS-framed; MP4 needs the ASC form.
+    if inputs
+        .iter()
+        .any(|i| i.extension().is_some_and(|e| e == "ts"))
+    {
+        cmd.args(["-bsf:a", "aac_adtstoasc"]);
+    }
+    cmd.args(["-movflags", "+faststart"]);
+    cmd.arg(&tmp);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    tracing::info!(?inputs, output = %output.display(), "ffmpeg merge");
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| Error::Tool(format!("cannot run {}: {e}", ffmpeg.display())))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.lines().rev().take(5).collect::<Vec<_>>();
+        let err: Vec<&str> = err.into_iter().rev().collect();
+        return Err(Error::Tool(format!("ffmpeg failed: {}", err.join(" | "))));
+    }
+    std::fs::rename(&tmp, output)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_path_must_be_executable() {
+        let dir = std::env::temp_dir().join(format!("ydm-ff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("ffmpeg");
+        std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+        assert_eq!(find_tool("ffmpeg", Some(&f)), None);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_tool("ffmpeg", Some(&f)), Some(f.clone()));
+        assert_eq!(find_tool("ffmpeg", Some(&dir.join("nope"))), None);
+        assert_eq!(find_tool("definitely-not-a-tool-ydm", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

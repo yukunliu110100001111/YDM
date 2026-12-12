@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     auto_retries  INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL,
     completed_at  INTEGER,
-    category      TEXT NOT NULL DEFAULT 'other'
+    category      TEXT NOT NULL DEFAULT 'other',
+    media         TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (queue_id, position);
 CREATE TABLE IF NOT EXISTS segments (
@@ -71,6 +72,9 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT 'other'",
             [],
         )?;
+    }
+    if !cols.iter().any(|c| c == "media") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN media TEXT", [])?;
     }
     Ok(())
 }
@@ -102,6 +106,7 @@ pub(crate) struct NewRow<'a> {
     pub connections: usize,
     pub headers: &'a [(String, String)],
     pub category: &'a str,
+    pub media: Option<&'a super::MediaSpec>,
 }
 
 /// Thread-safe handle to the database.
@@ -187,6 +192,11 @@ impl Db {
 
     pub(crate) fn insert_task(&self, t: &NewRow<'_>) -> Result<TaskId> {
         let headers = serde_json::to_string(t.headers).map_err(|e| Error::State(e.to_string()))?;
+        let media = t
+            .media
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::State(e.to_string()))?;
         let c = self.lock();
         let pos: f64 = c.query_row(
             "SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE queue_id = ?1",
@@ -195,8 +205,8 @@ impl Db {
         )?;
         c.execute(
             "INSERT INTO tasks (url, dir, file_name, queue_id, position, status, connections,
-                                headers, created_at, category)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                headers, created_at, category, media)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 t.url,
                 t.dir.to_string_lossy(),
@@ -207,7 +217,8 @@ impl Db {
                 t.connections as i64,
                 headers,
                 now(),
-                t.category
+                t.category,
+                media
             ],
         )?;
         Ok(TaskId(c.last_insert_rowid()))
@@ -235,6 +246,9 @@ impl Db {
             created_at: r.get("created_at")?,
             completed_at: r.get("completed_at")?,
             category: r.get("category")?,
+            media: r
+                .get::<_, Option<String>>("media")?
+                .and_then(|m| serde_json::from_str(&m).ok()),
         })
     }
 

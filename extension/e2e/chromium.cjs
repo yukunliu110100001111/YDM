@@ -73,6 +73,16 @@ function fail(msg) {
       res.setHeader("Content-Type", "text/html");
       res.end(`<a id="zip" href="/files/a.zip">zip</a> <a id="txt" href="/files/notes.txt" download>txt</a>
                <a id="alt" href="/files/b.zip">alt</a> <a href="/files/c.bin">c</a>`);
+    } else if (req.url === "/video") {
+      res.setHeader("Content-Type", "text/html");
+      res.end(`<title>Holiday Clip</title><video id="v" src="/media/clip.mp4" width="640" height="360" muted></video>
+               <script>fetch("/media/stream/master.m3u8")</script>`);
+    } else if (req.url === "/media/clip.mp4") {
+      res.setHeader("Content-Type", "video/mp4");
+      res.end(Buffer.alloc(600 * 1024, 2));
+    } else if (req.url === "/media/stream/master.m3u8") {
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.end("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n");
     } else if (req.url.startsWith("/files/")) {
       res.setHeader("Content-Type", "application/octet-stream");
       res.setHeader("Content-Disposition", "attachment");
@@ -134,7 +144,34 @@ function fail(msg) {
   await new Promise((r) => setTimeout(r, 1500));
   if (received.some((m) => m.type === "download" && m.item.url.endsWith("b.zip"))) fail("alt-click was captured");
 
-  // 4. App down: the download goes back to the browser.
+  // 4. Video sniffing and the "download this video" button.
+  const vpage = await ctx.newPage();
+  await vpage.goto(base + "/video");
+  const sniffedList = async () => {
+    const tabs = await sw.evaluate(() => chrome.tabs.query({}));
+    const tab = tabs.find((t) => t.url.endsWith("/video"));
+    const k = `media-${tab.id}`;
+    return (await sw.evaluate((k) => chrome.storage.session.get(k), k))[k] ?? [];
+  };
+  let sniffedNow = [];
+  for (let i = 0; i < 50 && sniffedNow.length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    sniffedNow = await sniffedList();
+  }
+  const kinds = sniffedNow.map((m) => m.kind).sort();
+  if (JSON.stringify(kinds) !== JSON.stringify(["file", "hls"])) fail("sniffed: " + JSON.stringify(sniffedNow));
+  await vpage.hover("#v");
+  const btn = vpage.locator("ydm-video-button button");
+  await btn.waitFor({ state: "visible", timeout: 5000 });
+  const before = received.length;
+  await btn.click();
+  await wait(() => received.length > before, "video download");
+  const vd = received[received.length - 1];
+  if (vd.type !== "download" || !vd.item.url.endsWith("/media/clip.mp4")) fail("video msg: " + JSON.stringify(vd));
+  if (vd.show_dialog !== true) fail("video download should show the dialog");
+  if (vd.item.title !== "Holiday Clip") fail("title: " + vd.item.title);
+
+  // 5. App down: the download goes back to the browser.
   app.close();
   fs.rmSync(sock, { force: true });
   await page.evaluate(() => {
