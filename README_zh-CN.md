@@ -13,6 +13,7 @@
 ![Apple Silicon 和 Intel](https://img.shields.io/badge/arch-Apple%20Silicon%20%7C%20Intel-lightgrey)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![状态：早期预览](https://img.shields.io/badge/status-early%20preview-orange)
+[![最新版本](https://img.shields.io/github/v/release/yukunliu110100001111/YDM?include_prereleases&label=release)](https://github.com/yukunliu110100001111/YDM/releases)
 
 [English](README.md) · **简体中文**
 
@@ -23,7 +24,7 @@
 </p>
 
 > [!WARNING]
-> **YDM 还是早期预览版（0.1.0）。** 下面列出的功能都已实现，并且在 CI 里的 Apple Silicon 和 Intel Mac 上有测试覆盖，但实际使用还很少。目前**没有签名和公证**，也还没有发布正式版本，所以安装要多几步（见[安装](#安装)）。欢迎提 Bug。
+> **YDM 还是早期预览版（0.1.0）。** 下面列出的功能都已实现，并且在 CI 里的 Apple Silicon 和 Intel Mac 上有测试覆盖，但实际使用还很少。发布的版本目前**没有签名和公证**，所以安装要多几步（见[安装](#安装)）。欢迎提 Bug。
 
 ## 为什么做 YDM
 
@@ -79,12 +80,9 @@ IDM 是 Windows 上最好用的下载工具之一，但它从来没有 Mac 版�
 
 ### 1. 获取应用
 
-目前还没有发布正式版本，可以二选一：
+从 [Releases 页面](https://github.com/yukunliu110100001111/YDM/releases)下载 `YDM_<版本>_universal.dmg`，Apple Silicon 和 Intel 都能用。打开 DMG，把 **YDM** 拖进"应用程序"。
 
-- **下载开发版。** 打开 [`main` 分支最近一次成功的 CI](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess)，下载其中的 **YDM-dmg**（需要登录 GitHub；CI 产物 90 天后过期）。这是同时支持 Apple Silicon 和 Intel 的通用版。
-- **自己编译。** 见[从源码构建](#从源码构建)。
-
-打开 DMG，把 **YDM** 拖进"应用程序"。
+在签名之前，发布的版本都标为 *Pre-release*（预发布）。也可以[自己编译](#从源码构建)，或者下载 `main` 分支的开发版：[最近一次成功的 CI](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess) 里的 **YDM-dmg**（需要登录 GitHub；CI 产物 90 天后过期）。
 
 ### 2. 第一次打开未签名的应用
 
@@ -99,20 +97,17 @@ YDM 还没有用 Apple 开发者证书签名和公证，所以 macOS 会拦住�
 xattr -dr com.apple.quarantine /Applications/YDM.app
 ```
 
-每个版本只需要做一次。只对从本仓库 CI 下载或自己编译的版本这样做。
+每个版本只需要做一次。只对从本仓库 Releases 页面或 CI 下载、或者自己编译的版本这样做。
 
 ### 3. 安装浏览器扩展（可选）
 
-扩展还没有上架浏览器商店，需要从仓库手动安装：
+扩展还没有上架浏览器商店，需要手动安装。每个 [Release](https://github.com/yukunliu110100001111/YDM/releases) 里都有扩展文件：
 
-```sh
-git clone https://github.com/yukunliu110100001111/YDM.git
-cd YDM && ./extension/build.sh        # 生成 extension/dist/{chrome,firefox,safari}
-```
+- **Chrome、Edge、Brave、Chromium、Vivaldi：** 把 `ydm-chrome-<版本>.zip` 解压到一个会一直保留的文件夹（浏览器从这里加载扩展）。打开 `chrome://extensions`（Edge 是 `edge://extensions`），打开 **开发者模式**，点 **加载已解压的扩展程序**，选这个文件夹。
+- **Firefox：** 打开 `about:debugging#/runtime/this-firefox`，点 **临时载入附加组件**，选 `ydm-firefox-<版本>.zip`。然后在 `about:addons` 里允许 YDM **在所有网站上运行**（否则拿不到 Cookie）。在 Mozilla 签名之前，临时附加组件会在 Firefox 退出后移除。
+- **Safari：** 解压 `YDM-for-Safari-<版本>.zip`，把 *YDM for Safari* 拖进"应用程序"并打开一次，再在 Safari 里允许未签名的扩展，见[浏览器扩展 → Safari](docs/browser-extension.md#safari)。
 
-- **Chrome、Edge、Brave、Chromium、Vivaldi：** 打开 `chrome://extensions`（Edge 是 `edge://extensions`），打开 **开发者模式**，点 **加载已解压的扩展程序**，选 `extension/dist/chrome`。
-- **Firefox：** 打开 `about:debugging#/runtime/this-firefox`，点 **临时载入附加组件**，选 `extension/dist/firefox/manifest.json`。然后在 `about:addons` 里允许 YDM **在所有网站上运行**（否则拿不到 Cookie）。在 Mozilla 签名之前，临时附加组件会在 Firefox 退出后移除。
-- **Safari：** 需要用 Xcode 构建单独的 *YDM for Safari* 应用，见[浏览器扩展 → Safari](docs/browser-extension.md#safari)。
+也可以从仓库自己构建扩展：`./extension/build.sh`（见 [docs/browser-extension.md](docs/browser-extension.md#install)）。
 
 运行一次 YDM，它会自动登记到所有已安装的浏览器。某个浏览器连不上 YDM 时，打开 **YDM → 设置 → 浏览器 → 修复浏览器集成**。详细说明见 [docs/browser-extension.md](docs/browser-extension.md)。
 
@@ -132,6 +127,8 @@ cd YDM && ./extension/build.sh        # 生成 extension/dist/{chrome,firefox,sa
 ## 命令行
 
 `ydm` 命令和桌面应用用的是同一个引擎，适合脚本、服务器和调试：
+
+每个 Release 里有 macOS 通用版二进制（`ydm-<版本>-macos-universal.tar.gz`），用法见 [CLI 参考](docs/cli.md#install)。也可以从仓库编译：
 
 ```sh
 cargo install --path cli          # 把 ydm 安装到 ~/.cargo/bin
@@ -195,7 +192,7 @@ flowchart LR
 ## 常见问题
 
 **安装未签名的应用安全吗？**
-签名只能证明是谁构建的，本身不代表代码安全。YDM 的代码全部公开，DMG 由 CI 公开构建；不想信任预编译版本可以自己编译。等有了 Developer ID 会发布签名并公证的版本。
+签名只能证明是谁构建的，本身不代表代码安全。YDM 的代码全部公开，发布文件由 GitHub Actions 公开构建（见[发布工作流](.github/workflows/release.yml)），每个 Release 都附带 SHA-256 校验值；不想信任预编译版本可以自己编译。等有了 Developer ID 会发布签名并公证的版本。
 
 **YDM 会收集数据吗？**
 不会。没有遥测、统计，也不需要账号。YDM 自己发起的网络请求只有检查更新（访问本仓库的 GitHub Releases），可以在设置里关掉。

@@ -4,7 +4,7 @@ The YDM extension hands downloads from your browser to YDM, together with the co
 
 Supported browsers: **Chrome, Edge, Brave, Chromium and Vivaldi** (Manifest V3), **Firefox 128+** and **Safari 16.4+**.
 
-> The extension isn't in the Chrome Web Store, Edge Add-ons, Firefox Add-ons or the App Store yet, so for now it's installed by hand from this repository. Store listings are planned.
+> The extension isn't in the Chrome Web Store, Edge Add-ons, Firefox Add-ons or the App Store yet, so for now it's installed by hand from a [release](https://github.com/yukunliu110100001111/YDM/releases) or from this repository. Store listings are planned.
 
 - [What it does](#what-it-does)
 - [Install](#install)
@@ -26,27 +26,31 @@ In Chrome, a download's real file name (from the `Content-Disposition` header) i
 
 ## Install
 
-First install and open YDM once (see the [README](../README.md#install)). Then build the extension from the repository. It's plain JavaScript, so building only copies files and needs nothing but `bash`:
+First install and open YDM once (see the [README](../README.md#install)). Then get the extension, either way works:
 
-```sh
-git clone https://github.com/yukunliu110100001111/YDM.git
-cd YDM
-./extension/build.sh          # → extension/dist/chrome, extension/dist/firefox, extension/dist/safari
-```
+- **From a release:** each [release](https://github.com/yukunliu110100001111/YDM/releases) has `ydm-chrome-<version>.zip` (Chrome, Edge, Brave, Chromium, Vivaldi), `ydm-firefox-<version>.zip` and `YDM-for-Safari-<version>.zip`. Use the files from the same release as your YDM.
+- **From the repository:** the extension is plain JavaScript, so building only copies files and needs nothing but `bash`:
+
+  ```sh
+  git clone https://github.com/yukunliu110100001111/YDM.git
+  cd YDM
+  ./extension/build.sh          # → extension/dist/chrome, extension/dist/firefox, extension/dist/safari
+  ```
 
 ### Chrome, Edge, Brave, Chromium, Vivaldi
 
-1. Open the extensions page: `chrome://extensions` (in Edge, `edge://extensions`).
-2. Turn on **Developer mode**.
-3. Click **Load unpacked** and choose the `extension/dist/chrome` folder.
-4. Pin YDM to the toolbar and click it. The popup should say **Connected to YDM**.
+1. Unzip `ydm-chrome-<version>.zip` into a folder you keep (or use `extension/dist/chrome` from your build).
+2. Open the extensions page: `chrome://extensions` (in Edge, `edge://extensions`).
+3. Turn on **Developer mode**.
+4. Click **Load unpacked** and choose that folder.
+5. Pin YDM to the toolbar and click it. The popup should say **Connected to YDM**.
 
-The extension always gets the same ID (`lpodeephbkfgjiopgblfpplemlimfoia`), which YDM registers as the only extension allowed to talk to it. Keep the `extension/dist/chrome` folder where it is: the browser loads the extension from there. To update, pull the repository, run `./extension/build.sh` again and click the reload button on the extensions page.
+The extension always gets the same ID (`lpodeephbkfgjiopgblfpplemlimfoia`), which YDM registers as the only extension allowed to talk to it. Keep the folder where it is: the browser loads the extension from there. To update, replace the folder's contents with the new release (or pull the repository and run `./extension/build.sh` again), then click the reload button on the extensions page.
 
 ### Firefox
 
 1. Open `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on…** and choose `extension/dist/firefox/manifest.json`.
+2. Click **Load Temporary Add-on…** and choose `ydm-firefox-<version>.zip` (or `extension/dist/firefox/manifest.json` from your build).
 3. Open `about:addons`, click YDM, open the **Permissions** tab and allow **Access your data for all websites**. Firefox doesn't grant this to Manifest V3 extensions by default, and without it YDM can't receive the site's cookies.
 
 Firefox removes temporary add-ons when it quits. A permanent install needs the extension to be signed by Mozilla, which will come with the add-ons listing. Firefox support has had less testing than Chrome so far.
@@ -59,7 +63,7 @@ Safari doesn't support the `downloads` API or the native messaging hosts that ot
 - It ships as a separate app, **YDM for Safari**, whose extension talks to YDM's socket directly.
 - The context menu and the video button work as in other browsers. Media detection depends on Safari's `webRequest` support.
 
-To build and install it you need macOS with the full Xcode:
+Each release has an unsigned *YDM for Safari* app in `YDM-for-Safari-<version>.zip`: unzip it, move it to Applications and open it once (the first time, the same way as [the unsigned YDM app](../README.md#2-open-the-unsigned-app-the-first-time)). To build it yourself you need macOS with the full Xcode:
 
 ```sh
 ./scripts/safari.sh           # builds "YDM for Safari.app" (unsigned unless TEAM_ID is set)
@@ -69,7 +73,7 @@ Then:
 
 1. In Safari, open **Settings → Advanced** and turn on **Show features for web developers**.
 2. Open **Settings → Developer** and tick **Allow unsigned extensions** (Safari 16: **Develop → Allow Unsigned Extensions**). Safari resets this setting every time it quits, so you have to tick it again after each restart until the extension is signed.
-3. Open `target/safari/build/Build/Products/Release/YDM for Safari.app` once.
+3. Open *YDM for Safari* once (your build is at `target/safari/build/Build/Products/Release/YDM for Safari.app`).
 4. In **Safari → Settings → Extensions**, turn on YDM and allow it on all websites.
 
 CI also builds an unsigned *YDM for Safari* app on every push to `main` (artifact **YDM-for-Safari**). More details are in [safari/README.md](../safari/README.md) (in Chinese).
@@ -122,7 +126,7 @@ Start with the toolbar popup. It tells you whether the extension can reach YDM.
 |----------------|-----------|
 | **YDM is not installed, or browser integration needs repair.** | Open YDM → **Settings → Browser** and click **Repair browser integration**. This rewrites the manifests, for example after you moved YDM.app to another folder. Then click **Reconnect**. |
 | **YDM is not running and could not be started.** | Open YDM yourself. If it still fails, check the newest log in `~/Library/Logs/YDM/`. |
-| **YDM and this extension are different versions.** | Update both: install the latest YDM and rebuild and reload the extension. |
+| **YDM and this extension are different versions.** | Update both: install the latest YDM and the extension from the same release (or rebuild it), then reload it. |
 
 The browser list in **Settings → Browser** shows the state for each browser (Ready, Not installed, Needs repair). You can check the same from a terminal:
 

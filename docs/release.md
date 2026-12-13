@@ -21,6 +21,40 @@ CI 的 `bundle` 任务每次都会构建通用版的未签名 DMG，在 Actions 
 可以在 Finder 里右键 → 打开。提示"已损坏"时用 `xattr -dr com.apple.quarantine /Applications/YDM.app`。
 用户看到的安装说明在 README 的"安装"一节。
 
+## 发布新版本（GitHub Release）
+
+版本号写在好几个文件里（`Cargo.toml`、`Cargo.lock`、`tauri.conf.json`、`app/package.json` 和
+`package-lock.json`、三个扩展 manifest），用脚本统一改：
+
+```sh
+./scripts/version.sh                # 显示当前版本
+./scripts/version.sh --check        # 检查所有文件一致
+./scripts/version.sh 0.2.0          # 全部改成 0.2.0（只能是 X.Y.Z，扩展 manifest 不接受 -beta 之类的后缀）
+```
+
+发布步骤：
+
+1. `./scripts/version.sh 0.2.0`；在根目录 `CHANGELOG.md` 把 `## [Unreleased]` 下的内容移到新的
+   `## [0.2.0] - 日期` 下面，更新文件末尾的链接；照常提 PR 合并进 `main`。
+2. 在 `main` 上打 tag 并推送：`git tag v0.2.0 && git push origin v0.2.0`（或在 GitHub 网页上新建
+   Release 时创建 tag）。
+3. `.github/workflows/release.yml` 被 tag 触发，大约 15 分钟后在 Releases 页面出现
+   `YDM 0.2.0 (preview)`，附带：
+   - `YDM_0.2.0_universal.dmg`：通用版 App（内含原生宿主）
+   - `ydm-0.2.0-macos-universal.tar.gz`：命令行 `ydm`（通用版）和 LICENSE
+   - `ydm-chrome-0.2.0.zip`、`ydm-firefox-0.2.0.zip`：浏览器扩展
+   - `YDM-for-Safari-0.2.0.zip`：未签名的 *YDM for Safari*
+   - `SHA256SUMS.txt`
+
+发布说明由 `./scripts/release-notes.sh 0.2.0` 生成：下载列表、未签名 App 的打开方法、扩展和命令行的
+安装方法，再接上 `CHANGELOG.md` 里这个版本的内容（没有这一节时工作流直接失败）。工作流会先检查 tag
+和各文件的版本号一致。
+
+目前工作流只构建**未签名**的版本，所以 Release 一律标为 Pre-release（预发布）。注意
+`releases/latest` 不包括预发布，自动更新（第 5 节）要等有了签名版、发布为正式 Release 后才能用。
+tag 对应的 Release 已经存在时（比如手动上传的签名版），工作流不会动它。要重新构建某个 tag 的文件：
+Actions → Release → Run workflow，填 tag，新文件会替换旧的。
+
 ## 2. 签名
 
 1. 在 Apple Developer 网站创建 **Developer ID Application** 证书，装进钥匙串。
@@ -79,7 +113,7 @@ export TAURI_SIGNING_PRIVATE_KEY_PASSWORD='…'
 ./scripts/bundle.sh --universal
 ```
 
-有私钥时会额外生成 `YDM.app.tar.gz` 和 `.sig`。在 GitHub 新建 Release（tag 如 `v0.2.0`，先把 `app/src-tauri/tauri.conf.json` 和 `Cargo.toml` 的版本号改成同一个），上传 DMG、`YDM.app.tar.gz`，以及按下面格式写的 `latest.json`：
+有私钥时会额外生成 `YDM.app.tar.gz` 和 `.sig`。在 GitHub 新建 Release（tag 如 `v0.2.0`，先用 `./scripts/version.sh 0.2.0` 改好版本号；签名版目前要在本机构建：先在网页上新建 Release（同时创建 tag，不要勾 Pre-release）再上传，发布工作流看到 Release 已存在就不会覆盖），上传 DMG、`YDM.app.tar.gz`，以及按下面格式写的 `latest.json`：
 
 ```json
 {

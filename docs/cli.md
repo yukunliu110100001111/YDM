@@ -4,7 +4,18 @@
 
 ## Install
 
-From a clone of the repository (needs [Rust](https://rustup.rs) 1.85+):
+On a Mac, download `ydm-<version>-macos-universal.tar.gz` from a [release](https://github.com/yukunliu110100001111/YDM/releases) (Apple Silicon and Intel):
+
+```sh
+tar -xzf ydm-*-macos-universal.tar.gz
+xattr -d com.apple.quarantine ydm 2>/dev/null   # if a browser downloaded the archive
+sudo mv ydm /usr/local/bin/
+ydm --version
+```
+
+The binary isn't signed yet; the `xattr` line keeps Gatekeeper from blocking it.
+
+Or build it from a clone of the repository (needs [Rust](https://rustup.rs) 1.85+; this also works on Linux):
 
 ```sh
 cargo install --path cli        # installs `ydm` into ~/.cargo/bin

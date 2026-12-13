@@ -13,6 +13,7 @@ Multi-connection downloads · resume after crashes, sleep and reboots · browser
 ![Apple Silicon and Intel](https://img.shields.io/badge/arch-Apple%20Silicon%20%7C%20Intel-lightgrey)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![Status: early preview](https://img.shields.io/badge/status-early%20preview-orange)
+[![Latest release](https://img.shields.io/github/v/release/yukunliu110100001111/YDM?include_prereleases&label=release)](https://github.com/yukunliu110100001111/YDM/releases)
 
 **English** · [简体中文](README_zh-CN.md)
 
@@ -23,7 +24,7 @@ Multi-connection downloads · resume after crashes, sleep and reboots · browser
 </p>
 
 > [!WARNING]
-> **YDM is an early preview (0.1.0).** Every feature below is implemented and covered by tests that run in CI on Apple Silicon and Intel Macs, but the app has had very little real-world use yet. There is **no signed or notarized build** and no published release so far, so installing it takes a few extra steps (see [Install](#install)). Bug reports are very welcome.
+> **YDM is an early preview (0.1.0).** Every feature below is implemented and covered by tests that run in CI on Apple Silicon and Intel Macs, but the app has had very little real-world use yet. Releases are **not signed or notarized** yet, so installing takes a few extra steps (see [Install](#install)). Bug reports are very welcome.
 
 ## Why YDM?
 
@@ -79,12 +80,9 @@ Requirements: macOS 13 Ventura or later, on Apple Silicon or Intel.
 
 ### 1. Get the app
 
-There is no published release yet. You can either:
+Download `YDM_<version>_universal.dmg` from the [Releases page](https://github.com/yukunliu110100001111/YDM/releases). It runs on Apple Silicon and Intel. Open the DMG and drag **YDM** to **Applications**.
 
-- **Download a development build.** Open the [latest successful CI run on `main`](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess) and download the **YDM-dmg** artifact (you need to be signed in to GitHub; artifacts expire after 90 days). It is a universal build for Apple Silicon and Intel.
-- **Build it yourself.** See [Build from source](#build-from-source).
-
-Open the DMG and drag **YDM** to **Applications**.
+Releases are marked *Pre-release* while they are unsigned. You can also [build YDM yourself](#build-from-source), or take a development build of the latest `main`: the **YDM-dmg** artifact of a [successful CI run](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess) (you need to be signed in to GitHub; artifacts expire after 90 days).
 
 ### 2. Open the unsigned app the first time
 
@@ -99,20 +97,17 @@ If macOS says the app "is damaged and can't be opened", that is Gatekeeper react
 xattr -dr com.apple.quarantine /Applications/YDM.app
 ```
 
-You only need to do this once per version. Only do it for a build you downloaded from this repository's CI or built yourself.
+You only need to do this once per version. Only do it for a build you downloaded from this repository's Releases page or CI, or built yourself.
 
 ### 3. Install the browser extension (optional)
 
-The extension is not in the browser stores yet, so it is installed manually from the repository:
+The extension is not in the browser stores yet, so it is installed by hand. Each [release](https://github.com/yukunliu110100001111/YDM/releases) has the extension files:
 
-```sh
-git clone https://github.com/yukunliu110100001111/YDM.git
-cd YDM && ./extension/build.sh        # creates extension/dist/{chrome,firefox,safari}
-```
+- **Chrome, Edge, Brave, Chromium, Vivaldi:** unzip `ydm-chrome-<version>.zip` into a folder you keep (the browser loads the extension from there). Open `chrome://extensions` (`edge://extensions` in Edge), turn on **Developer mode**, click **Load unpacked** and choose that folder.
+- **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on** and choose `ydm-firefox-<version>.zip`. Then, in `about:addons`, allow YDM to **run on all sites** (otherwise it cannot pass cookies). Temporary add-ons are removed when Firefox quits, until the extension is signed by Mozilla.
+- **Safari:** unzip `YDM-for-Safari-<version>.zip`, move *YDM for Safari* to Applications and open it once, then allow unsigned extensions in Safari. See [Browser extension → Safari](docs/browser-extension.md#safari).
 
-- **Chrome, Edge, Brave, Chromium, Vivaldi:** open `chrome://extensions` (`edge://extensions` in Edge), turn on **Developer mode**, click **Load unpacked** and choose `extension/dist/chrome`.
-- **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on** and choose `extension/dist/firefox/manifest.json`. Then, in `about:addons`, allow YDM to **run on all sites** (otherwise it cannot pass cookies). Temporary add-ons are removed when Firefox quits, until the extension is signed by Mozilla.
-- **Safari:** needs Xcode to build a separate *YDM for Safari* app. See [Browser extension → Safari](docs/browser-extension.md#safari).
+You can also build the extension from the repository with `./extension/build.sh` (see [docs/browser-extension.md](docs/browser-extension.md#install)).
 
 Start YDM once. It registers itself with every installed browser. If a browser cannot reach YDM, open **YDM → Settings → Browser → Repair browser integration**. All the details are in [docs/browser-extension.md](docs/browser-extension.md).
 
@@ -132,6 +127,8 @@ The [user guide](docs/user-guide.md) covers queues, schedules, video, batch down
 ## Command line
 
 The `ydm` command uses the same engine as the app. It is handy for scripts, servers and debugging.
+
+Each release has a universal macOS binary (`ydm-<version>-macos-universal.tar.gz`); see the [CLI reference](docs/cli.md#install). Or build it from a clone:
 
 ```sh
 cargo install --path cli          # installs `ydm` into ~/.cargo/bin
@@ -195,7 +192,7 @@ Read [docs/architecture.md](docs/architecture.md) for the details.
 ## FAQ
 
 **Is it safe to install an unsigned app?**
-Signing proves who built an app; it does not make the code safe by itself. YDM's code is all here, and CI builds the DMG from it in public. If you'd rather not trust a prebuilt binary, build it yourself. A signed and notarized release is planned once a Developer ID is set up.
+Signing proves who built an app; it does not make the code safe by itself. YDM's code is all here, and GitHub Actions builds the release files from it in public (see [the release workflow](.github/workflows/release.yml)); each release lists SHA-256 checksums. If you'd rather not trust a prebuilt binary, build it yourself. A signed and notarized release is planned once a Developer ID is set up.
 
 **Does YDM collect any data?**
 No. There is no telemetry, analytics or account. The only network requests YDM makes on its own are the optional update check against this repository's GitHub Releases, which you can turn off in Settings.
