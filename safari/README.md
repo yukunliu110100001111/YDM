@@ -16,8 +16,9 @@ Safari 扩展和 Chrome/Firefox 用同一份代码（`extension/`，清单 `mani
 ## 安装（开发版，未签名）
 
 1. `./scripts/safari.sh`
-2. Safari → 设置 → 高级 → 勾选"显示网页开发者功能"，然后 开发 → "允许未签名的扩展"
-   （每次重启 Safari 后要重新勾选）。
+2. Safari → 设置 → 高级 → 勾选"显示网页开发者功能"，然后 Safari → 设置 → 开发者 →
+   勾选"允许未签名的扩展"（Safari 16 是 开发 菜单 → "允许未签名的扩展"）。退出 Safari 后
+   这个选项会被重置，每次重启 Safari 都要重新勾选。
 3. 打开 `target/safari/build/Build/Products/Release/YDM for Safari.app` 一次，
    在 Safari → 设置 → 扩展 里启用 YDM，并允许它访问所有网站。
 

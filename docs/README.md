@@ -1,10 +1,24 @@
-# docs
+# YDM documentation
 
-项目文档。
+**For users**
 
-- `CHANGELOG.md`：更新日志
-- `advanced.md`：批量下载、代理、认证、校验、FTP、计划任务、剪贴板监视、站点抓取
-- `benchmarks.md`：性能基准（SPEC §8）
-- `browser-integration.md`：浏览器扩展与原生宿主的安装、功能和协议
-- `release.md`：打包 DMG、签名、公证、扩展上架
-- `video.md`：视频下载（HLS、DASH、ffmpeg、yt-dlp、DRM 政策）
+- [User guide](user-guide.md): everything in the app, with shortcuts and troubleshooting
+- [Browser extension](browser-extension.md): install, privacy and troubleshooting for Chrome, Edge, Brave, Firefox and Safari
+- [CLI reference](cli.md): the `ydm` command line tool
+
+**For contributors**
+
+- [Architecture](architecture.md): how the engine, app, extension and native host fit together
+- [Contributing](../CONTRIBUTING.md) and [security policy](../SECURITY.md)
+- [Changelog](../CHANGELOG.md)
+
+**In-depth notes (in Chinese, 中文)**
+
+- [`video.md`](video.md)：视频下载（HLS、DASH、ffmpeg、yt-dlp、DRM 政策）
+- [`advanced.md`](advanced.md)：批量下载、代理、认证、校验、FTP、计划任务、剪贴板监视、站点抓取
+- [`browser-integration.md`](browser-integration.md)：浏览器扩展与原生宿主的协议和测试
+- [`release.md`](release.md)：打包 DMG、签名、公证、自动更新、扩展上架
+- [`benchmarks.md`](benchmarks.md)：性能基准（与 aria2c 对比）
+- [`CHANGELOG.md`](CHANGELOG.md)：开发日志（每次提交一条）
+
+Screenshots used by the READMEs and the user guide are in [`images/`](images). They are rendered from the app's real interface with sample data.

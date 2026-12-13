@@ -1,0 +1,148 @@
+# Browser extension
+
+The YDM extension hands downloads from your browser to YDM, together with the cookies, referrer and user agent the site expects, so that YDM can download them with multiple connections. It also finds video on web pages.
+
+Supported browsers: **Chrome, Edge, Brave, Chromium and Vivaldi** (Manifest V3), **Firefox 128+** and **Safari 16.4+**.
+
+> The extension isn't in the Chrome Web Store, Edge Add-ons, Firefox Add-ons or the App Store yet, so for now it's installed by hand from this repository. Store listings are planned.
+
+- [What it does](#what-it-does)
+- [Install](#install)
+- [How the extension reaches YDM](#how-the-extension-reaches-ydm)
+- [Privacy and permissions](#privacy-and-permissions)
+- [Troubleshooting](#troubleshooting)
+- [Uninstall](#uninstall)
+
+## What it does
+
+- **Takes over downloads.** When the browser starts a download that matches your rules (**YDM → Settings → Browser**: file extensions, minimum size, sites to skip or to capture only), the extension cancels the browser's download and sends it to YDM. YDM shows its New Download dialog, or starts right away if you turned the dialog off.
+- **Option-click to skip.** Hold **Option** while clicking a link to let the browser download it itself.
+- **Falls back safely.** If YDM can't be reached, the download goes back to the browser, and the extension stops trying to capture for 60 seconds.
+- **Context menu.** Right-click a link for **Download link with YDM**, a video or audio element for **Download this media with YDM**, or a page for **Download all links on the page with YDM…**, which opens a list where you can filter by type and tick the links you want.
+- **Video.** The extension notices video and audio responses, `.m3u8` (HLS) and `.mpd` (DASH) on the page. A **Download this video with YDM** button appears when you hover over a video player, and the toolbar icon shows how many media items it found.
+- **Toolbar popup.** Shows whether YDM is connected (and its version), a switch to turn capturing on or off, the media found on the current page, and a **Reconnect** button. A red **!** on the icon means YDM and the extension are different versions; update both.
+
+In Chrome, a download's real file name (from the `Content-Disposition` header) isn't known at the moment the download is created. The extension decides first by the address and type, then checks again once the name is known. A download whose address has no extension may therefore start in the browser for a moment before YDM takes it over.
+
+## Install
+
+First install and open YDM once (see the [README](../README.md#install)). Then build the extension from the repository. It's plain JavaScript, so building only copies files and needs nothing but `bash`:
+
+```sh
+git clone https://github.com/yukunliu110100001111/YDM.git
+cd YDM
+./extension/build.sh          # → extension/dist/chrome, extension/dist/firefox, extension/dist/safari
+```
+
+### Chrome, Edge, Brave, Chromium, Vivaldi
+
+1. Open the extensions page: `chrome://extensions` (in Edge, `edge://extensions`).
+2. Turn on **Developer mode**.
+3. Click **Load unpacked** and choose the `extension/dist/chrome` folder.
+4. Pin YDM to the toolbar and click it. The popup should say **Connected to YDM**.
+
+The extension always gets the same ID (`lpodeephbkfgjiopgblfpplemlimfoia`), which YDM registers as the only extension allowed to talk to it. Keep the `extension/dist/chrome` folder where it is: the browser loads the extension from there. To update, pull the repository, run `./extension/build.sh` again and click the reload button on the extensions page.
+
+### Firefox
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and choose `extension/dist/firefox/manifest.json`.
+3. Open `about:addons`, click YDM, open the **Permissions** tab and allow **Access your data for all websites**. Firefox doesn't grant this to Manifest V3 extensions by default, and without it YDM can't receive the site's cookies.
+
+Firefox removes temporary add-ons when it quits. A permanent install needs the extension to be signed by Mozilla, which will come with the add-ons listing. Firefox support has had less testing than Chrome so far.
+
+### Safari
+
+Safari doesn't support the `downloads` API or the native messaging hosts that other browsers use, so the Safari version works a little differently:
+
+- Instead of taking over the browser's downloads, it takes over clicks on links to files that match your extension rules (the minimum-size rule can't be applied). Option-click still lets Safari download.
+- It ships as a separate app, **YDM for Safari**, whose extension talks to YDM's socket directly.
+- The context menu and the video button work as in other browsers. Media detection depends on Safari's `webRequest` support.
+
+To build and install it you need macOS with the full Xcode:
+
+```sh
+./scripts/safari.sh           # builds "YDM for Safari.app" (unsigned unless TEAM_ID is set)
+```
+
+Then:
+
+1. In Safari, open **Settings → Advanced** and turn on **Show features for web developers**.
+2. Open **Settings → Developer** and tick **Allow unsigned extensions** (Safari 16: **Develop → Allow Unsigned Extensions**). Safari resets this setting every time it quits, so you have to tick it again after each restart until the extension is signed.
+3. Open `target/safari/build/Build/Products/Release/YDM for Safari.app` once.
+4. In **Safari → Settings → Extensions**, turn on YDM and allow it on all websites.
+
+CI also builds an unsigned *YDM for Safari* app on every push to `main` (artifact **YDM-for-Safari**). More details are in [safari/README.md](../safari/README.md) (in Chinese).
+
+## How the extension reaches YDM
+
+```text
+Chrome / Edge / Firefox extension
+    │  native messaging (length-prefixed JSON over stdin/stdout)
+    ▼
+ydm-native-host  (inside YDM.app/Contents/MacOS/)
+    │  Unix socket ~/Library/Application Support/YDM/ydm.sock (one JSON message per line)
+    ▼
+YDM
+```
+
+Every time YDM starts, it writes a small *native messaging host manifest* into each installed browser's `NativeMessagingHosts` folder, for example:
+
+- Chrome: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/app.ydm.host.json`
+- Firefox: `~/Library/Application Support/Mozilla/NativeMessagingHosts/app.ydm.host.json`
+- Edge, Brave, Chromium and Vivaldi: the same file under their own folders in `~/Library/Application Support/`
+
+The manifest tells the browser where `ydm-native-host` is and which extension may use it. When the extension sends a download, the browser starts `ydm-native-host`, which forwards the message over YDM's local socket. If YDM isn't running, the host starts it in the background and waits for it (up to 15 seconds).
+
+Messages carry a protocol version. If YDM and the extension don't speak the same version, the popup tells you to update both. The protocol is documented in [browser-integration.md](browser-integration.md) (in Chinese).
+
+## Privacy and permissions
+
+Everything stays on your Mac. The extension talks only to YDM through the browser's native messaging (or, in Safari, through YDM's local socket, which only your user account can open). It has no analytics and sends nothing to any server.
+
+For each captured download, the extension sends YDM the address, file name, size and type if known, the page address and referrer, the browser's user agent, and **the cookies the browser has for that download address**. YDM needs the cookies to download files that require you to be logged in, and it keeps them with the download.
+
+Why the extension asks for each permission:
+
+| Permission | Used for |
+|------------|----------|
+| `downloads` | Notice new downloads, cancel the ones YDM takes over, and give them back if YDM isn't available. |
+| `cookies` | Read the cookies for a download's address so YDM can download it as you. |
+| `nativeMessaging` | Talk to `ydm-native-host`. |
+| `contextMenus` | The right-click menu items. |
+| `webRequest` | Watch response headers (read only) to find video and audio streams. |
+| `tabs`, `storage` | Know which page media belongs to, and remember the on/off switch. |
+| All sites | Cookies, media detection and the video button work on any site. |
+
+## Troubleshooting
+
+Start with the toolbar popup. It tells you whether the extension can reach YDM.
+
+| The popup says | What to do |
+|----------------|-----------|
+| **YDM is not installed, or browser integration needs repair.** | Open YDM → **Settings → Browser** and click **Repair browser integration**. This rewrites the manifests, for example after you moved YDM.app to another folder. Then click **Reconnect**. |
+| **YDM is not running and could not be started.** | Open YDM yourself. If it still fails, check the newest log in `~/Library/Logs/YDM/`. |
+| **YDM and this extension are different versions.** | Update both: install the latest YDM and rebuild and reload the extension. |
+
+The browser list in **Settings → Browser** shows the state for each browser (Ready, Not installed, Needs repair). You can check the same from a terminal:
+
+```sh
+/Applications/YDM.app/Contents/MacOS/ydm-native-host --check
+```
+
+Other common problems:
+
+- **Downloads still go to the browser.** Check that capturing is on in the popup and in **Settings → Browser**, that the file's extension is in the capture list and above the minimum size, and that the site isn't in the "never capture" list. Downloads started with Option-click are never captured.
+- **Logged-in downloads fail in Firefox.** Allow YDM to access all websites in `about:addons` (see [Firefox](#firefox)).
+- **The extension's ID changed.** This happens if you load a copy whose `manifest.json` lost its `key`. The browser then won't let the extension talk to YDM, because the host manifest only allows the official ID. Load the folder built by `./extension/build.sh`.
+
+## Uninstall
+
+1. Remove the extension from the browser's extensions page.
+2. Remove YDM's host manifests from every browser:
+
+   ```sh
+   /Applications/YDM.app/Contents/MacOS/ydm-native-host --uninstall
+   ```
+
+   Quit YDM first and run this before you move YDM.app to the Trash: YDM writes the manifests again every time it starts.

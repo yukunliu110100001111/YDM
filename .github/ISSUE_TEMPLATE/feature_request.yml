@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest an idea or improvement for YDM.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion! Please search [existing issues](https://github.com/yukunliu110100001111/YDM/issues) first.
+        YDM won't add DRM circumvention, paywall or access-control bypass, telemetry, or BitTorrent (see [CONTRIBUTING.md](https://github.com/yukunliu110100001111/YDM/blob/main/CONTRIBUTING.md#out-of-scope)).
+        You can write in English or Chinese (中文也可以).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe what you're trying to do and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to happen?
+      description: How should it work? If another download manager (IDM, FDM, Motrix, Downie…) does this well, tell us how.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Anything you tried or considered instead.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to work on this myself.

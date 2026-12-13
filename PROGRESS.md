@@ -1,8 +1,30 @@
 # PROGRESS
 
-当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。2026-12-12 审查后修了 4 个 P0 问题（见下）。前端框架 React（用户已确认）。
+当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。2026-12-12 审查后修了 4 个 P0 问题（见下）；2026-12-13 补齐了 README 和开源项目文档（MIT 许可）。前端框架 React（用户已确认）。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## 项目文档与开源准备（2026-12-13）
+
+### 做了什么
+- 英文 `README.md` + 中文 `README_zh-CN.md`；`docs/` 新增用户指南、CLI 参考、浏览器扩展、架构四篇（英文），截图在 `docs/images/`。
+- MIT 许可证（用户选定）：`LICENSE`、`Cargo.toml` `license = "MIT"`。
+- `CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、根目录 `CHANGELOG.md`、`.github/ISSUE_TEMPLATE/`、`.github/pull_request_template.md`。
+
+### 演示
+```sh
+cargo run -p testserver -- --port 8080 &
+cargo run -p ydm-cli -- download 'http://127.0.0.1:8080/file?size=64M&rate=1M&name=demo.bin' -n 8 -d /tmp   # docs/cli.md 的例子
+```
+在 GitHub 上打开仓库首页即可看到 README、徽章和截图。
+
+### 没做什么
+- 没有正式 Release：安装说明指向 CI 产物（YDM-dmg）或自己编译；签名、公证、商店上架仍需要用户的账号。
+- 原有中文技术文档（video、advanced、browser-integration、release、benchmarks）没有翻译成英文。
+- 仓库的"私密漏洞报告"开关需要用户在 GitHub 设置里打开，`SECURITY.md` 才能按写的方式收报告。
+
+### 已知问题
+- 截图是在 Linux Chromium 里用假数据渲染的，红绿灯和毛玻璃是模拟的。
 
 ## 审查后修复 P0（2026-12-12）
 
