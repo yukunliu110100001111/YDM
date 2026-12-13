@@ -1,0 +1,230 @@
+<div align="center">
+
+<img src="app/src-tauri/icons/128x128@2x.png" width="128" height="128" alt="YDM 图标">
+
+# YDM
+
+**macOS 上的多线程下载管理器，体验对标 Internet Download Manager（IDM）。**
+
+多连接加速 · 崩溃、睡眠、重启后续传 · 浏览器接管 · HLS/DASH 视频 · 队列与计划任务
+
+[![CI](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml/badge.svg)](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-blue)
+![Apple Silicon 和 Intel](https://img.shields.io/badge/arch-Apple%20Silicon%20%7C%20Intel-lightgrey)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![状态：早期预览](https://img.shields.io/badge/status-early%20preview-orange)
+
+[English](README.md) · **简体中文**
+
+</div>
+
+<p align="center">
+  <img src="docs/images/main-window-zh.png" alt="YDM 主窗口：左边是分类和队列，中间是下载列表，下方是每个连接的分段进度" width="860">
+</p>
+
+> [!WARNING]
+> **YDM 还是早期预览版（0.1.0）。** 下面列出的功能都已实现，并且在 CI 里的 Apple Silicon 和 Intel Mac 上有测试覆盖，但实际使用还很少。目前**没有签名和公证**，也还没有发布正式版本，所以安装要多几步（见[安装](#安装)）。欢迎提 Bug。
+
+## 为什么做 YDM
+
+IDM 是 Windows 上最好用的下载工具之一，但它从来没有 Mac 版。YDM 想把同样的体验带到 macOS：
+
+- **服务器限速时下得更快。** 一个文件开多个连接，并在下载过程中动态切分剩余部分，效果和 IDM、`aria2c -x16` 相当。服务器单连接限速 1 MB/s 时，8 个连接能跑到约 8 MB/s（见[基准测试](docs/benchmarks.md)）。
+- **进度不会丢。** 每秒保存一次进度，崩溃、强制退出、睡眠、切换网络、重启之后都能接着下；链接过期时可以换一个新链接继续，已下载的部分保留。
+- **和浏览器配合。** Chrome、Edge、Brave、Firefox、Safari 的 YDM 扩展会把下载交给 YDM，同时带上网站需要的 Cookie 和请求头。
+- **原生的 Mac 体验。** Rust 引擎加小巧的 Tauri 应用（不是 Electron），一体化工具栏、毛玻璃侧边栏、深色模式、菜单栏和系统通知。
+
+## 功能
+
+**下载引擎**
+- 每个文件 1 到 32 个连接（默认 8 个），直接写进一个预分配的文件，下载完不需要拼接碎片。
+- 动态分段：先下完的连接会接手剩余最多的那一段的一半；自动发现慢连接并重连。
+- 每个服务器的连接数上限，遇到 `429`/`503` 自动降速退避；超时、连接重置、`5xx` 按指数退避重试。
+- 续传前用 `If-Range`（ETag 或 Last-Modified）确认服务器上的文件没变。
+- 全局和单个任务限速，下载过程中随时调整。
+- 代理（跟随系统、HTTP、HTTPS、SOCKS5）、HTTP Basic/Digest 登录、FTP、下载后 MD5/SHA-256 校验。
+- 下载完成的文件和 Safari 下载的一样带上 macOS 隔离标记和来源地址，Gatekeeper 照常检查。
+
+**视频**
+- HLS（`.m3u8`）和 DASH（`.mpd`）：选择清晰度和音轨，分片并发下载，支持标准 AES-128 解密，按分片续传，最后用 ffmpeg 无损合并。
+- 可选集成 [yt-dlp](https://github.com/yt-dlp/yt-dlp)：让 yt-dlp 解析视频网站的真实地址，再由 YDM 自己下载。
+- 网页视频上浮出"下载此视频"按钮。**不支持也不会支持** DRM 保护的视频（Widevine、FairPlay、PlayReady），见 [docs/video.md](docs/video.md)。
+
+**任务管理**
+- 按文件类型自动分类，每类可设默认文件夹（规则可改）；可建多个队列，队列内拖动排序。
+- 计划任务：按时间和星期开始/停止队列，完成后可睡眠、关机或退出。
+- 批量下载模板，比如 `https://example.com/img[001-120].jpg`。
+- 站点抓取（抓出网页上所有 `zip`、`pdf` 等文件）、剪贴板监视（可选）、重复下载提示。
+
+**浏览器集成**
+- 按扩展名、文件大小和网站黑白名单接管下载；按住 **Option** 点击则交给浏览器自己下载。
+- 右键菜单："用 YDM 下载此链接"、"用 YDM 下载此媒体"、"用 YDM 下载页面上的所有链接…"（弹出勾选列表）。
+- 工具栏弹窗列出当前页面嗅探到的媒体。
+
+**桌面应用**
+- 中文和英文界面，浅色和深色模式，菜单栏显示总速度并可一键全部暂停，系统通知，常用操作都有快捷键。
+- 每个连接一种颜色的分段进度条，可以看到分段实时切分。
+
+<p align="center">
+  <img src="docs/images/new-download-zh.png" alt="新建下载对话框：文件大小、是否支持续传、分类、连接数和队列" width="420">
+  &nbsp;
+  <img src="docs/images/main-window-dark.png" alt="深色模式下的 YDM" width="420">
+</p>
+
+<sub>截图由应用的真实界面加示例数据渲染，窗口外框是模拟的，在 Mac 上的实际效果可能略有不同。</sub>
+
+## 安装
+
+系统要求：macOS 13 Ventura 或更新版本，Apple Silicon 或 Intel。
+
+### 1. 获取应用
+
+目前还没有发布正式版本，可以二选一：
+
+- **下载开发版。** 打开 [`main` 分支最近一次成功的 CI](https://github.com/yukunliu110100001111/YDM/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess)，下载其中的 **YDM-dmg**（需要登录 GitHub；CI 产物 90 天后过期）。这是同时支持 Apple Silicon 和 Intel 的通用版。
+- **自己编译。** 见[从源码构建](#从源码构建)。
+
+打开 DMG，把 **YDM** 拖进"应用程序"。
+
+### 2. 第一次打开未签名的应用
+
+YDM 还没有用 Apple 开发者证书签名和公证，所以 macOS 会拦住第一次启动：
+
+- **macOS 15 Sequoia 及以后：** 先打开一次 YDM，关掉提示。然后打开 **系统设置 → 隐私与安全性**，往下找到关于 YDM 的提示，点 **仍要打开**，再输入密码确认。
+- **macOS 13、14：** 在"应用程序"里按住 Control 点击（或右键）YDM，选 **打开**，在弹窗里再点 **打开**。
+
+如果提示"已损坏，无法打开"，这是 Gatekeeper 对下载来的未签名应用的反应。去掉隔离标记后再打开：
+
+```sh
+xattr -dr com.apple.quarantine /Applications/YDM.app
+```
+
+每个版本只需要做一次。只对从本仓库 CI 下载或自己编译的版本这样做。
+
+### 3. 安装浏览器扩展（可选）
+
+扩展还没有上架浏览器商店，需要从仓库手动安装：
+
+```sh
+git clone https://github.com/yukunliu110100001111/YDM.git
+cd YDM && ./extension/build.sh        # 生成 extension/dist/{chrome,firefox,safari}
+```
+
+- **Chrome、Edge、Brave、Chromium、Vivaldi：** 打开 `chrome://extensions`（Edge 是 `edge://extensions`），打开 **开发者模式**，点 **加载已解压的扩展程序**，选 `extension/dist/chrome`。
+- **Firefox：** 打开 `about:debugging#/runtime/this-firefox`，点 **临时载入附加组件**，选 `extension/dist/firefox/manifest.json`。然后在 `about:addons` 里允许 YDM **在所有网站上运行**（否则拿不到 Cookie）。在 Mozilla 签名之前，临时附加组件会在 Firefox 退出后移除。
+- **Safari：** 需要用 Xcode 构建单独的 *YDM for Safari* 应用，见[浏览器扩展 → Safari](docs/browser-extension.md#safari)。
+
+运行一次 YDM，它会自动登记到所有已安装的浏览器。某个浏览器连不上 YDM 时，打开 **YDM → 设置 → 浏览器 → 修复浏览器集成**。详细说明见 [docs/browser-extension.md](docs/browser-extension.md)。
+
+### 可选工具
+
+- **ffmpeg**：保存 HLS/DASH 视频需要，`brew install ffmpeg`
+- **yt-dlp**：下载视频网站，`brew install yt-dlp`，然后在 **设置 → 视频** 里打开
+
+## 快速上手
+
+1. 按 **⌘N**（或工具栏的 **+**），粘贴链接，点 **下载**。也可以把链接拖进窗口，或者复制链接后在列表里按 **⌘V**。
+2. 选中一个任务，下方会显示每个连接的进度。**空格** 暂停/继续，**回车** 打开已完成的文件，**⌘R** 在 Finder 中显示。
+3. 装好扩展后照常点击下载链接，YDM 会弹出"新建下载"对话框，代替浏览器自己的下载。
+
+队列、计划任务、视频、批量下载、设置和快捷键见[用户指南](docs/user-guide.md)（英文）。
+
+## 命令行
+
+`ydm` 命令和桌面应用用的是同一个引擎，适合脚本、服务器和调试：
+
+```sh
+cargo install --path cli          # 把 ydm 安装到 ~/.cargo/bin
+
+ydm download 'https://example.com/big.iso' -n 16 -d ~/Downloads   # Ctrl-C 暂停，再运行一次即续传
+ydm probe 'https://example.com/big.iso'                            # 查看大小、是否支持续传、文件名
+ydm video 'https://example.com/master.m3u8' --list                 # 列出清晰度，再用 -q <id> 下载
+ydm expand 'https://example.com/img[001-120].jpg'                  # 展开批量模板
+ydm grab 'https://example.com/downloads/' -e zip,pdf --depth 1     # 抓取网页上的文件
+```
+
+所有命令（包括持久化任务和队列 `ydm task …`）见 [CLI 参考](docs/cli.md)（英文）。
+
+## 从源码构建
+
+需要：
+
+- macOS 13+ 和 Xcode 命令行工具（`xcode-select --install`）；构建 Safari 扩展需要完整的 Xcode。
+- [Rust](https://rustup.rs) 1.85 或更新
+- [Node.js](https://nodejs.org) 22（构建界面）
+
+```sh
+git clone https://github.com/yukunliu110100001111/YDM.git
+cd YDM
+
+./scripts/check.sh            # 格式检查、clippy 和全部 Rust 测试（和 CI 一样）
+./scripts/frontend.sh         # 安装依赖、测试 React 界面并构建到 app/dist
+cd app && npx tauri dev       # 以开发模式运行应用
+
+./scripts/bundle.sh           # 构建本机架构的 YDM.app 和 DMG（--universal 生成通用版）
+```
+
+引擎、CLI、原生宿主和测试服务器在 Linux 上也能编译运行（见 [CONTRIBUTING.md](CONTRIBUTING.md)），桌面应用只面向 macOS。签名、公证和发布更新见 [docs/release.md](docs/release.md)。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    ext["浏览器扩展<br/>(Chrome、Edge、Firefox)"] -- 原生消息 --> host["ydm-native-host"]
+    safari["YDM for Safari"] -- Unix socket --> app
+    host -- Unix socket --> app["YDM.app<br/>(Tauri 2 + React)"]
+    cli["ydm 命令行"] --> engine
+    app --> engine["engine (Rust)<br/>下载、任务、视频"]
+    engine --> db[("SQLite")]
+    engine --> disk["磁盘上的文件"]
+    engine -. 合并 .-> ffmpeg["ffmpeg / yt-dlp"]
+```
+
+| 目录 | 内容 |
+|------|------|
+| [`engine/`](engine) | 下载引擎（`ydm-engine`）：探测、多段下载、续传、任务和队列、视频、代理、FTP 等，不含任何界面代码 |
+| [`cli/`](cli) | 命令行工具 `ydm` |
+| [`app/`](app) | 桌面应用：`app/src-tauri` 是 Tauri 2 后端，`app/src` 是 React + TypeScript 界面 |
+| [`native-host/`](native-host) | 浏览器启动的小程序，把扩展的消息转给 YDM |
+| [`extension/`](extension) | Manifest V3 浏览器扩展（Chrome、Firefox、Safari） |
+| [`safari/`](safari) | Safari 扩展的 Swift 转发代码 |
+| [`testserver/`](testserver) | 本地 HTTP/FTP/SOCKS5 测试服务器，模拟限速、断线、链接过期等情况 |
+
+详见 [docs/architecture.md](docs/architecture.md)（英文）。
+
+## 常见问题
+
+**安装未签名的应用安全吗？**
+签名只能证明是谁构建的，本身不代表代码安全。YDM 的代码全部公开，DMG 由 CI 公开构建；不想信任预编译版本可以自己编译。等有了 Developer ID 会发布签名并公证的版本。
+
+**YDM 会收集数据吗？**
+不会。没有遥测、统计，也不需要账号。YDM 自己发起的网络请求只有检查更新（访问本仓库的 GitHub Releases），可以在设置里关掉。
+
+**和 Motrix、Free Download Manager、Downie 有什么不同？**
+它们都是好工具。Motrix 是基于 aria2 的跨平台 Electron 应用，Free Download Manager 是跨平台下载器并支持 BT，Downie 是专注视频网站的付费 Mac 应用。YDM 想做的是 Mac 上的 IDM：原生风格的应用，自己的 Rust 引擎（动态分段），带 Cookie 的浏览器接管，过期链接刷新，队列和计划任务。YDM 不支持 BitTorrent。
+
+**能下载有 DRM 的流媒体吗？**
+不能，以后也不会。检测到 DRM 会直接拒绝，也不会绕过付费墙或网站的访问控制。
+
+**数据和日志在哪里？**
+任务和设置在 `~/Library/Application Support/YDM/`，日志在 `~/Library/Logs/YDM/`。需要登录的网站的密码存在 macOS 钥匙串里。
+
+**支持 Windows 或 Linux 吗？**
+引擎和 `ydm` 命令行在 Linux 上也能用；桌面应用和浏览器集成只支持 macOS，不支持 Windows。
+
+## 文档
+
+- [用户指南](docs/user-guide.md)（英文）：应用里的所有功能
+- [浏览器扩展](docs/browser-extension.md)（英文）：安装和排错
+- [CLI 参考](docs/cli.md)（英文）
+- [架构](docs/architecture.md)（英文）
+- [参与贡献](CONTRIBUTING.md) · [安全](SECURITY.md) · [更新日志](CHANGELOG.md)
+- 中文深入文档：[视频](docs/video.md)、[高级功能](docs/advanced.md)、[浏览器协议](docs/browser-integration.md)、[发布流程](docs/release.md)、[性能基准](docs/benchmarks.md)、[开发日志](docs/CHANGELOG.md)
+
+## 参与贡献
+
+欢迎提 Issue 和 Pull Request，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)：里面有项目结构、CI 跑的检查和几条约定（比如每个引擎功能都要有跑在本地测试服务器上的集成测试）。
+
+## 许可证
+
+YDM 以 [MIT 许可证](LICENSE)发布。

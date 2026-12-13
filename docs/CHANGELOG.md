@@ -2,6 +2,15 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-13 · 项目文档：README、用户文档、开源许可和社区文件
+
+- 新增英文 `README.md` 和中文 `README_zh-CN.md`：功能、截图、安装（未签名 App 的打开方法、手动安装浏览器扩展）、快速上手、命令行、从源码构建、架构图、常见问题。明确写出目前是早期预览版、没有签名和正式发布。
+- 新增 `docs/user-guide.md`（用户指南）、`docs/cli.md`（命令行参考，示例已在 testserver 上跑过）、`docs/browser-extension.md`（扩展安装、隐私和权限、排错、卸载）、`docs/architecture.md`（架构）；`docs/README.md` 改为文档索引。新文档是英文，原有中文文档保留。
+- 截图放进 `docs/images/`（真实界面 + 示例数据渲染，窗口外框是模拟的）。
+- 许可证：用户选择 MIT。新增 `LICENSE`，`Cargo.toml` 的 `license` 从 `UNLICENSED` 改为 `MIT`。
+- 新增 `CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、根目录 `CHANGELOG.md`（面向用户的版本更新记录，本文件继续做开发日志）、Issue 表单（Bug、功能建议）和 PR 模板。
+- 更新 `docs/release.md` 和 `safari/README.md`：macOS 15 起右键 → 打开不能再绕过 Gatekeeper，要到"隐私与安全性"里点"仍要打开"；Safari 17 起"允许未签名的扩展"在 设置 → 开发者 里，退出 Safari 后会重置。
+
 ## 2026-12-12 · 合并 main（macOS 原生界面）
 
 - 解决和界面打磨的冲突："重新下载"按钮接入新的详情面板；两边新增的任务管理器测试都保留。

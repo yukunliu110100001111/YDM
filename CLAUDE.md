@@ -14,7 +14,7 @@
 | `testserver/` | 本地 HTTP 测试服务器（lib + bin），集成测试用 |
 | `app/` | Tauri 2 应用：`app/src`（React 前端）、`app/src-tauri`（crate `ydm-app`） |
 | `extension/` | MV3 浏览器扩展（Phase 4） |
-| `docs/` | 文档、基准结果 |
+| `docs/` | 文档（用户指南、CLI、扩展、架构为英文；其余中文）、基准结果、截图 `docs/images/` |
 | `scripts/` | 格式化 / lint / 测试脚本 |
 
 ## 命令
@@ -74,7 +74,7 @@ CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `
 - 测试失败就修代码，不删测试、不改断言。
 - 日志用 `tracing`。
 - 每个阶段结束：测试全过、clippy 无警告、给出演示命令、更新 PROGRESS.md、git commit。
-- 每次提交都在 `docs/CHANGELOG.md` 顶部记一笔（用户要求）。用户已允许连续推进各阶段，只在需要抉择时停下问。
+- 每次提交都在 `docs/CHANGELOG.md` 顶部记一笔（用户要求）；用户能感知的变化另在根目录 `CHANGELOG.md` 的 Unreleased 下用英文记一条，并同步更新用户文档（`README.md`/`README_zh-CN.md`、`docs/user-guide.md`、`docs/cli.md`、`docs/browser-extension.md`）。用户已允许连续推进各阶段，只在需要抉择时停下问。
 - 下载必须用 HTTP/1.1（`http1_only`），保证一段一条连接。
 
 ## 引擎结构速览

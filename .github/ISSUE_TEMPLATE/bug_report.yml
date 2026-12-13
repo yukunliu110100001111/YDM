@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in YDM doesn't work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem! Please search [existing issues](https://github.com/yukunliu110100001111/YDM/issues) first.
+        **Security problems:** please don't report them here. See [SECURITY.md](https://github.com/yukunliu110100001111/YDM/blob/main/SECURITY.md).
+        You can write in English or Chinese (中文也可以).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Downloading (speed, resume, errors)
+        - Video (HLS, DASH, yt-dlp, ffmpeg)
+        - Browser extension
+        - Desktop app interface
+        - Installing or opening the app
+        - Command line (ydm)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead? Include the exact error message if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If the problem happens with a specific download, a public URL that shows it helps a lot (don't post private links or cookies).
+      placeholder: |
+        1. Open YDM
+        2. Add https://example.com/file.zip with 8 connections
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: YDM version or commit
+      description: Select YDM in Finder and choose File → Get Info to see the version. For a CI build or a build from source, also give the commit (`git rev-parse --short HEAD`).
+      placeholder: 0.1.0 / CI build from abc1234
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: macOS 15.2, Apple Silicon (M2)
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version (if the extension is involved)
+      placeholder: Chrome 131
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from the newest file in `~/Library/Logs/YDM/`. Please remove private URLs, cookies and passwords first.
+      render: text

@@ -16,8 +16,10 @@ Apple 开发者账号的操作由项目所有者自己完成，本文只列步�
 里的 `externalBin`），YDM 启动时把这个路径写进各浏览器的宿主清单。
 
 CI 的 `bundle` 任务每次都会构建通用版的未签名 DMG，在 Actions 页面的 Artifacts 里下载
-（`YDM-dmg`）。未签名的 App 第一次打开要在 Finder 里右键 → 打开，或在
-系统设置 → 隐私与安全性 里点"仍要打开"。
+（`YDM-dmg`）。未签名的 App 第一次打开会被拦住：macOS 15 及以后要先打开一次，再到
+系统设置 → 隐私与安全性 里点"仍要打开"（Sequoia 起右键 → 打开不再能绕过）；macOS 13、14
+可以在 Finder 里右键 → 打开。提示"已损坏"时用 `xattr -dr com.apple.quarantine /Applications/YDM.app`。
+用户看到的安装说明在 README 的"安装"一节。
 
 ## 2. 签名
 
