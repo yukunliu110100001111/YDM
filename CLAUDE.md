@@ -55,11 +55,14 @@ target/debug/ydm-native-host --install | --check | --uninstall
 
 ```sh
 ./scripts/bundle.sh [--universal]   # YDM.app + DMG，原生宿主打进包内；设置签名/公证/更新密钥环境变量后即签名版
+./scripts/version.sh [--check | X.Y.Z]   # 版本号分散在 8 个文件里，只用这个脚本改；check.sh 会检查一致
+./scripts/release-notes.sh X.Y.Z    # 生成 Release 说明（需要 CHANGELOG.md 里有 ## [X.Y.Z]）
+git tag vX.Y.Z && git push origin vX.Y.Z   # 触发 .github/workflows/release.yml，发布未签名的预发布版
 ```
 
 - 扩展 ID 由 `extension/manifest.json` 的 `key` 决定，必须和 `native-host/src/install.rs` 的 `CHROME_EXTENSION_ID` 一致（有测试检查）。协议版本 `PROTOCOL_VERSION` 在 Rust 和 `extension/src/rules.js` 两处，改一处必须改另一处。
 
-CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`；另有 `bundle`（未签名 DMG）和 `safari` 任务。
+CI：`.github/workflows/ci.yml`，在 macOS（Apple Silicon 和 Intel）上跑 `scripts/check.sh`；另有 `bundle`（未签名 DMG）和 `safari` 任务。`.github/workflows/release.yml`：推 `v*` tag 时构建 DMG、CLI、扩展 zip、Safari 应用并发布为 Pre-release；改动发布相关脚本的 PR 会跑一遍不发布的演练。
 
 - 钥匙串（`app/src-tauri/src/keychain.rs`）、更新（`updater.rs`）和 Swift 代码只在 macOS 编译，Linux 上改了要靠 CI 验证。
 

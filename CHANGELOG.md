@@ -6,7 +6,9 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ## [Unreleased]
 
-The first public preview, version 0.1.0. Not yet released as a signed build.
+## [0.1.0] - 2026-12-13
+
+The first public preview. The app is not signed or notarized yet, and has had little real-world use.
 
 ### Added
 
@@ -18,6 +20,7 @@ The first public preview, version 0.1.0. Not yet released as a signed build.
 - **Browser integration:** Manifest V3 extension for Chrome, Edge, Brave, Chromium, Vivaldi and Firefox, with download takeover, Option-click bypass, context menus, a link picker, media detection and a "download this video" button; a native messaging host with automatic install and repair; a Safari extension.
 - **macOS integration:** passwords in the Keychain, the quarantine flag on finished files, logs in `~/Library/Logs/YDM/`, auto-update from GitHub Releases (needs a signed release).
 - **Packaging:** `scripts/bundle.sh` builds `YDM.app` and a DMG (universal or per architecture) with the native host inside; signing and notarization are supported through environment variables.
+- **Releases on GitHub:** each version is published on the Releases page with the DMG, the `ydm` command line tool, the Chrome/Edge and Firefox extensions and the *YDM for Safari* app, plus SHA-256 checksums.
 - **`ydm` CLI** with `download`, `probe`, `video`, `task`, `expand` and `grab`.
 - **Testing:** a local test server with fault injection, integration tests for every engine feature, a Chromium end-to-end test for the extension, and CI on Apple Silicon and Intel macOS.
 - Project documentation: README in English and Chinese, user guide, CLI reference, browser extension guide, architecture overview, contributing guide and security policy.
@@ -26,4 +29,5 @@ The first public preview, version 0.1.0. Not yet released as a signed build.
 
 - YDM is now released under the MIT License.
 
-[Unreleased]: https://github.com/yukunliu110100001111/YDM/commits/main
+[Unreleased]: https://github.com/yukunliu110100001111/YDM/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/yukunliu110100001111/YDM/releases/tag/v0.1.0

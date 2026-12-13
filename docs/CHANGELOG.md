@@ -2,6 +2,14 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-13 · 发布 v0.1.0：打 tag 自动构建并发布 GitHub Release
+
+- 新增 `.github/workflows/release.yml`：推送 `v*` tag 时在 macos-latest 上构建通用版 DMG、通用版命令行 `ydm`（tar.gz，附 LICENSE）、Chrome 和 Firefox 扩展 zip、未签名的 *YDM for Safari*（zip），加上 `SHA256SUMS.txt`，发布为 Pre-release（构建没有签名）。也可以在 Actions 里手动对已有 tag 重新构建并替换文件；tag 对应的 Release 已存在时（例如手动上传的签名版）推 tag 不会覆盖。改动发布相关脚本的 PR 会跑一遍不发布的演练，文件留作 `release-files` 产物。
+- 新增 `scripts/version.sh`：显示、检查、统一设置版本号（`Cargo.toml`、`Cargo.lock` 里 5 个 crate、`tauri.conf.json`、`app/package.json` 和 `package-lock.json`、三个扩展 manifest）。只接受 `X.Y.Z`，因为扩展 manifest 不接受后缀。`scripts/check.sh` 先检查版本一致。
+- 新增 `scripts/release-notes.sh`：生成 Release 说明（下载列表、未签名 App 的打开方法、扩展和命令行的安装方法，再接 `CHANGELOG.md` 里对应版本的内容）。
+- 根目录 `CHANGELOG.md`：`Unreleased` 改为 `[0.1.0] - 2026-12-13`。
+- 文档：README（中英）的安装改为从 Releases 下载，加了 Release 徽章；浏览器扩展、命令行、Safari 的安装说明加上 Release 里的文件；`docs/release.md` 新增"发布新版本"一节；CLAUDE.md 补上发布命令。
+
 ## 2026-12-13 · 项目文档：README、用户文档、开源许可和社区文件
 
 - 新增英文 `README.md` 和中文 `README_zh-CN.md`：功能、截图、安装（未签名 App 的打开方法、手动安装浏览器扩展）、快速上手、命令行、从源码构建、架构图、常见问题。明确写出目前是早期预览版、没有签名和正式发布。

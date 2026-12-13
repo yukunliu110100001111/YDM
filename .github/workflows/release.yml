@@ -1,0 +1,135 @@
+name: Release
+
+# Publishes a GitHub pre-release when a version tag is pushed:
+#
+#   ./scripts/version.sh 0.2.0      # set the version everywhere
+#   # add a "## [0.2.0] - date" section to CHANGELOG.md, merge into main
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# It builds the unsigned universal DMG, the `ydm` CLI, the browser extension
+# zips and the unsigned "YDM for Safari" app, and uploads them with
+# SHA256SUMS.txt. Builds are unsigned, so every release is marked as a
+# pre-release (see docs/release.md). If the tag's release already exists (say,
+# a signed build uploaded by hand) it is left alone. Run the workflow by hand
+# (Actions → Release → Run workflow) to rebuild the files of an existing tag;
+# they replace the old ones.
+#
+# Pull requests that change the release files run everything except the
+# publishing step and keep the files as the "release-files" artifact.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/bundle.sh
+      - scripts/safari.sh
+      - scripts/version.sh
+      - scripts/release-notes.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release:
+    name: build and publish
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+      - name: Check version and changelog
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) tag="$INPUT_TAG" ;;
+            push) tag="$GITHUB_REF_NAME" ;;
+            *) tag="v$(./scripts/version.sh)" ;; # pull request: dry run
+          esac
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag '$tag' is not like v1.2.3" >&2; exit 1; }
+          version="${tag#v}"
+          ./scripts/version.sh --check "$version"
+          ./scripts/release-notes.sh "$version" > "$RUNNER_TEMP/release-notes.md"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+      - name: YDM.app and DMG
+        run: |
+          ./scripts/bundle.sh --universal
+          app=target/universal-apple-darwin/release/bundle/macos/YDM.app
+          lipo -archs "$app/Contents/MacOS/ydm-native-host"
+          "$app/Contents/MacOS/ydm-native-host" --version
+      - name: ydm command line tool
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release -p ydm-cli --target "$t"
+          done
+          mkdir -p "$RUNNER_TEMP/cli"
+          lipo -create -output "$RUNNER_TEMP/cli/ydm" \
+            target/aarch64-apple-darwin/release/ydm \
+            target/x86_64-apple-darwin/release/ydm
+          lipo -archs "$RUNNER_TEMP/cli/ydm"
+          "$RUNNER_TEMP/cli/ydm" --version
+      - name: YDM for Safari
+        run: ./scripts/safari.sh
+      - name: Collect files
+        run: |
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          cp "target/universal-apple-darwin/release/bundle/dmg/YDM_${VERSION}_universal.dmg" "$out/"
+          cp LICENSE "$RUNNER_TEMP/cli/"
+          tar -czf "$out/ydm-$VERSION-macos-universal.tar.gz" -C "$RUNNER_TEMP/cli" ydm LICENSE
+          cp extension/dist/ydm-chrome.zip "$out/ydm-chrome-$VERSION.zip"
+          cp extension/dist/ydm-firefox.zip "$out/ydm-firefox-$VERSION.zip"
+          ditto -c -k --keepParent "target/safari/build/Build/Products/Release/YDM for Safari.app" \
+            "$out/YDM-for-Safari-$VERSION.zip"
+          (cd "$out" && shasum -a 256 -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -l "$out"
+          echo "OUT=$out" >> "$GITHUB_ENV"
+      - name: Keep files (dry run)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            ${{ runner.temp }}/release
+            ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A release made by hand (e.g. a signed build) is left alone
+            # unless this run was started by hand to replace its files.
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+              echo "::notice::Release $TAG already exists; its files were not changed."
+              exit 0
+            fi
+            gh release upload "$TAG" "$OUT"/* --clobber
+          else
+            gh release create "$TAG" "$OUT"/* --verify-tag --prerelease \
+              --title "YDM $VERSION (preview)" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release view "$TAG"

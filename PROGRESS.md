@@ -1,8 +1,31 @@
 # PROGRESS
 
-当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。2026-12-12 审查后修了 4 个 P0 问题（见下）；2026-12-13 补齐了 README 和开源项目文档（MIT 许可）。前端框架 React（用户已确认）。
+当前阶段：**Phase 7 完成**（打包、签名/公证说明、自动更新、钥匙串、国际化、空闲性能、Safari）。SPEC 全部阶段已完成，后续为在真实 Mac 上联调、签名发布和问题修复。2026-12-12 审查后修了 4 个 P0 问题（见下）；2026-12-13 补齐了 README 和开源项目文档（MIT 许可），并发布第一个 Release v0.1.0（预发布、未签名）。前端框架 React（用户已确认）。
 
 > 2026-12-12 起用户要求：连续推进各阶段，不必每阶段等计划确认，只在确实需要用户抉择时停下；定期提交，并在 `docs/CHANGELOG.md` 记录每次保存。
+
+## 第一个 Release：v0.1.0（2026-12-13）
+
+用户选了只发一个 v0.1.0 预览版（不补发历史版本）。
+
+### 做了什么
+- `.github/workflows/release.yml`：推 `v*` tag 自动构建并发布 Pre-release，文件有通用版 DMG、命令行 `ydm`、Chrome/Firefox 扩展 zip、*YDM for Safari*、`SHA256SUMS.txt`。PR 改到发布脚本时跑不发布的演练。
+- `scripts/version.sh`（版本号显示/检查/统一设置，`check.sh` 会检查）、`scripts/release-notes.sh`（生成 Release 说明）。
+- `CHANGELOG.md` 定为 `[0.1.0] - 2026-12-13`；README 和各安装文档改为从 Releases 下载。
+
+### 演示
+```sh
+./scripts/version.sh --check
+./scripts/release-notes.sh 0.1.0 | head -20
+```
+在 GitHub 的 Releases 页面查看 `YDM 0.1.0 (preview)`。
+
+### 没做什么
+- 签名、公证和自动更新仍需要用户的 Apple 开发者账号和更新密钥；所以 Release 一律是 Pre-release，`releases/latest`（自动更新用）暂时没有内容。
+- 命令行只发了 macOS 版，没有 Linux 二进制。
+
+### 已知问题
+- Intel CI 上有两个依赖时间的测试偶尔失败（`cancel_then_resume_produces_correct_file`、`parallel_connections_beat_per_connection_limit`，2026-12-13 main 上出现过一次），与发布无关，待查。
 
 ## 项目文档与开源准备（2026-12-13）
 
@@ -19,7 +42,7 @@ cargo run -p ydm-cli -- download 'http://127.0.0.1:8080/file?size=64M&rate=1M&na
 在 GitHub 上打开仓库首页即可看到 README、徽章和截图。
 
 ### 没做什么
-- 没有正式 Release：安装说明指向 CI 产物（YDM-dmg）或自己编译；签名、公证、商店上架仍需要用户的账号。
+- 没有正式 Release：安装说明指向 CI 产物（YDM-dmg）或自己编译；签名、公证、商店上架仍需要用户的账号。（v0.1.0 起改为从 Releases 下载，见上。）
 - 原有中文技术文档（video、advanced、browser-integration、release、benchmarks）没有翻译成英文。
 - 仓库的"私密漏洞报告"开关需要用户在 GitHub 设置里打开，`SECURITY.md` 才能按写的方式收报告。
 
