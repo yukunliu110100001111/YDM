@@ -1175,7 +1175,16 @@ async fn reliability_swapped_part_is_never_published_or_deleted() {
         .await
         .unwrap();
         let part = dir.join(format!("{name}.part"));
-        std::fs::rename(&part, dir.join(format!("{name}.moved"))).unwrap();
+        let swap = std::fs::rename(&part, dir.join(format!("{name}.moved")));
+        if cfg!(windows) {
+            // The Windows writer denies delete sharing, including renames.
+            assert!(swap.is_err());
+            m.pause(id).await.unwrap();
+            m.remove(id, false).await.unwrap();
+            assert!(!part.exists() && !dir.join(name).exists());
+            continue;
+        }
+        swap.unwrap();
         std::fs::File::create_new(&part)
             .unwrap()
             .set_len(512 << 10)
@@ -1237,4 +1246,524 @@ async fn reliability_simultaneous_stops_wait_for_worker() {
         b,
         "remove returned before the worker acknowledged cancellation"
     );
+}
+
+fn unscheduled(db: std::sync::Arc<Db>) -> Manager {
+    Manager::with_db(
+        db,
+        engine(),
+        ManagerConfig {
+            autostart: false,
+            ..cfg()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn task_info_reports_retry_without_exposing_request_headers() {
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let mut t = NewTask::new("https://example.test/x", tempdir("retry-at"));
+    t.headers = vec![("Cookie".into(), "session=private".into())];
+    let id = m.add(t).unwrap();
+    m.db()
+        .set_status(id, TaskStatus::Failed, Some("offline"))
+        .unwrap();
+    m.db().set_retry(id, Some(12345), 1).unwrap();
+    let task = m.task(id).unwrap().unwrap();
+    assert_eq!(task.headers[0].1, "session=private");
+    let json = serde_json::to_value(&task).unwrap();
+    assert!(json.get("headers").is_none());
+    assert_eq!(json["retry_at"], 12345);
+    m.resume(id).unwrap();
+    let list = serde_json::to_value(m.tasks().unwrap()).unwrap();
+    assert!(list[0]["retry_at"].is_null());
+    assert!(!list.to_string().contains("session=private"));
+}
+
+#[test]
+fn move_task_invalid_source_cannot_renumber_queue() {
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let id = m
+        .add(NewTask::new(
+            "https://example.test/1",
+            tempdir("queue-missing"),
+        ))
+        .unwrap();
+    let before = m.tasks().unwrap();
+    assert!(m.move_task(TaskId(id.0 + 1), before[0].queue, 0).is_err());
+    assert_eq!(m.tasks().unwrap(), before);
+}
+
+#[test]
+fn move_task_rolls_back_if_an_update_fails() {
+    let dir = tempdir("queue-rollback");
+    let path = dir.join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    let first = m.add(NewTask::new("https://example.test/1", &dir)).unwrap();
+    let last = m.add(NewTask::new("https://example.test/2", &dir)).unwrap();
+    let before = m.tasks().unwrap();
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for rejection in ["FAIL, 'test failure'", "IGNORE"] {
+        c.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS reject_move;
+             CREATE TRIGGER reject_move BEFORE UPDATE OF position ON tasks
+             WHEN NEW.id = {} BEGIN SELECT RAISE({rejection}); END;",
+            first.0
+        ))
+        .unwrap();
+        assert!(
+            m.move_task(last, before[0].queue, 0).is_err(),
+            "{rejection}"
+        );
+        assert_eq!(m.tasks().unwrap(), before);
+    }
+}
+
+#[test]
+fn move_task_deleted_anchor_id_is_not_recycled() {
+    let dir = tempdir("queue-recycled");
+    let path = dir.join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    let anchor = m.add(NewTask::new("https://example.test/1", &dir)).unwrap();
+    m.db().delete_task(anchor).unwrap();
+    drop(m);
+    let m = unscheduled(Db::open(&path).unwrap());
+    let replacement = m.add(NewTask::new("https://example.test/2", &dir)).unwrap();
+    assert_ne!(replacement, anchor);
+}
+
+#[test]
+fn move_task_before_requires_a_current_destination_anchor() {
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let dir = tempdir("queue-anchor");
+    let src = engine::DEFAULT_QUEUE;
+    let dst = m.create_queue("secondary", 1).unwrap();
+    let add = |queue| {
+        let mut t = NewTask::new("https://example.test/x", &dir);
+        t.queue = queue;
+        m.add(t).unwrap()
+    };
+    let (a, b, c, d) = (add(src), add(src), add(dst), add(dst));
+    let before = m.tasks().unwrap();
+    for (queue, anchor) in [
+        (engine::QueueId(999), None),
+        (src, Some(a)),
+        (dst, Some(b)),
+        (dst, Some(TaskId(999))),
+    ] {
+        assert!(m.move_task_before(a, queue, anchor).is_err());
+        assert_eq!(m.tasks().unwrap(), before);
+    }
+
+    m.move_task_before(a, dst, Some(d)).unwrap();
+    assert_eq!(m.db().queued(src).unwrap(), [b]);
+    assert_eq!(m.db().queued(dst).unwrap(), [c, a, d]);
+    m.move_task_before(d, dst, Some(c)).unwrap();
+    assert_eq!(m.db().queued(dst).unwrap(), [d, c, a]);
+    m.move_task_before(d, dst, None).unwrap();
+    assert_eq!(m.db().queued(dst).unwrap(), [c, a, d]);
+    m.move_task(b, dst, 1).unwrap();
+    assert_eq!(m.db().queued(dst).unwrap(), [c, b, a, d]);
+    m.db().delete_task(d).unwrap();
+    let before = m.tasks().unwrap();
+    assert!(m.move_task_before(c, dst, Some(d)).is_err());
+    assert_eq!(m.tasks().unwrap(), before);
+}
+
+fn queue_error(result: engine::Result<()>, code: &str) {
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, engine::Error::State(s) if s == code),
+        "{error}"
+    );
+}
+
+#[test]
+fn custom_queue_rename_validates_without_changing_tasks_or_limits() {
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let q = m.create_queue("阅读", 4).unwrap();
+    let other = m.create_queue(" 文档 ", 1).unwrap();
+    let mut t = NewTask::new("https://example.test/1", tempdir("queue-rename"));
+    t.queue = q;
+    m.add(t).unwrap();
+    let before = m.queues().unwrap();
+    let tasks = m.tasks().unwrap();
+    queue_error(
+        m.rename_queue(engine::DEFAULT_QUEUE, "new"),
+        "queue_default",
+    );
+    queue_error(
+        m.rename_queue(engine::QueueId(222), "new"),
+        "queue_not_found",
+    );
+    queue_error(m.rename_queue(q, "\n\t　 "), "queue_name_empty");
+    queue_error(m.rename_queue(q, &"文".repeat(65)), "queue_name_too_long");
+    queue_error(m.rename_queue(q, " 文档"), "queue_name_taken");
+    queue_error(m.rename_queue(other, "main"), "queue_name_taken");
+    assert_eq!(m.queues().unwrap(), before);
+
+    let name = "文".repeat(64);
+    m.rename_queue(q, &format!(" {name}  ")).unwrap();
+    m.rename_queue(q, &name).unwrap();
+    let mut expected = before;
+    expected[1].name = name;
+    assert_eq!(m.queues().unwrap(), expected);
+    assert_eq!(m.tasks().unwrap(), tasks);
+}
+
+#[test]
+fn custom_queue_delete_rejects_all_task_states_and_never_recycles_ids() {
+    let dir = tempdir("queue-delete");
+    let path = dir.join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    let q = m.create_queue("下载", 1).unwrap();
+    let mut t = NewTask::new("https://example.test/1", &dir);
+    t.queue = q;
+    let id = m.add(t).unwrap();
+    let before = m.queues().unwrap();
+    queue_error(m.delete_empty_queue(engine::DEFAULT_QUEUE), "queue_default");
+    queue_error(
+        m.delete_empty_queue(engine::QueueId(222)),
+        "queue_not_found",
+    );
+    for status in [
+        TaskStatus::Paused,
+        TaskStatus::Completed,
+        TaskStatus::Failed,
+        TaskStatus::NeedsRefresh,
+        TaskStatus::Downloading,
+        TaskStatus::Queued,
+    ] {
+        m.db().set_status(id, status, None).unwrap();
+        let task = m.task(id).unwrap();
+        queue_error(m.delete_empty_queue(q), "queue_not_empty");
+        assert_eq!(m.task(id).unwrap(), task);
+        assert_eq!(m.queues().unwrap(), before);
+    }
+
+    m.move_task_before(id, engine::DEFAULT_QUEUE, None).unwrap();
+    m.delete_empty_queue(q).unwrap();
+    queue_error(m.delete_empty_queue(q), "queue_not_found");
+    assert_eq!(m.queues().unwrap().len(), 1);
+    drop(m);
+    let m = unscheduled(Db::open(&path).unwrap());
+    let replacement = m.create_queue("下载", 2).unwrap();
+    assert!(replacement.0 > q.0);
+    assert!(m.move_task_before(id, q, None).is_err());
+    assert_eq!(m.task(id).unwrap().unwrap().queue, engine::DEFAULT_QUEUE);
+    queue_error(m.rename_queue(q, "stale"), "queue_not_found");
+}
+
+#[test]
+fn custom_queue_delete_rolls_back_if_recording_id_fails() {
+    let path = tempdir("queue-delete-rollback").join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    let q = m.create_queue("下载", 1).unwrap();
+    let before = m.queues().unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_meta BEFORE INSERT ON meta
+         BEGIN SELECT RAISE(FAIL, 'test failure'); END;",
+        )
+        .unwrap();
+    assert!(m.delete_empty_queue(q).is_err());
+    assert_eq!(m.queues().unwrap(), before);
+}
+
+#[tokio::test]
+async fn checked_refresh_only_reuses_verified_partial_bytes() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("checked-refresh");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let url = format!("{}/file?size=2M&seed=124", s.url());
+    let id = interrupted(&m, url.clone(), &dir, false).await;
+    let old = m.task(id).unwrap().unwrap();
+    let part = dir.join("shared.bin.part");
+    let hash = file_sha(&part);
+    let segments = m.saved_segments(id).unwrap();
+    let mut events = m.subscribe();
+
+    for (path, reason, size) in [
+        ("file?size=2M&seed=125", "remote_changed", 2 << 20),
+        ("file?size=1M&seed=124", "remote_changed", 1 << 20),
+        ("file?size=2M&seed=124&range=0", "remote_changed", 2 << 20),
+        ("dl/other?size=2M&seed=124", "unverifiable", 2 << 20),
+    ] {
+        let next = format!("{}/{path}", s.url());
+        let check = m.preview_refresh(id, &next, None).await.unwrap();
+        assert!(!check.usable, "{check:?}");
+        assert_eq!(check.reason.as_deref(), Some(reason));
+        assert_eq!(check.server_size, Some(size));
+        assert_eq!(check.resumable_bytes, 0);
+        assert!(m.refresh_checked(id, &next, None).await.is_err());
+    }
+
+    let check = m.preview_refresh(id, &url, None).await.unwrap();
+    assert!(check.usable && check.reason.is_none());
+    assert_eq!(check.server_size, Some(2 << 20));
+    assert_eq!(check.resumable_bytes, old.downloaded);
+    assert_eq!(m.task(id).unwrap().unwrap(), old);
+    assert_eq!(m.saved_segments(id).unwrap(), segments);
+    assert_eq!(file_sha(&part), hash);
+    assert!(events.try_recv().is_err());
+    m.refresh_checked(id, &url, None).await.unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(
+        file_sha(&dir.join("shared.bin")),
+        expected_sha(124, 2 << 20)
+    );
+    assert!(!m.preview_refresh(id, &url, None).await.unwrap().usable);
+    assert!(m.refresh_checked(id, &url, None).await.is_err());
+}
+
+#[tokio::test]
+async fn checked_refresh_keeps_unverifiable_and_replaced_partials() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("checked-partial");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let url = format!("{}/file?size=2M&seed=126&etag=0", s.url());
+    let id = interrupted(&m, url.clone(), &dir, false).await;
+    let old = m.task(id).unwrap().unwrap();
+    let check = m.preview_refresh(id, &url, None).await.unwrap();
+    assert_eq!(check.reason.as_deref(), Some("unverifiable"));
+    assert!(m.refresh_checked(id, &url, None).await.is_err());
+
+    let part = dir.join("shared.bin.part");
+    std::fs::rename(&part, dir.join("original")).unwrap();
+    std::fs::write(&part, vec![7; 2 << 20]).unwrap();
+    let check = m.preview_refresh(id, &old.url, None).await.unwrap();
+    assert_eq!(check.reason.as_deref(), Some("partial_changed"));
+    assert!(m.refresh_checked(id, &old.url, None).await.is_err());
+    assert_eq!(m.task(id).unwrap().unwrap(), old);
+    assert_eq!(std::fs::read(part).unwrap(), vec![7; 2 << 20]);
+}
+
+#[tokio::test]
+async fn checked_refresh_probes_again_and_scopes_credentials() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let other = TestServer::spawn_local().await.unwrap();
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let mut task = NewTask::new(format!("{}/file", s.url()), tempdir("checked-auth"));
+    task.headers = vec![("Cookie".into(), "session=private".into())];
+    task.auth = Some(engine::Credentials::new("ydm", "secret"));
+    task.paused = true;
+    let id = m.add(task).unwrap();
+    let old = m.task(id).unwrap().unwrap();
+    let same = format!("{}/file?auth=basic", s.url());
+    assert!(m.preview_refresh(id, &same, None).await.unwrap().usable);
+    let other_auth = format!("{}/file?auth=basic", other.url());
+    for (url, headers) in [(&same, Some(vec![])), (&other_auth, None)] {
+        let check = m.preview_refresh(id, url, headers).await.unwrap();
+        assert_eq!(check.reason.as_deref(), Some("http_401"));
+    }
+    let expires = format!(
+        "{}/file?key=private&fail_after=1&fail=2&fail_status=403",
+        other.url()
+    );
+    let check = m.preview_refresh(id, &expires, None).await.unwrap();
+    assert!(check.usable);
+    assert_eq!(check.resumable_bytes, 0);
+    let error = m.refresh_checked(id, &expires, None).await.unwrap_err();
+    assert!(!error.to_string().contains("private"));
+    let invalid = vec![("Cookie".into(), "private\nheader".into())];
+    let bad = m.preview_refresh(id, &same, Some(invalid)).await.unwrap();
+    assert_eq!(bad.reason.as_deref(), Some("invalid_headers"));
+    assert_eq!(m.task(id).unwrap().unwrap(), old);
+
+    let fresh = format!("{}/file?seed=9", other.url());
+    m.refresh_checked(id, &fresh, None).await.unwrap();
+    let task = m.task(id).unwrap().unwrap();
+    assert_eq!(task.url, fresh);
+    assert_eq!(task.status, TaskStatus::Queued);
+    assert!(task.auth_user.is_none() && task.headers.is_empty());
+}
+
+#[tokio::test]
+async fn checked_refresh_rejects_task_changed_during_probe() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let mut t = NewTask::new(format!("{}/file", s.url()), tempdir("checked-race"));
+    t.paused = true;
+    let id = m.add(t).unwrap();
+    let fresh = format!("{}/file?seed=9", s.url());
+    let (result, newer) = tokio::join!(biased; m.refresh_checked(id, &fresh, None), async {
+        m.resume(id).unwrap();
+        m.task(id).unwrap().unwrap()
+    });
+    assert!(result.is_err());
+    assert_eq!(m.task(id).unwrap().unwrap(), newer);
+}
+
+#[tokio::test]
+async fn checked_refresh_rejects_busy_task_without_stopping_it() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut t = NewTask::new(
+        format!("{}/file?size=2M&rate=64K", s.url()),
+        tempdir("checked-busy"),
+    );
+    t.connections = 1;
+    let id = m.add(t).unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    let url = format!("{}/file?size=2M", s.url());
+    let check = m.preview_refresh(id, &url, None).await.unwrap();
+    assert_eq!(check.reason.as_deref(), Some("task_busy"));
+    assert!(m.refresh_checked(id, &url, None).await.is_err());
+    assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Downloading);
+    m.remove(id, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_refresh_rejects_ignored_database_update_without_events() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("checked-db");
+    let path = dir.join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    let mut t = NewTask::new(format!("{}/file", s.url()), &dir);
+    t.paused = true;
+    let id = m.add(t).unwrap();
+    let old = m.task(id).unwrap();
+    let mut events = m.subscribe();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_refresh BEFORE UPDATE OF url ON tasks
+         BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(
+        m.refresh_checked(id, &format!("{}/file?seed=9", s.url()), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(m.task(id).unwrap(), old);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn checked_refresh_media_checks_playlist_without_creating_output() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let dir = tempdir("checked-hls");
+    let mut t = NewTask::new(format!("{}/hls/master.m3u8", s.url()), &dir);
+    t.paused = true;
+    t.media = Some(engine::MediaSpec {
+        kind: engine::media::MediaKind::Hls,
+        video: None,
+        audio: None,
+    });
+    let id = m.add(t).unwrap();
+    let old = m.task(id).unwrap().unwrap();
+    let bad = format!("{}/file?size=32", s.url());
+    assert!(!m.preview_refresh(id, &bad, None).await.unwrap().usable);
+    assert!(m.refresh_checked(id, &bad, None).await.is_err());
+    let good = format!("{}/hls/master.m3u8?refresh=1", s.url());
+    let check = m.preview_refresh(id, &good, None).await.unwrap();
+    assert!(check.usable);
+    assert_eq!(check.resumable_bytes, 0);
+    assert_eq!(check.server_size, None);
+    assert_eq!(m.task(id).unwrap().unwrap(), old);
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn retry_after_wake_only_requeues_pending_failures_and_keeps_retry_budget() {
+    let m = unscheduled(Db::open_in_memory().unwrap());
+    let dir = tempdir("wake-pending");
+    let add = |status, retry_at| {
+        let id = m.add(NewTask::new("https://example.test/1", &dir)).unwrap();
+        m.db().set_status(id, status, Some("offline")).unwrap();
+        m.db().set_retry(id, retry_at, 2).unwrap();
+        id
+    };
+    let pending = add(TaskStatus::Failed, Some(i64::MAX));
+    add(TaskStatus::Failed, None);
+    add(TaskStatus::Paused, Some(99));
+    add(TaskStatus::Completed, Some(99));
+    add(TaskStatus::NeedsRefresh, Some(99));
+    let old = m.tasks().unwrap();
+    let mut events = m.subscribe();
+    assert_eq!(m.retry_pending_after_wake().unwrap(), 1);
+    let current = m.tasks().unwrap();
+    assert_eq!(&current[1..], &old[1..]);
+    assert_eq!(current[0].status, TaskStatus::Queued);
+    assert!(current[0].retry_at.is_none() && current[0].error.is_none());
+    assert_eq!(m.db().auto_retries(pending).unwrap(), 2);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Status {
+            id: pending,
+            status: TaskStatus::Queued,
+            error: None
+        }
+    );
+    assert_eq!(m.retry_pending_after_wake().unwrap(), 0);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn retry_after_wake_rolls_back_without_emitting_partial_events() {
+    let dir = tempdir("wake-rollback");
+    let path = dir.join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    for _ in 0..2 {
+        let id = m.add(NewTask::new("https://example.test/1", &dir)).unwrap();
+        m.db()
+            .set_status(id, TaskStatus::Failed, Some("offline"))
+            .unwrap();
+        m.db().set_retry(id, Some(99), 1).unwrap();
+    }
+    let before = m.tasks().unwrap();
+    let mut events = m.subscribe();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_retry BEFORE UPDATE OF status ON tasks
+         WHEN NEW.id = {} BEGIN SELECT RAISE(FAIL, 'test failure'); END;",
+            before[1].id.0
+        ))
+        .unwrap();
+    assert!(m.retry_pending_after_wake().is_err());
+    assert_eq!(m.tasks().unwrap(), before);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn task_info_invalid_request_does_not_echo_private_header_in_error() {
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut t = NewTask::new("http://127.0.0.1/invalid", tempdir("private-header"));
+    t.headers = vec![("Cookie".into(), "session=private\nwrong".into())];
+    let id = m.add(t).unwrap();
+    wait_status(&m, id, TaskStatus::Failed).await;
+    let json = serde_json::to_string(&m.task(id).unwrap().unwrap()).unwrap();
+    assert!(!json.contains("session=private"));
+}
+
+#[tokio::test]
+async fn diagnostics_hide_signed_url_in_errors_and_preserve_original_request() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let url = format!(
+        "{}/file?key=private&fail=5&fail_status=403#private",
+        s.url()
+    );
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut events = m.subscribe();
+    let id = m.add(NewTask::new(&url, tempdir("private-url"))).unwrap();
+    wait_status(&m, id, TaskStatus::NeedsRefresh).await;
+    let task = m.task(id).unwrap().unwrap();
+    assert_eq!(task.url, url);
+    assert!(!format!("{task:?}").contains("private"));
+    let error = task.error.unwrap();
+    assert!(error.contains("403"));
+    assert!(!error.contains("private"));
+    while let Ok(event) = events.try_recv() {
+        assert!(!format!("{event:?}").contains("private"));
+    }
+    let valid = format!("{}/file?size=11&token=private", s.url());
+    let info = m.engine().probe(&valid, &[]).await.unwrap();
+    assert_eq!(info.size, Some(11));
+    assert_eq!(info.final_url.as_str(), valid);
+    assert!(!format!("{info:?}").contains("private"));
 }

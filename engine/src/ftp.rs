@@ -48,13 +48,13 @@ impl FtpTarget {
         let host = url
             .host_str()
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| Error::InvalidUrl(format!("{url}: no host")))?
+            .ok_or_else(|| Error::InvalidUrl("no FTP host".into()))?
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
         let path = decode(url.path());
         if path.is_empty() || path.ends_with('/') {
-            return Err(Error::InvalidUrl(format!("{url}: not a file")));
+            return Err(Error::InvalidUrl("FTP path is not a file".into()));
         }
         let creds = creds
             .or_else(|| Credentials::from_url(url))
@@ -162,7 +162,7 @@ async fn probe_target(url: &Url, t: &FtpTarget) -> Result<RemoteInfo> {
             });
         }
         Err(e) => {
-            tracing::debug!(error = %e, "SIZE failed");
+            tracing::debug!(error = %map_err(e), "SIZE failed");
             None
         }
     };
@@ -218,7 +218,7 @@ pub(crate) async fn download(
 ) -> Result<Completed> {
     let t = Arc::new(FtpTarget::from_url(&url, req.auth.clone())?);
     let info = probe_with_retry(&url, &t, req, &cancel).await?;
-    tracing::info!(url = %info.final_url, size = ?info.size, name = %info.filename, "probed FTP");
+    tracing::info!(url = %crate::error::diagnostic_url(&info.final_url), size = ?info.size, name = %info.filename, "probed FTP");
     let host = engine.hosts.slot(&t.host);
     let mut limiters = vec![engine.global.clone()];
     if let Some(l) = &req.rate_limit {

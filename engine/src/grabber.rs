@@ -292,7 +292,7 @@ pub async fn grab(engine: &Engine, start: &str, rules: &GrabRules) -> Result<Gra
             // The start page must load; broken sub-pages are skipped.
             Err(e) if pages == 0 => return Err(e),
             Err(e) => {
-                tracing::debug!(page = %page, error = %e, "grabber: skipping page");
+                tracing::debug!(page = %crate::error::diagnostic_url(&page), error = %e, "grabber: skipping page");
                 continue;
             }
         };

@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -115,7 +114,7 @@ pub enum Output {
 }
 
 /// One download job.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DownloadRequest {
     pub url: String,
     pub output: Output,
@@ -141,6 +140,15 @@ pub struct DownloadRequest {
     /// Destinations used by downloads that are not running (e.g. paused
     /// tasks); never picked for this download.
     pub target_check: Option<Arc<dyn TargetCheck>>,
+}
+
+impl std::fmt::Debug for DownloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadRequest")
+            .field("connections", &self.connections)
+            .field("restart", &self.restart)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DownloadRequest {
@@ -399,7 +407,7 @@ impl Engine {
             .probe_with_retry(&url, &headers, auth.as_deref(), &req.retry, &cancel)
             .await?;
         tracing::info!(
-            url = %info.final_url, size = ?info.size, ranges = info.accepts_ranges,
+            url = %crate::error::diagnostic_url(&info.final_url), size = ?info.size, ranges = info.accepts_ranges,
             name = %info.filename, "probed"
         );
         let host = self
@@ -471,7 +479,7 @@ fn split_auth(url: Url, creds: Option<Credentials>) -> (Url, Option<Arc<Authoriz
 
 /// Parse an http(s) or ftp URL.
 pub(crate) fn parse_any_url(s: &str) -> Result<Url> {
-    let url = Url::parse(s.trim()).map_err(|e| Error::InvalidUrl(format!("{s}: {e}")))?;
+    let url = Url::parse(s.trim()).map_err(|e| Error::InvalidUrl(e.to_string()))?;
     match url.scheme() {
         "http" | "https" | "ftp" => Ok(url),
         other => Err(Error::InvalidUrl(format!("unsupported scheme {other}"))),
@@ -479,7 +487,7 @@ pub(crate) fn parse_any_url(s: &str) -> Result<Url> {
 }
 
 pub(crate) fn parse_url(s: &str) -> Result<Url> {
-    let url = Url::parse(s).map_err(|e| Error::InvalidUrl(format!("{s}: {e}")))?;
+    let url = Url::parse(s).map_err(|e| Error::InvalidUrl(e.to_string()))?;
     match url.scheme() {
         "http" | "https" => Ok(url),
         other => Err(Error::InvalidUrl(format!("unsupported scheme {other}"))),
@@ -490,9 +498,10 @@ pub(crate) fn header_map(headers: &[(String, String)]) -> Result<HeaderMap> {
     let mut map = HeaderMap::new();
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|_| Error::InvalidHeader(k.clone()))?;
-        let value = HeaderValue::from_str(v.trim())
-            .map_err(|_| Error::InvalidHeader(format!("{k}: {v}")))?;
+            .map_err(|_| Error::InvalidHeader("invalid name".into()))?;
+        let mut value = HeaderValue::from_str(v.trim())
+            .map_err(|_| Error::InvalidHeader("invalid value".into()))?;
+        value.set_sensitive(true);
         map.append(name, value);
     }
     Ok(map)
@@ -583,7 +592,12 @@ pub(crate) struct Ctx {
 
 /// Validate before any transfer mode (including an empty response or a
 /// server that no longer supports ranges) can touch the saved bytes.
-fn check_resume(saved: &SavedState, url: &str, info: &RemoteInfo, part: &Path) -> Result<bool> {
+pub(crate) fn check_resume(
+    saved: &SavedState,
+    url: &str,
+    info: &RemoteInfo,
+    part: &Path,
+) -> Result<bool> {
     if info.size != Some(saved.size) || !info.accepts_ranges {
         return Err(Error::RemoteChanged);
     }
@@ -610,24 +624,43 @@ fn check_resume(saved: &SavedState, url: &str, info: &RemoteInfo, part: &Path) -
         }
     }
     match fs::symlink_metadata(part) {
-        Ok(m) if m.is_file() && m.len() == saved.size => Ok(true),
+        Ok(m) if regular_part(&m) && m.len() == saved.size => Ok(true),
         Ok(_) => Err(Error::State("partial file was replaced or resized".into())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
 
+fn regular_part(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
 /// A live worker writes through a handle. Never assume that the path still
 /// names that handle after a pause, network wait or checksum calculation.
 fn check_part(file: &File, part: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let open = file.metadata()?;
     let named = fs::symlink_metadata(part)?;
-    if !named.is_file()
-        || named.nlink() != 1
-        || open.dev() != named.dev()
-        || open.ino() != named.ino()
-    {
+    #[cfg(unix)]
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        named.nlink() == 1 && open.dev() == named.dev() && open.ino() == named.ino()
+    };
+    #[cfg(windows)]
+    let same_file = {
+        // Stable Rust has no Windows file ID API. The sharing mode below
+        // prevents replacement while the writer is alive.
+        use std::os::windows::fs::MetadataExt;
+        open.creation_time() == named.creation_time() && open.len() == named.len()
+    };
+    if !regular_part(&named) || !same_file {
         return Err(Error::State(
             "partial file replaced while downloading".into(),
         ));
@@ -635,44 +668,58 @@ fn check_part(file: &File, part: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock_part(file: &File, part: &Path) -> Result<()> {
-    match file.try_lock() {
-        Ok(()) => check_part(file, part),
-        Err(fs::TryLockError::WouldBlock) => Err(Error::TargetBusy(part.to_owned())),
-        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+fn open_locked_part(part: &Path, create: bool) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny other writers and deletes/renames. File::try_lock on Windows
+        // would also block the independent read handle used for checksums.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    let file = match opts.open(part) {
+        Ok(file) => file,
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => return Err(Error::TargetBusy(part.to_owned())), // ERROR_SHARING_VIOLATION
+        Err(e) => return Err(io_context(e, part)),
+    };
+    #[cfg(unix)]
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(Error::TargetBusy(part.to_owned())),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    check_part(&file, part)?;
+    Ok(file)
 }
 
 pub(crate) fn discard_part(part: &Path) -> Result<()> {
-    let file = match File::options().read(true).write(true).open(part) {
+    let _file = match open_locked_part(part, false) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    lock_part(&file, part)?;
+    #[cfg(windows)]
+    drop(_file);
     remove_if_exists(part)
 }
 
 fn open_part(target: &Path, resume: bool, resumable: bool) -> Result<(PathBuf, Arc<File>)> {
     let mut part = part_path(target);
     for n in 0..10_000 {
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(!resume)
-            .open(&part)
-        {
-            Ok(f) => {
-                lock_part(&f, &part)?;
-                return Ok((part, Arc::new(f)));
-            }
+        match open_locked_part(&part, !resume) {
+            Ok(f) => return Ok((part, Arc::new(f))),
             // Streams have no saved segment table. A previous crash may
             // have left a file that cannot be safely identified or removed.
-            Err(e) if !resumable && e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(Error::Io(e)) if !resumable && e.kind() == io::ErrorKind::AlreadyExists => {
                 part =
                     target.with_file_name(format!(".ydm-stream-{}-{n}.part", std::process::id()));
             }
-            Err(e) => return Err(io_context(e, &part)),
+            Err(e) => return Err(e),
         }
     }
     Err(Error::TargetBusy(target.to_owned()))
@@ -721,6 +768,8 @@ pub(crate) async fn transfer(
             Ok(bytes) => (bytes, 1),
             Err(e) => {
                 check_part(&file, &part)?;
+                #[cfg(windows)]
+                drop(file);
                 remove_if_exists(&part)?;
                 return Err(e);
             }
@@ -741,6 +790,8 @@ pub(crate) async fn transfer(
         Err(e) => return Err(e),
     };
     check_part(&file, &part)?;
+    #[cfg(windows)]
+    drop(file); // Allow the final rename/unlink while our target guard is held.
     let path = finalize(&ctx, &part, &target, &req.output, &info, mismatch.is_none())?;
     ctx.store.clear(&target)?;
     if let Some(e) = mismatch {
@@ -1124,13 +1175,47 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
+// Windows exposes seek_write, which may complete only part of the buffer.
+#[cfg(any(windows, test))]
+fn write_all_positioned(
+    mut buf: &[u8],
+    mut offset: u64,
+    mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        match write(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Write `buf` at `offset` on a blocking thread.
 pub(crate) async fn write_at(file: &Arc<File>, buf: Vec<u8>, offset: u64) -> Result<()> {
     let file = file.clone();
-    tokio::task::spawn_blocking(move || file.write_all_at(&buf, offset))
-        .await
-        .map_err(|e| Error::State(format!("write task failed: {e}")))?
-        .map_err(|e| io_context(e, Path::new("the download file")))?;
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.write_all_at(&buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            write_all_positioned(&buf, offset, |data, pos| file.seek_write(data, pos))
+        }
+    })
+    .await
+    .map_err(|e| Error::State(format!("write task failed: {e}")))?
+    .map_err(|e| io_context(e, Path::new("the download file")))?;
     Ok(())
 }
 
@@ -1408,4 +1493,55 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
     }
     ctx.host.success();
     Ok(written)
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn positioned_writes_retry_interrupts_and_short_writes() {
+        let mut offsets = Vec::new();
+        let start = u64::from(u32::MAX) + 10;
+        write_all_positioned(b"abcdef", start, |data, pos| {
+            offsets.push(pos);
+            assert_eq!(data, &b"abcdef"[(pos - start) as usize..]);
+            if offsets.len() == 1 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(2)
+            }
+        })
+        .unwrap();
+        assert_eq!(offsets, [start, start, start + 2, start + 4]);
+        let err = write_all_positioned(b"z", 0, |_, _| Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        let err = write_all_positioned(b"ab", u64::MAX, |_, _| Ok(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn concurrent_writers_share_offsets_but_exclude_a_second_download() {
+        let target = std::env::temp_dir().join(format!("ydm-platform-{}.bin", std::process::id()));
+        let (part, file) = open_part(&target, false, true).unwrap();
+        assert!(matches!(
+            open_part(&target, true, true),
+            Err(Error::TargetBusy(_))
+        ));
+        assert!(matches!(discard_part(&part), Err(Error::TargetBusy(_))));
+        file.set_len(8).unwrap();
+        tokio::try_join!(
+            write_at(&file, b"efgh".to_vec(), 4),
+            write_at(&file, b"abcd".to_vec(), 0),
+        )
+        .unwrap();
+        check_part(&file, &part).unwrap();
+        // Checksum verification must be able to read while the writer is held.
+        assert_eq!(fs::read(&part).unwrap(), b"abcdefgh");
+        #[cfg(windows)]
+        assert!(fs::remove_file(&part).is_err());
+        drop(file);
+        discard_part(&part).unwrap();
+        assert!(!part.exists());
+    }
 }

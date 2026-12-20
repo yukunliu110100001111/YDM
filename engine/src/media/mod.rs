@@ -254,7 +254,12 @@ pub async fn inspect_with(
 }
 
 fn ytdlp_missing() -> Error {
-    Error::Tool("yt-dlp is not installed (brew install yt-dlp)".into())
+    let hint = if cfg!(target_os = "macos") {
+        "yt-dlp is not installed (brew install yt-dlp)"
+    } else {
+        "yt-dlp is not installed. Add yt-dlp to PATH, or set its path in Settings."
+    };
+    Error::Tool(hint.into())
 }
 
 async fn inspect_hls(

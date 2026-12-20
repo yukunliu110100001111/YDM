@@ -1,4 +1,5 @@
 //! Console video downloads should never replace existing output or scratch files.
+#![cfg(unix)] // Uses an executable shell script as an ffmpeg stand-in.
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,6 +10,72 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, category::Category};
 
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+fn data_dir_for(os: &str, home: &Path, env: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = env("YDM_DATA_DIR") {
+        return dir;
+    }
+    let base = match os {
+        "macos" => home.join("Library/Application Support"),
+        "windows" => env("LOCALAPPDATA")
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join("AppData/Local")),
+        _ => env("XDG_DATA_HOME")
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share")),
+    };
+    base.join("YDM")
+}
+
+/// Default location shared by CLI task management and the desktop app.
+pub fn data_dir() -> PathBuf {
+    data_dir_for(
+        std::env::consts::OS,
+        &std::env::home_dir().unwrap_or_default(),
+        env_path,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn xdg_download_dir(config: &str, home: &Path) -> Option<PathBuf> {
+    // user-dirs.dirs is shell syntax. Accept literal absolute and $HOME
+    // paths only, without invoking a shell or interpreting commands.
+    config.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?.trim();
+        let value = value.strip_prefix('"')?.strip_suffix('"')?;
+        if let Some(relative) = value.strip_prefix("$HOME/") {
+            return Some(home.join(relative.trim_start_matches('/')));
+        }
+        let path = PathBuf::from(value);
+        path.is_absolute().then_some(path)
+    })
+}
+
+fn default_download_dir() -> PathBuf {
+    // Uses USERPROFILE on Windows even when a Unix-like HOME is also set.
+    let home = std::env::home_dir().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(path) = env_path("XDG_DOWNLOAD_DIR").filter(|p| p.is_absolute()) {
+            return path;
+        }
+        let config = env_path("XDG_CONFIG_HOME")
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        if let Ok(content) = fs::read_to_string(config.join("user-dirs.dirs"))
+            && let Some(path) = xdg_download_dir(&content, &home)
+        {
+            return path;
+        }
+    }
+    home.join("Downloads")
+}
+
 /// What to do when the file to download already exists (SPEC §3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -95,11 +161,8 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
         Self {
-            download_dir: home.join("Downloads"),
+            download_dir: default_download_dir(),
             connections: 8,
             max_connections_per_host: 16,
             global_rate_limit: 0,
@@ -186,6 +249,44 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_directories_honor_overrides_and_native_defaults() {
+        let home = std::env::temp_dir().join("mock-user");
+        let base = home.join("custom");
+        let empty = |_: &str| None;
+        assert_eq!(
+            data_dir_for("macos", &home, empty),
+            home.join("Library/Application Support/YDM")
+        );
+        assert_eq!(
+            data_dir_for("windows", &home, empty),
+            home.join("AppData/Local/YDM")
+        );
+        assert_eq!(
+            data_dir_for("linux", &home, |_| Some(PathBuf::from("override"))),
+            Path::new("override")
+        );
+        for (os, key) in [("windows", "LOCALAPPDATA"), ("linux", "XDG_DATA_HOME")] {
+            assert_eq!(
+                data_dir_for(os, &home, |name| (name == key).then(|| base.clone())),
+                base.join("YDM")
+            );
+        }
+        assert_eq!(
+            data_dir_for("linux", &home, |name| (name == "XDG_DATA_HOME")
+                .then(|| PathBuf::from("relative"))),
+            home.join(".local/share/YDM")
+        );
+        assert_eq!(
+            xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME/我的 下载\"", &home),
+            Some(home.join("我的 下载"))
+        );
+        assert_eq!(
+            xdg_download_dir("XDG_DOWNLOAD_DIR=\"$(ignored)\"", &home),
+            None
+        );
+    }
 
     #[test]
     fn roundtrip_and_defaults_for_missing_fields() {

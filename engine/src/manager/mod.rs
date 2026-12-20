@@ -20,10 +20,10 @@ use tokio::{
 };
 
 pub use self::db::Db;
-use self::db::{NewRow, TaskStore, now};
+use self::db::{NewRow, Placement, TaskStore, now};
 use crate::{
     CancelToken, DownloadRequest, Engine, Error, Output, Progress, ProgressSnapshot, RateLimiter,
-    Result, RetryPolicy, SegmentState, filename::part_path,
+    Result, RetryPolicy, SegmentState, StateStore, filename::part_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -93,7 +93,7 @@ impl fmt::Display for TaskStatus {
 }
 
 /// A task as stored in the database.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskInfo {
     pub id: TaskId,
     pub url: String,
@@ -107,6 +107,8 @@ pub struct TaskInfo {
     pub position: f64,
     pub status: TaskStatus,
     pub connections: usize,
+    /// Request cookies and authorization are only needed by the worker.
+    #[serde(skip_serializing, default)]
     pub headers: Vec<(String, String)>,
     /// Per-task speed limit in bytes/s (0 = none).
     pub rate_limit: u64,
@@ -115,6 +117,9 @@ pub struct TaskInfo {
     pub downloaded: u64,
     pub resumable: Option<bool>,
     pub error: Option<String>,
+    /// Scheduled automatic retry (Unix seconds), if any.
+    #[serde(default)]
+    pub retry_at: Option<i64>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
     /// Category id (see [`crate::category`]).
@@ -134,6 +139,16 @@ pub struct TaskInfo {
     pub overwrite: bool,
 }
 
+impl fmt::Debug for TaskInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskInfo")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("downloaded", &self.downloaded)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What to download from an HLS/DASH playlist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSpec {
@@ -145,6 +160,74 @@ pub struct MediaSpec {
     pub audio: Option<String>,
 }
 
+/// Read-only assessment of a replacement link. Reasons are stable codes,
+/// never transport errors containing signed URLs or request headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshPreview {
+    pub usable: bool,
+    pub resumable_bytes: u64,
+    pub reason: Option<String>,
+    pub server_size: Option<u64>,
+}
+
+impl RefreshPreview {
+    fn accepted(resumable_bytes: u64, server_size: Option<u64>) -> Self {
+        Self {
+            usable: true,
+            resumable_bytes,
+            reason: None,
+            server_size,
+        }
+    }
+
+    fn rejected(reason: impl Into<String>, server_size: Option<u64>) -> Self {
+        Self {
+            usable: false,
+            resumable_bytes: 0,
+            reason: Some(reason.into()),
+            server_size,
+        }
+    }
+
+    fn probe_error(error: Error) -> Self {
+        let reason = match error {
+            Error::Http { status, .. } => format!("http_{status}"),
+            Error::InvalidUrl(_) => "invalid_url".into(),
+            Error::InvalidHeader(_) => "invalid_headers".into(),
+            Error::Drm(_) | Error::Media(_) | Error::Tool(_) => "media_unavailable".into(),
+            _ => "probe_failed".into(),
+        };
+        Self::rejected(reason, None)
+    }
+}
+
+struct RefreshHeaders {
+    headers: Vec<(String, String)>,
+    clear_auth: bool,
+}
+
+impl RefreshHeaders {
+    fn resolve(
+        task: &TaskInfo,
+        next: &crate::Url,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Result<Self> {
+        let changed = crate::download::parse_any_url(&task.url)?.origin() != next.origin();
+        let clear_auth = changed || headers.is_some();
+        let headers = headers.unwrap_or_else(|| {
+            if changed {
+                Vec::new()
+            } else {
+                task.headers.clone()
+            }
+        });
+        Ok(Self {
+            headers,
+            clear_auth,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueInfo {
     pub id: QueueId,
@@ -153,7 +236,7 @@ pub struct QueueInfo {
 }
 
 /// Parameters for [`Manager::add`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NewTask {
     pub url: String,
     pub dir: PathBuf,
@@ -174,6 +257,15 @@ pub struct NewTask {
     /// With `file_name`: replace an existing file of that name. Otherwise
     /// (default) the download is saved as `name (1).ext`, `name (2).ext`...
     pub overwrite: bool,
+}
+
+impl fmt::Debug for NewTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewTask")
+            .field("queue", &self.queue)
+            .field("paused", &self.paused)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NewTask {
@@ -376,7 +468,7 @@ impl Manager {
         if !self.inner.db.queue_exists(t.queue)? {
             return Err(Error::State(format!("no such queue {}", t.queue)));
         }
-        reqwest::Url::parse(&t.url).map_err(|e| Error::InvalidUrl(format!("{}: {e}", t.url)))?;
+        reqwest::Url::parse(&t.url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
         let status = if t.paused {
             TaskStatus::Paused
         } else {
@@ -551,6 +643,17 @@ impl Manager {
         self.inner.db.create_queue(name, max_concurrent.max(1))
     }
 
+    /// Rename a user-created queue without changing task or schedule IDs.
+    pub fn rename_queue(&self, id: QueueId, name: &str) -> Result<()> {
+        self.inner.db.rename_queue(id, name)
+    }
+
+    /// Delete a custom queue only when no task (including history) uses
+    /// it. Callers with external schedules must also check those references.
+    pub fn delete_empty_queue(&self, id: QueueId) -> Result<()> {
+        self.inner.db.delete_empty_queue(id)
+    }
+
     pub fn set_queue_limit(&self, id: QueueId, max_concurrent: usize) -> Result<()> {
         self.inner.db.set_queue_limit(id, max_concurrent)?;
         self.inner.wake.notify_one();
@@ -597,8 +700,7 @@ impl Manager {
         }
     }
 
-    /// Retry every failed task now (e.g. after wake from sleep or when the
-    /// network comes back).
+    /// Explicitly retry all failed tasks, including permanent errors.
     pub fn retry_failed(&self) -> Result<usize> {
         let ids: Vec<TaskId> = self
             .tasks()?
@@ -608,6 +710,29 @@ impl Manager {
             .collect();
         for id in &ids {
             self.resume(*id)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Bring pending automatic retries forward after wake. Never restart
+    /// permanent failures or reset the remaining retry budget.
+    pub fn retry_pending_after_wake(&self) -> Result<usize> {
+        let count = self.queue_retries(i64::MAX)?;
+        if count > 0 {
+            self.inner.wake.notify_one();
+        }
+        Ok(count)
+    }
+
+    fn queue_retries(&self, through: i64) -> Result<usize> {
+        let _running = self.running();
+        let ids = self.inner.db.queue_retries(through)?;
+        for &id in &ids {
+            self.emit(Event::Status {
+                id,
+                status: TaskStatus::Queued,
+                error: None,
+            });
         }
         Ok(ids.len())
     }
@@ -712,27 +837,167 @@ impl Manager {
             if task.status == TaskStatus::Completed {
                 return Err(Error::State("download already completed".into()));
             }
-            let changed = crate::download::parse_any_url(&task.url)?.origin() != next.origin();
-            let clear_auth = changed || headers.is_some();
-            let headers =
-                headers.unwrap_or_else(|| if changed { Vec::new() } else { task.headers });
-            self.inner.db.queue_refresh(id, url, &headers, clear_auth)?;
-            if clear_auth
-                && task.auth_user.is_some()
-                && let Some(store) = self.secret_store()
-                && let Err(error) = store.delete(&secret_key(id))
-            {
-                tracing::warn!(task = %id, %error, "could not clear superseded credentials");
-            }
-            self.emit(Event::Status {
-                id,
-                status: TaskStatus::Queued,
-                error: None,
-            });
-            self.inner.wake.notify_one();
-            Ok(())
+            let request = RefreshHeaders::resolve(&task, &next, headers)?;
+            self.queue_refresh(&task, url, &request)
         })
         .await
+    }
+
+    /// Probe without stopping a worker, changing credentials or writing files.
+    pub async fn preview_refresh(
+        &self,
+        id: TaskId,
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Result<RefreshPreview> {
+        self.check_refresh(id, url, headers, false).await
+    }
+
+    /// Re-probe when the user confirms. An earlier preview is never proof
+    /// that the server, partial file or task still matches.
+    pub async fn refresh_checked(
+        &self,
+        id: TaskId,
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Result<()> {
+        let check = self.check_refresh(id, url, headers, true).await?;
+        if let Some(reason) = check.reason {
+            return Err(Error::State(reason));
+        }
+        Ok(())
+    }
+
+    async fn check_refresh(
+        &self,
+        id: TaskId,
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        commit: bool,
+    ) -> Result<RefreshPreview> {
+        let task = self
+            .task(id)?
+            .ok_or_else(|| Error::State(format!("no such task {id}")))?;
+        match task.status {
+            TaskStatus::Downloading => return Ok(RefreshPreview::rejected("task_busy", None)),
+            TaskStatus::Completed => return Ok(RefreshPreview::rejected("task_completed", None)),
+            _ => {}
+        }
+        let request = match crate::download::parse_any_url(url)
+            .and_then(|next| RefreshHeaders::resolve(&task, &next, headers))
+        {
+            Ok(r) => r,
+            Err(e) => return Ok(RefreshPreview::probe_error(e)),
+        };
+        if let Err(e) = crate::download::header_map(&request.headers) {
+            return Ok(RefreshPreview::probe_error(e));
+        }
+        // Do not hold the scheduler or database mutex over network I/O.
+        let preview = if let Some(spec) = &task.media {
+            let info = match crate::media::inspect_with(
+                self.engine(),
+                url,
+                spec.kind,
+                &request.headers,
+                self.ytdlp().as_deref(),
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(e) => return Ok(RefreshPreview::probe_error(e)),
+            };
+            if info.video.is_empty()
+                || spec
+                    .video
+                    .as_ref()
+                    .is_some_and(|id| !info.video.iter().any(|v| &v.id == id))
+                || spec
+                    .audio
+                    .as_ref()
+                    .is_some_and(|id| !info.audio.iter().any(|a| &a.id == id))
+            {
+                return Ok(RefreshPreview::rejected("media_unavailable", None));
+            }
+            // Media cache ownership and segment digests are checked at download.
+            RefreshPreview::accepted(0, None)
+        } else {
+            let auth = if request.clear_auth {
+                None
+            } else {
+                self.credentials(id)
+            };
+            let info = match self.engine().probe_auth(url, &request.headers, auth).await {
+                Ok(info) => info,
+                Err(e) => return Ok(RefreshPreview::probe_error(e)),
+            };
+            self.check_partial(&task, url, &info)
+        };
+        if preview.usable {
+            let running = self.running();
+            if running.contains_key(&id) || (!commit && self.task(id)?.as_ref() != Some(&task)) {
+                return Ok(RefreshPreview::rejected(
+                    "task_changed",
+                    preview.server_size,
+                ));
+            }
+            if commit {
+                self.queue_refresh(&task, url, &request)?;
+            }
+        }
+        Ok(preview)
+    }
+
+    fn check_partial(
+        &self,
+        task: &TaskInfo,
+        url: &str,
+        info: &crate::RemoteInfo,
+    ) -> RefreshPreview {
+        let store = TaskStore {
+            db: self.inner.db.clone(),
+            id: task.id,
+        };
+        let state = task
+            .target
+            .as_deref()
+            .map_or(Ok(None), |target| store.load(target));
+        match (state, &task.target) {
+            (Ok(None), _) if task.downloaded == 0 => RefreshPreview::accepted(0, info.size),
+            (Ok(Some(saved)), Some(target)) => {
+                match crate::download::check_resume(&saved, url, info, &part_path(target)) {
+                    Ok(true) => RefreshPreview::accepted(saved.downloaded(), info.size),
+                    Err(Error::RemoteChanged) => {
+                        RefreshPreview::rejected("remote_changed", info.size)
+                    }
+                    Err(Error::State(_)) if saved.url != url => {
+                        RefreshPreview::rejected("unverifiable", info.size)
+                    }
+                    _ => RefreshPreview::rejected("partial_changed", info.size),
+                }
+            }
+            _ => RefreshPreview::rejected("partial_changed", info.size),
+        }
+    }
+
+    fn queue_refresh(&self, task: &TaskInfo, url: &str, request: &RefreshHeaders) -> Result<()> {
+        let id = task.id;
+        self.inner
+            .db
+            .queue_refresh(task, url, &request.headers, request.clear_auth)?;
+        if request.clear_auth
+            && task.auth_user.is_some()
+            && let Some(store) = self.secret_store()
+            && let Err(error) = store.delete(&secret_key(id))
+        {
+            tracing::warn!(task = %id, %error, "could not clear superseded credentials");
+        }
+        self.emit(Event::Status {
+            id,
+            status: TaskStatus::Queued,
+            error: None,
+        });
+        self.inner.wake.notify_one();
+        Ok(())
     }
 
     /// Change a task's speed limit (0 = none); applies immediately.
@@ -746,20 +1011,24 @@ impl Manager {
 
     /// Move a task to `index` (0-based) within `queue`.
     pub fn move_task(&self, id: TaskId, queue: QueueId, index: usize) -> Result<()> {
-        if !self.inner.db.queue_exists(queue)? {
-            return Err(Error::State(format!("no such queue {queue}")));
-        }
-        let mut ids: Vec<TaskId> = self
-            .tasks()?
-            .into_iter()
-            .filter(|t| t.queue == queue && t.id != id)
-            .map(|t| t.id)
-            .collect();
-        ids.insert(index.min(ids.len()), id);
-        for (i, tid) in ids.iter().enumerate() {
-            self.inner.db.set_position(*tid, queue, (i + 1) as f64)?;
-        }
-        if let Some(r) = self.running().get_mut(&id) {
+        self.place_task(id, queue, Placement::Index(index))
+    }
+
+    /// Move before another task in the destination queue, or append for
+    /// `None`. A missing, moved or self-referencing anchor fails the move.
+    pub fn move_task_before(
+        &self,
+        id: TaskId,
+        queue: QueueId,
+        before: Option<TaskId>,
+    ) -> Result<()> {
+        self.place_task(id, queue, Placement::Before(before))
+    }
+
+    fn place_task(&self, id: TaskId, queue: QueueId, placement: Placement) -> Result<()> {
+        let mut running = self.running();
+        self.inner.db.move_task(id, queue, placement)?;
+        if let Some(r) = running.get_mut(&id) {
             r.queue = queue;
         }
         self.inner.wake.notify_one();
@@ -834,28 +1103,21 @@ impl Manager {
         if self.inner.shutdown.is_cancelled() {
             return Ok(());
         }
-        let at = now();
-        for id in self.inner.db.due_retries(at)? {
-            if self.inner.db.queue_retry(id, at)? {
-                self.emit(Event::Status {
-                    id,
-                    status: TaskStatus::Queued,
-                    error: None,
-                });
-            }
-        }
+        self.queue_retries(now())?;
         for q in self.inner.db.queues()? {
-            let active = self.running().values().filter(|r| r.queue == q.id).count();
+            // A move cannot change the queue or its order between counting
+            // free slots and claiming the workers selected for those slots.
+            let mut running = self.running();
+            let active = running.values().filter(|r| r.queue == q.id).count();
             let free = q.max_concurrent.saturating_sub(active);
             for id in self.inner.db.queued(q.id)?.into_iter().take(free) {
-                self.start(id)?;
+                self.start(id, &mut running)?;
             }
         }
         Ok(())
     }
 
-    fn start(&self, id: TaskId) -> Result<()> {
-        let mut running = self.running();
+    fn start(&self, id: TaskId, running: &mut HashMap<TaskId, Running>) -> Result<()> {
         let Some(task) = self.task(id)? else {
             return Ok(());
         };
@@ -1070,8 +1332,8 @@ impl Manager {
         let password = if a.keychain {
             match self.secret_store().map(|s| s.get(&secret_key(id))) {
                 Some(Ok(Some(p))) => p,
-                other => {
-                    tracing::warn!(task = %id, ?other, "password not found in keychain");
+                _ => {
+                    tracing::warn!(task = %id, "password not found in keychain");
                     String::new()
                 }
             }

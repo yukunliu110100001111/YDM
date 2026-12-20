@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// What we learned about a remote file.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RemoteInfo {
     /// URL after following redirects.
     #[serde(serialize_with = "ser_url")]
@@ -28,6 +28,16 @@ pub struct RemoteInfo {
     /// `Content-Type`, if sent.
     #[serde(default)]
     pub content_type: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteInfo")
+            .field("final_url", &crate::error::diagnostic_url(&self.final_url))
+            .field("size", &self.size)
+            .field("accepts_ranges", &self.accepts_ranges)
+            .finish_non_exhaustive()
+    }
 }
 
 fn ser_url<S: serde::Serializer>(u: &Url, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -129,7 +139,7 @@ pub async fn probe(
             tracing::debug!(status = %resp.status(), "HEAD failed, falling back to GET");
         }
         Err(e) => {
-            tracing::debug!(error = %e, "HEAD errored, falling back to GET");
+            tracing::debug!(error = %e.without_url(), "HEAD errored, falling back to GET");
         }
     }
 

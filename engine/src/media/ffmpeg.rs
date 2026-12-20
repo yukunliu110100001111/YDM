@@ -10,10 +10,20 @@ use crate::error::{Error, Result};
 
 /// Where to look when `ffmpeg` is not on `PATH` (apps started from Finder get
 /// a minimal `PATH` without Homebrew).
+#[cfg(target_os = "macos")]
 const EXTRA_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+#[cfg(all(unix, not(target_os = "macos")))]
+const EXTRA_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+#[cfg(windows)]
+const EXTRA_DIRS: &[&str] = &[];
 
+#[cfg(target_os = "macos")]
 pub const INSTALL_HINT: &str = "ffmpeg is required to merge videos. Install it with `brew install ffmpeg`, or set its path in Settings.";
+#[cfg(not(target_os = "macos"))]
+pub const INSTALL_HINT: &str =
+    "ffmpeg is required to merge videos. Add ffmpeg to PATH, or set its path in Settings.";
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     p.metadata()
@@ -21,15 +31,33 @@ fn is_executable(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
+        && p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn tool_path(path: &Path, windows: bool) -> PathBuf {
+    if windows && path.extension().is_none() {
+        path.with_extension("exe")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Find an executable: explicit path, then `$PATH`, then common install dirs.
 pub fn find_tool(name: &str, configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = configured.filter(|p| !p.as_os_str().is_empty()) {
-        return is_executable(p).then(|| p.to_path_buf());
+        let candidate = tool_path(p, cfg!(windows));
+        return is_executable(&candidate).then_some(candidate);
     }
+    let name = tool_path(Path::new(name), cfg!(windows));
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
         .chain(EXTRA_DIRS.iter().map(PathBuf::from))
-        .map(|d| d.join(name))
+        .map(|d| d.join(&name))
         .find(|p| is_executable(p))
 }
 
@@ -41,7 +69,10 @@ pub fn find_ffmpeg(configured: Option<&Path>) -> Option<PathBuf> {
 
 /// First line of `ffmpeg -version`.
 pub async fn version(ffmpeg: &Path) -> Result<String> {
-    let out = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = cmd
         .arg("-version")
         .stdin(Stdio::null())
         .output()
@@ -87,6 +118,8 @@ pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<(
     let staging = MergeDir::new(output)?;
     let tmp = staging.0.join("merged.mp4");
     let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-n"]);
     for i in inputs {
@@ -127,6 +160,34 @@ pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<(
 mod tests {
     use super::*;
 
+    #[test]
+    fn platform_executable_suffix_is_added_once() {
+        for name in ["ffmpeg", "ffprobe", "yt-dlp"] {
+            assert_eq!(
+                tool_path(Path::new(name), true),
+                PathBuf::from(format!("{name}.exe"))
+            );
+            assert_eq!(tool_path(Path::new(name), false), Path::new(name));
+        }
+        let exe = Path::new("My Tools/ffmpeg.EXE");
+        assert_eq!(tool_path(exe, true), exe);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn configured_path_accepts_only_windows_executables() {
+        let dir = std::env::temp_dir().join(format!("ydm-ff-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("ffmpeg.exe");
+        let script = dir.join("ffmpeg.cmd");
+        std::fs::write(&exe, []).unwrap();
+        std::fs::write(&script, []).unwrap();
+        assert_eq!(find_tool("ffmpeg", Some(&dir.join("ffmpeg"))), Some(exe));
+        assert_eq!(find_tool("ffmpeg", Some(&script)), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn configured_path_must_be_executable() {
         let dir = std::env::temp_dir().join(format!("ydm-ff-{}", std::process::id()));

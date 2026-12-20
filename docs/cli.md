@@ -129,7 +129,7 @@ ydm task [--db FILE] <COMMAND>
 
 Persistent downloads and queues, stored in SQLite, the same way the app manages them. Unlike `ydm download`, tasks survive across runs and can be organized in queues.
 
-> The default database is shared with the app (`~/Library/Application Support/YDM/ydm.db` on macOS, `~/.local/share/YDM/ydm.db` on Linux). Use `--db` or `YDM_DB` for a separate list. Only one manager may edit or run a database at once. While the app or a runner owns it, `list` and `queues` still work as read-only snapshots. Use the owning app for changes or stop the running CLI with Ctrl-C.
+> The default database is shared with the app (`~/Library/Application Support/YDM/ydm.db` on macOS, `~/.local/share/YDM/ydm.db` by default on Linux, `%LOCALAPPDATA%\YDM\ydm.db` on Windows). Use `--db` or `YDM_DB` for a separate list. Only one manager may edit or run a database at once. While the app or a runner owns it, `list` and `queues` still work as read-only snapshots. Use the owning app for changes or stop the running CLI with Ctrl-C.
 >
 > Downloads progress while the desktop app or `ydm task run` is active. The run command waits through scheduled retries. It exits with code 1 if a task in that run failed or needs a new link. Earlier failures outside the batch do not affect its exit code.
 
@@ -207,6 +207,7 @@ while read -r u; do ydm task add "$u" -d ~/Papers; done < papers.txt
 
 | Variable | Meaning |
 |----------|---------|
+| `YDM_DATA_DIR` | Override the app data directory shared with the CLI. A CLI database override takes priority. |
 | `YDM_DB` | Database for `ydm task` (overridden by `--db`). |
 | `YDM_PASSWORD` | Default for `--password`. |
 | `YDM_FFMPEG` | ffmpeg to use for video. |

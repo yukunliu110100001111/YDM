@@ -124,6 +124,11 @@ pub(crate) struct NewRow<'a> {
     pub overwrite: bool,
 }
 
+pub(super) enum Placement {
+    Index(usize),
+    Before(Option<TaskId>),
+}
+
 /// A path is not a permanent file identity. For a live partial only the
 /// file identity and preallocated length are stable across crash recovery.
 /// For completed files, also protect in-place edits since completion.
@@ -131,6 +136,14 @@ fn file_stamp(path: &Path, finished: bool) -> Option<String> {
     let m = path.symlink_metadata().ok()?;
     if !m.is_file() {
         return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
     }
     #[cfg(unix)]
     let identity = {
@@ -233,15 +246,90 @@ impl Db {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Preserve the ID high water mark in older databases without rebuilding
+    /// tables to add AUTOINCREMENT. Always called in the deletion transaction.
+    fn remember_deleted(tx: &rusqlite::Transaction<'_>, key: &str, id: i64) -> Result<()> {
+        if tx.execute(
+            "INSERT INTO meta(key,value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER), ?2)",
+            params![key, id],
+        )? != 1
+        {
+            return Err(Error::State("could not reserve deleted ID".into()));
+        }
+        Ok(())
+    }
+
     // ---- queues ----------------------------------------------------------
 
     pub fn create_queue(&self, name: &str, max_concurrent: usize) -> Result<QueueId> {
         let c = self.lock();
         c.execute(
-            "INSERT INTO queues (name, max_concurrent) VALUES (?1, ?2)",
+            "INSERT INTO queues (id, name, max_concurrent)
+             VALUES (MAX(COALESCE((SELECT MAX(id) FROM queues), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                   WHERE key='highest_deleted_queue'), 0)) + 1,
+                     ?1, ?2)",
             params![name, max_concurrent as i64],
         )?;
         Ok(QueueId(c.last_insert_rowid()))
+    }
+
+    fn require_custom_queue(tx: &rusqlite::Transaction<'_>, id: QueueId) -> Result<()> {
+        if id == super::DEFAULT_QUEUE {
+            return Err(Error::State("queue_default".into()));
+        }
+        if !tx
+            .prepare("SELECT 1 FROM queues WHERE id=?1")?
+            .exists([id.0])?
+        {
+            return Err(Error::State("queue_not_found".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rename_queue(&self, id: QueueId, name: &str) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        Self::require_custom_queue(&tx, id)?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::State("queue_name_empty".into()));
+        }
+        if name.chars().count() > 64 {
+            return Err(Error::State("queue_name_too_long".into()));
+        }
+        // Existing CLI-created names may include surrounding Unicode whitespace.
+        {
+            let mut names = tx.prepare("SELECT name FROM queues WHERE id<>?1")?;
+            for other in names.query_map([id.0], |row| row.get::<_, String>(0))? {
+                if other?.trim() == name {
+                    return Err(Error::State("queue_name_taken".into()));
+                }
+            }
+        }
+        if tx.execute("UPDATE queues SET name=?2 WHERE id=?1", params![id.0, name])? != 1 {
+            return Err(Error::State("queue_not_found".into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn delete_empty_queue(&self, id: QueueId) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        Self::require_custom_queue(&tx, id)?;
+        if tx.execute(
+            "DELETE FROM queues WHERE id=?1 AND NOT EXISTS
+             (SELECT 1 FROM tasks WHERE queue_id=?1)",
+            [id.0],
+        )? != 1
+        {
+            return Err(Error::State("queue_not_empty".into()));
+        }
+        Self::remember_deleted(&tx, "highest_deleted_queue", id.0)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_queue_limit(&self, id: QueueId, max_concurrent: usize) -> Result<()> {
@@ -294,10 +382,16 @@ impl Db {
             [t.queue.0],
             |r| r.get(0),
         )?;
+        // SQLite normally recycles the highest deleted rowid. A delayed
+        // command (including a move relative to an anchor) must never be
+        // applied to a different task. This also covers pre-existing tables.
         c.execute(
-            "INSERT INTO tasks (url, dir, file_name, queue_id, position, status, connections,
+            "INSERT INTO tasks (id, url, dir, file_name, queue_id, position, status, connections,
                                 headers, created_at, category, media, auth, checksum, overwrite)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             VALUES (MAX(COALESCE((SELECT MAX(id) FROM tasks), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                   WHERE key='highest_deleted_task'), 0)) + 1,
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 t.url,
                 t.dir.to_string_lossy(),
@@ -348,6 +442,7 @@ impl Db {
             downloaded: r.get::<_, i64>("downloaded")? as u64,
             resumable: r.get::<_, Option<bool>>("resumable")?,
             error: r.get("error")?,
+            retry_at: migrated(r, "retry_at", None)?,
             created_at: r.get("created_at")?,
             completed_at: r.get("completed_at")?,
             category: migrated(r, "category", "other".to_string())?,
@@ -458,12 +553,21 @@ impl Db {
         )? == 1)
     }
 
-    pub(super) fn queue_retry(&self, id: TaskId, at: i64) -> Result<bool> {
-        Ok(self.lock().execute(
-            "UPDATE tasks SET status='queued', error=NULL, retry_at=NULL
-             WHERE id=?1 AND status='failed' AND retry_at<=?2",
-            params![id.0, at],
-        )? == 1)
+    /// Keep the check and claim in a single statement. The retry counter
+    /// survives both scheduled retries and early retries after wake.
+    pub(super) fn queue_retries(&self, through: i64) -> Result<Vec<TaskId>> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let ids = tx
+            .prepare(
+                "UPDATE tasks SET status='queued', error=NULL, retry_at=NULL
+                 WHERE status='failed' AND retry_at IS NOT NULL AND retry_at<=?1
+                 RETURNING id",
+            )?
+            .query_map([through], |row| Ok(TaskId(row.get(0)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Failed tasks whose automatic retry time has come.
@@ -608,17 +712,35 @@ impl Db {
 
     pub(super) fn queue_refresh(
         &self,
-        id: TaskId,
+        task: &TaskInfo,
         url: &str,
         headers: &[(String, String)],
         clear_auth: bool,
     ) -> Result<()> {
         let json = serde_json::to_string(headers).map_err(|e| Error::State(e.to_string()))?;
-        self.lock().execute(
+        // A probe may span a pause, retry, edit or removal. Compare the
+        // snapshot in the same transaction that replaces the request.
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE id=?1",
+                [task.id.0],
+                Self::row_to_task,
+            )
+            .optional()?;
+        if current.as_ref() != Some(task) {
+            return Err(Error::State("task_changed".into()));
+        }
+        let changed = tx.execute(
             "UPDATE tasks SET url=?2, headers=?3, auth=CASE WHEN ?4 THEN NULL ELSE auth END,
                 status='queued', error=NULL, retry_at=NULL, auto_retries=0 WHERE id=?1",
-            params![id.0, url, json, clear_auth],
+            params![task.id.0, url, json, clear_auth],
         )?;
+        if changed != 1 {
+            return Err(Error::State("task_changed".into()));
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -646,9 +768,71 @@ impl Db {
         Ok(())
     }
 
+    /// Resolve an anchor against the full queue and commit both queue orders
+    /// together. A stale UI snapshot must not turn a missing anchor into "last".
+    pub(super) fn move_task(&self, id: TaskId, queue: QueueId, placement: Placement) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let (source, old_position) = tx
+            .query_row(
+                "SELECT queue_id, position FROM tasks WHERE id=?1",
+                [id.0],
+                |r| Ok((QueueId(r.get(0)?), r.get::<_, f64>(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::State(format!("no such task {id}")))?;
+        if !tx
+            .prepare("SELECT 1 FROM queues WHERE id=?1")?
+            .exists([queue.0])?
+        {
+            return Err(Error::State(format!("no such queue {queue}")));
+        }
+        {
+            let mut rows = tx.prepare(
+                "SELECT id, position FROM tasks WHERE queue_id=?1 AND id<>?2 ORDER BY position, id",
+            )?;
+            let mut update = tx.prepare("UPDATE tasks SET queue_id=?2, position=?3 WHERE id=?1")?;
+            for q in std::iter::once(queue).chain((source != queue).then_some(source)) {
+                let mut order = rows
+                    .query_map(params![q.0, id.0], |r| {
+                        Ok((TaskId(r.get(0)?), r.get::<_, f64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if q == queue {
+                    let index = match placement {
+                        Placement::Index(i) => i.min(order.len()),
+                        Placement::Before(None) => order.len(),
+                        Placement::Before(Some(anchor)) => order
+                            .iter()
+                            .position(|&(i, _)| i == anchor)
+                            .ok_or_else(|| {
+                                Error::State(format!("invalid anchor {anchor} in queue {queue}"))
+                            })?,
+                    };
+                    order.insert(index, (id, old_position));
+                }
+                for (i, (task, old)) in order.into_iter().enumerate() {
+                    let position = (i + 1) as f64;
+                    if old == position && (task != id || source == queue) {
+                        continue;
+                    }
+                    if update.execute(params![task.0, q.0, position])? != 1 {
+                        return Err(Error::State(format!("could not move task {task}")));
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_task(&self, id: TaskId) -> Result<()> {
-        self.lock()
-            .execute("DELETE FROM tasks WHERE id = ?1", [id.0])?;
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        if tx.execute("DELETE FROM tasks WHERE id = ?1", [id.0])? == 1 {
+            Self::remember_deleted(&tx, "highest_deleted_task", id.0)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

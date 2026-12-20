@@ -85,35 +85,64 @@ pub fn from_url(url: &reqwest::Url) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Make a name safe to use as a single path component on macOS.
+/// Windows device names remain reserved before an extension, even with
+/// spaces or superscript digits. Keep generated names portable.
+fn reserved_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+/// Make a name safe to use as a single path component on all desktop targets.
 pub fn sanitize(name: &str) -> String {
     // Take only the last component of anything path-like.
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = base
         .chars()
         .map(|c| match c {
-            ':' | '\0' => '_',
+            ':' | '<' | '>' | '"' | '|' | '?' | '*' => '_',
             c if c.is_control() => '_',
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim();
-    let mut out = if trimmed.is_empty() {
-        FALLBACK_NAME.to_string()
-    } else {
-        trimmed.to_string()
-    };
-    // APFS limit is 255 UTF-8 bytes; leave room for " (999).part.ydm".
-    const MAX: usize = 230;
-    if out.len() > MAX {
-        let (stem, ext) = split_ext(&out);
-        let ext = ext.to_string();
-        let mut stem = stem.to_string();
-        while stem.len() + ext.len() > MAX {
-            stem.pop();
-        }
-        out = stem + &ext;
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return FALLBACK_NAME.to_string();
     }
+    // Leave room under 255 bytes for numbering, state and temporary suffixes.
+    // An extension can itself exceed this limit. Only preserve it if at
+    // least one full UTF-8 character of the stem also fits.
+    const MAX: usize = 230;
+    let (stem, ext) = split_ext(trimmed);
+    let end = stem.floor_char_boundary(MAX.saturating_sub(ext.len()));
+    let mut out = if end > 0 {
+        format!("{}{ext}", &stem[..end])
+    } else {
+        trimmed[..trimmed.floor_char_boundary(MAX)].to_string()
+    };
+    if reserved_device(&out) {
+        out.insert(0, '_');
+        out.truncate(out.floor_char_boundary(MAX));
+    }
+    out.truncate(
+        out.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+            .len(),
+    );
     out
 }
 
@@ -154,6 +183,31 @@ fn append_suffix(p: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_names_avoid_devices_and_truncate_at_character_boundaries() {
+        assert_eq!(sanitize(r#"a<>:"|?*b. "#), "a_______b");
+        for name in [
+            "NUL",
+            "aUx.txt",
+            "con .tar.gz",
+            "COM1",
+            "lpt².bin",
+            "CONOUT$",
+        ] {
+            assert_eq!(sanitize(name), format!("_{name}"));
+        }
+        assert_eq!(sanitize("com10.zip"), "com10.zip");
+        let long = sanitize(&format!("{}.zip", "🦀".repeat(90)));
+        assert!(long.len() <= 230 && long.ends_with(".zip"));
+        for len in [225, 228, 229, 230, 231, 1024] {
+            let name = sanitize(&format!("汉.{}", "x".repeat(len)));
+            assert!(name.starts_with('汉') && name.len() <= 230);
+            assert!(numbered(&name, 9999).len() + ".part.ydm".len() <= 255);
+        }
+        let long_ext = sanitize(&format!("x.{}", "汉".repeat(1000)));
+        assert!(long_ext.starts_with("x.汉") && long_ext.len() <= 230);
+    }
 
     #[test]
     fn content_disposition() {

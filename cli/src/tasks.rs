@@ -105,14 +105,7 @@ fn default_db() -> PathBuf {
     if let Some(p) = std::env::var_os("YDM_DB") {
         return PathBuf::from(p);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/YDM/ydm.db")
-    } else {
-        home.join(".local/share/YDM/ydm.db")
-    }
+    engine::settings::data_dir().join("ydm.db")
 }
 
 fn parse_rate(s: &str) -> Option<u64> {

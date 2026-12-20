@@ -10,14 +10,21 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{engine, fast_retry, file_sha, tempdir};
+#[cfg(unix)]
+use common::file_sha;
+use common::{engine, fast_retry, tempdir};
 use engine::media::{self, MediaKind, MediaRequest};
 use engine::{CancelToken, Error, Progress};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
-use testserver::{TestServer, media as tsm};
+use testserver::TestServer;
+#[cfg(unix)]
+use testserver::media as tsm;
 
+#[cfg(unix)]
 const SEG: u64 = 32 * 1024;
 
+#[cfg(unix)]
 fn fake_ffmpeg(dir: &Path) -> PathBuf {
     let p = dir.join("fake-ffmpeg");
     std::fs::write(
@@ -34,6 +41,7 @@ fn fake_ffmpeg(dir: &Path) -> PathBuf {
     p
 }
 
+#[cfg(unix)]
 fn sha(parts: &[Vec<u8>]) -> Vec<u8> {
     let mut h = Sha256::new();
     for p in parts {
@@ -44,7 +52,13 @@ fn sha(parts: &[Vec<u8>]) -> Vec<u8> {
 
 fn request(url: String, dir: &Path) -> MediaRequest {
     let mut r = MediaRequest::new(url, MediaKind::Hls, dir.join("video.mp4"));
-    r.ffmpeg = Some(fake_ffmpeg(dir));
+    #[cfg(unix)]
+    let tool = fake_ffmpeg(dir);
+    // The portable tests stop before invocation. Tests that need the shell
+    // stand-in to merge files run on Unix, real ffmpeg runs on both.
+    #[cfg(windows)]
+    let tool = std::env::current_exe().unwrap();
+    r.ffmpeg = Some(tool);
     r.retry = fast_retry();
     r.connections = 4;
     r
@@ -58,6 +72,7 @@ async fn run(req: &MediaRequest) -> (Result<PathBuf, Error>, engine::ProgressSna
 
 // Leave fully fetched parts behind, as happens when merging fails or there is
 // no room for the final file. The next request must prove they still match.
+#[cfg(unix)]
 async fn fail_merge(req: &MediaRequest) {
     let mut fail = req.clone();
     fail.ffmpeg = Some(PathBuf::from("/usr/bin/false"));
@@ -67,6 +82,7 @@ async fn fail_merge(req: &MediaRequest) {
     assert_eq!(progress.parts_done, progress.parts_total);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn media_other_source_never_reuses_previous_parts() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -87,6 +103,7 @@ async fn media_other_source_never_reuses_previous_parts() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn media_same_url_new_playlist_rechecks_cache() {
     let src = tempdir("media-playlists");
@@ -109,6 +126,7 @@ async fn media_same_url_new_playlist_rechecks_cache() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn media_same_manifest_new_dash_quality_invalidates_all_parts() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -131,6 +149,7 @@ async fn media_same_manifest_new_dash_quality_invalidates_all_parts() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn media_same_length_damaged_part_is_refetched() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -157,6 +176,7 @@ async fn media_same_length_damaged_part_is_refetched() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn media_merge_preserves_unrelated_sibling_and_existing_output() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -199,6 +219,7 @@ async fn media_redirect_resolves_relative_urls_against_final_location() {
     assert_eq!(info.video[0].id, format!("{}/hls/v1/index.m3u8", srv.url()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn media_cleanup_only_discards_its_own_idle_workspace() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -255,6 +276,7 @@ async fn media_very_low_rate_does_not_block_cancel_or_unlock_early() {
     assert!(!media::work_dir(&req.output).exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hls_best_quality_with_separate_audio() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -284,6 +306,7 @@ async fn hls_best_quality_with_separate_audio() {
     assert!(!media::work_dir(&out).exists(), "work dir cleaned up");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hls_selected_quality_and_init_section() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -305,6 +328,7 @@ async fn hls_selected_quality_and_init_section() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hls_media_playlist_with_byte_ranges() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -321,6 +345,7 @@ async fn hls_media_playlist_with_byte_ranges() {
     assert_eq!(snap.parts_total, 7);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hls_failed_segment_is_retried() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -336,6 +361,7 @@ async fn hls_failed_segment_is_retried() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hls_aes128_segments_are_decrypted() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -394,13 +420,19 @@ async fn missing_ffmpeg_fails_before_downloading() {
         return; // the env override wins over the request
     }
     let (r, snap) = run(&req).await;
+    let hint = if cfg!(target_os = "macos") {
+        "brew install ffmpeg"
+    } else {
+        "Add ffmpeg to PATH"
+    };
     assert!(
-        matches!(r, Err(Error::Tool(ref m)) if m.contains("brew install ffmpeg")),
+        matches!(r, Err(Error::Tool(ref m)) if m.contains(hint)),
         "{r:?}"
     );
     assert_eq!(snap.downloaded, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hls_pause_and_resume_keeps_finished_segments() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -547,6 +579,7 @@ async fn real_ffmpeg_merges_hls_into_mp4() {
     assert!((duration - 4.0).abs() < 0.5, "duration {duration}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn manager_runs_video_tasks_and_expired_links_need_refresh() {
     use engine::manager::Db;
@@ -630,6 +663,7 @@ async fn manager_runs_video_tasks_and_expired_links_need_refresh() {
 }
 
 /// Stand-in yt-dlp: records its arguments and prints a canned `-J` result.
+#[cfg(unix)]
 fn fake_ytdlp(dir: &Path, json: &str) -> PathBuf {
     let info = dir.join("info.json");
     std::fs::write(&info, json).unwrap();
@@ -648,6 +682,7 @@ fn fake_ytdlp(dir: &Path, json: &str) -> PathBuf {
     p
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ytdlp_page_downloads_best_video_and_audio() {
     let srv = TestServer::spawn_local().await.unwrap();
@@ -707,6 +742,7 @@ async fn ytdlp_page_downloads_best_video_and_audio() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ytdlp_drm_and_missing_tool() {
     let dir = tempdir("ytdlp-drm");
@@ -729,6 +765,7 @@ async fn ytdlp_drm_and_missing_tool() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dash_all_segment_addressing_modes() {
     let srv = TestServer::spawn_local().await.unwrap();

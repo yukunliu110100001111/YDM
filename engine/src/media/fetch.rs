@@ -141,7 +141,7 @@ async fn fetch_with_retry(
             Err(e) if e.is_retryable() && attempt < ctx.retry.max_retries => {
                 attempt += 1;
                 let delay = ctx.retry.delay(attempt);
-                tracing::warn!(url = %part.url, error = %e, attempt, "retrying media segment");
+                tracing::warn!(url = %crate::error::diagnostic_url(&part.url), error = %e, attempt, "retrying media segment");
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
@@ -224,7 +224,8 @@ async fn key_for(
     let body = resp.bytes().await?;
     let key: [u8; 16] = body.as_ref().try_into().map_err(|_| {
         Error::Media(format!(
-            "AES-128 key at {uri} is {} bytes, expected 16",
+            "AES-128 key at {} is {} bytes, expected 16",
+            crate::error::diagnostic_url(uri),
             body.len()
         ))
     })?;
@@ -285,7 +286,8 @@ async fn fetch_one(
         {
             return Err(Error::InvalidResponse(format!(
                 "segment {} returned {written} of {} bytes",
-                part.url, r.length
+                crate::error::diagnostic_url(&part.url),
+                r.length
             )));
         }
         if let Some(c) = cipher.take() {
