@@ -249,7 +249,8 @@ export const api = {
   resumeTask: (id: number) => invoke<void>("resume_task", { id }),
   removeTask: (id: number, deleteFile: boolean) =>
     invoke<void>("remove_task", { id, deleteFile }),
-  refreshTaskUrl: (id: number, url: string) => invoke<void>("refresh_task_url", { id, url }),
+  refreshTaskUrl: (id: number, url: string, headers?: [string, string][]) =>
+    invoke<void>("refresh_task_url", { id, url, headers: headers ?? null }),
   restartTask: (id: number) => invoke<void>("restart_task", { id }),
   setTaskRateLimit: (id: number, bps: number) => invoke<void>("set_task_rate_limit", { id, bps }),
   setTaskCategory: (id: number, category: string) =>

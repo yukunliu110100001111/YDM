@@ -41,7 +41,8 @@ IDM 是 Windows 上最好用的下载工具之一，但它从来没有 Mac 版�
 - 每个文件 1 到 32 个连接（默认 8 个），直接写进一个预分配的文件，下载完不需要拼接碎片。
 - 动态分段：先下完的连接会接手剩余最多的那一段的一半；自动发现慢连接并重连。
 - 每个服务器的连接数上限，遇到 `429`/`503` 自动降速退避；超时、连接重置、`5xx` 按指数退避重试。
-- 续传前用 `If-Range`（ETag 或 Last-Modified）确认服务器上的文件没变。
+- 续传时使用可用的版本标识发送 `If-Range`。更换地址后，只有来源、路径、文件大小和强 ETag 匹配且仍支持分段才复用已下载内容。无法确认时保留断点。
+- 续传沿用原覆盖设置，校验通过后才替换旧文件。自动编号保存需要目标文件系统支持硬链接。详见[可靠性修复与验证记录](docs/reliability.md)。
 - 全局和单个任务限速，下载过程中随时调整。
 - 代理（跟随系统、HTTP、HTTPS、SOCKS5）、HTTP Basic/Digest 登录、FTP、下载后 MD5/SHA-256 校验。
 - 下载完成的文件和 Safari 下载的一样带上 macOS 隔离标记和来源地址，Gatekeeper 照常检查。
@@ -147,7 +148,7 @@ ydm grab 'https://example.com/downloads/' -e zip,pdf --depth 1     # 抓取网�
 需要：
 
 - macOS 13+ 和 Xcode 命令行工具（`xcode-select --install`）；构建 Safari 扩展需要完整的 Xcode。
-- [Rust](https://rustup.rs) 1.85 或更新
+- [Rust](https://rustup.rs) 1.94 或更新
 - [Node.js](https://nodejs.org) 22（构建界面）
 
 ```sh

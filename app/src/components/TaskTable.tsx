@@ -7,6 +7,7 @@ import {
   formatDuration,
   formatSpeed,
   percentLabel,
+  rangeIds,
   type EmptyKind,
   type Row,
   type SortKey,
@@ -63,7 +64,7 @@ export default function TaskTable(p: Props) {
   const t = useT();
   const parent = useRef<HTMLDivElement>(null);
   const [widths, setWidths] = useState(loadWidths);
-  const [anchor, setAnchor] = useState<number | null>(null);
+  const [anchorId, setAnchorId] = useState<number | null>(null);
   const [dragId, setDragId] = useState<number | null>(null);
   const virt = useVirtualizer({
     count: p.rows.length,
@@ -97,16 +98,17 @@ export default function TaskTable(p: Props) {
     window.addEventListener("mouseup", up);
   };
 
-  const click = (e: React.MouseEvent, index: number, id: number) => {
+  const click = (e: React.MouseEvent, id: number) => {
     const next = new Set(e.metaKey || e.ctrlKey ? p.selected : []);
-    if (e.shiftKey && anchor != null) {
-      const [a, b] = [Math.min(anchor, index), Math.max(anchor, index)];
-      for (let i = a; i <= b; i++) next.add(p.rows[i].task.id);
+    if (e.shiftKey) {
+      const anchor = anchorId != null && p.selected.has(anchorId) ? anchorId : null;
+      for (const rowId of rangeIds(p.rows, anchor, id)) next.add(rowId);
+      if (anchor == null) setAnchorId(id);
     } else if ((e.metaKey || e.ctrlKey) && p.selected.has(id)) {
       next.delete(id);
     } else {
       next.add(id);
-      setAnchor(index);
+      setAnchorId(id);
     }
     p.onSelect(next);
   };
@@ -147,7 +149,7 @@ export default function TaskTable(p: Props) {
                   transform: `translateY(${vi.start - HEAD_HEIGHT - LIST_GAP}px)`,
                   height: ROW_HEIGHT,
                 }}
-                onClick={(e) => click(e, vi.index, id)}
+                onClick={(e) => click(e, id)}
                 onDoubleClick={() => p.onOpen(r)}
                 draggable={p.reorderQueue != null}
                 onDragStart={(e) => {

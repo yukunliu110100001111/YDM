@@ -52,8 +52,8 @@ YDM checks the address right away and shows the size, whether the server support
 - **Category**, which is picked automatically from the file extension.
 - **Connections**: 1 to 32 (8 by default). More connections help when the server limits the speed of each connection. Some servers allow only a few connections, and YDM backs off automatically when they push back.
 - **Queue** and **Start immediately**. Untick it to add the download paused, for example to start it later with a [schedule](#scheduled-downloads).
-- **Login**: a user name and password for HTTP Basic or Digest, or FTP. This section opens by itself when the server answers `401`. Passwords are stored in the macOS Keychain, not in YDM's database.
-- **Checksum**: paste `sha256:<hex>`, `md5:<hex>` or just the hex value. YDM checks the finished file and marks the download as failed if it doesn't match (the file is kept).
+- **Login**: a user name and password for HTTP Basic or Digest, or FTP. This section opens by itself when the server answers `401`. The app uses the macOS Keychain when available. If saving there fails, the password can be stored in YDM's database. Protect local data and backups.
+- **Checksum**: paste `sha256:<hex>`, `md5:<hex>` or just the hex value. YDM verifies the temporary file first. A mismatch fails the download and keeps a copy at a free name for inspection.
 
 If the server does not support resuming, the dialog says so. Such downloads use a single connection and start over if they are interrupted.
 
@@ -62,11 +62,11 @@ If the server does not support resuming, the dialog says so. Such downloads use 
 ## Managing downloads
 
 - **Pause / resume:** select downloads and press **Space**, or use the toolbar. **Pause All** and **Resume All** act on everything.
-- **Remove:** **⌘⌫** or **Delete**. You can also delete the downloaded file. Removing an unfinished download always deletes its partial data.
+- **Remove** uses **⌘⌫** or **Delete**. The confirmation lists the selected visible tasks. Removing an unfinished download clears its identified progress. If YDM cannot verify ownership of a finished file, remove the history entry with file deletion unchecked.
 - **Open / Show in Finder:** **Return** opens a finished file; **⌘R** shows it in Finder. Both are also buttons in the details panel.
 - **Per-download speed limit:** type a value such as `512K` or `2M` in the details panel (empty means unlimited). It takes effect immediately.
-- **Refresh Address:** when a link expires (common with signed CDN links), get a new link for the same file from the website, then paste it into **Refresh Address** in the details panel. YDM continues from where it stopped. If the browser extension captures a new download with the same name, the New Download dialog offers **Use this link to refresh** instead.
-- **Download Again:** if the file on the server changed, or the checksum or size didn't match, resuming can't succeed. **Download Again** starts over from the beginning. A finished file is kept and the new one gets its own name.
+- **Refresh Address** accepts a replacement link. Browser captures can also supply fresh request headers. Resuming a partial file from a changed URL requires the same origin, path, length and strong ETag, plus range support. An unverified replacement leaves your progress intact. Try another link or choose **Download Again** to start over.
+- **Download Again:** if the file on the server changed, or the checksum or size didn't match, resuming can't succeed. **Download Again** starts over from the beginning. YDM keeps a finished copy unless you chose to overwrite it. Verification happens before replacement.
 
 **Resume after anything.** YDM saves the progress of every connection at least once a second. After a crash, a forced quit, a restart or sleep, open YDM and your downloads continue where they were (downloads that were running start again automatically). Before resuming, YDM asks the server whether the file is still the same (`If-Range`). If it changed, the download stops with a clear message instead of producing a corrupt file.
 
@@ -92,13 +92,15 @@ If the server does not support resuming, the dialog says so. Such downloads use 
 2. In **Settings → Schedule**, click **Add schedule**, pick the queue, and set a **Start at** time, a **Stop at** time, or both (24-hour `HH:MM`). Choose days of the week, or none for every day.
 3. Optionally, pick what happens **when the queue is done**: nothing, sleep, shut down, or quit YDM.
 
-Starting resumes every paused download in the queue. Stopping pauses the queue's running and queued downloads (their progress is kept). If the Mac was asleep at the scheduled time, YDM catches up within an hour after waking.
+Starting resumes every paused download in the queue. Stopping pauses running and queued downloads, including pending automatic retries. If the Mac was asleep at the scheduled time, YDM catches up within an hour after waking.
 
-When a "when done" action is due, YDM shows a 60-second countdown that you can cancel.
+A completion action requires a schedule that resumed real work and a queue that completed successfully. Changing the schedule, interrupting a task or changing the queue cancels the pending action. YDM checks for other downloads and pending retries during the 60-second countdown and at its end. You can cancel during the countdown.
 
 - **Sleep** needs no special permission.
-- **Shut down** asks macOS to shut down through *System Events*. The first time, macOS asks whether YDM may control *System Events*; you can change this later in **System Settings → Privacy & Security → Automation**. Apps with unsaved documents can still block the shutdown. YDM saves all download progress first.
+- **Shut down** asks macOS to shut down through *System Events*. The first time, macOS asks whether YDM may control *System Events*; you can change this later in **System Settings → Privacy & Security → Automation**. Apps with unsaved documents can still block the shutdown. If shutdown is declined, the manager remains available.
 - **Quit YDM** just quits; downloads continue the next time you open it.
+
+Automatic numbering and non-overwriting publication require a destination that supports hard links. If publication fails on an external volume, choose a compatible download folder.
 
 ## Video
 
@@ -108,7 +110,7 @@ YDM downloads HLS (`.m3u8`) and DASH (`.mpd`) streams and saves them as `.mp4`. 
 - With the browser extension, a **Download this video** button appears over web video players, and the toolbar popup lists media found on the page.
 - For sites that need more work to find the real video address, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`) and turn on **Use yt-dlp for video sites** in **Settings → Video**. You can then paste the page address. YDM uses yt-dlp only to find the addresses and downloads the streams itself with multiple connections.
 
-Segments are downloaded in parallel with the same connection limits and speed limits as normal downloads. Pausing keeps finished segments, so resuming only fetches the missing ones. Standard AES-128 encryption (with the key published in the playlist) is supported.
+Segments are downloaded in parallel with the same connection limits and speed limits as normal downloads. YDM checks the manifest, selected tracks and local hashes before reusing saved segments. If you have an older unmarked work folder, move it aside or choose a fresh name. Standard AES-128 encryption (with the key published in the playlist) is supported.
 
 **DRM.** YDM does not download DRM-protected video (Widevine, FairPlay, PlayReady, SAMPLE-AES) and never will. It detects DRM and tells you the video can't be downloaded. Live streams are not supported either. Details are in [video.md](video.md) (in Chinese).
 
@@ -160,7 +162,9 @@ Open with **⌘,** or the gear button.
 - **Watch the clipboard for download links** (off by default). When it's on and you copy a link whose extension is in the capture list (or an `.m3u8`/`.mpd` link), YDM opens the New Download dialog. YDM reads the clipboard once a second while this is on.
 - **Browser integration** status for each installed browser, and **Repair browser integration**. See [browser-extension.md](browser-extension.md).
 
-### Video
+#Automatic numbering and non-overwriting publication require a destination that supports hard links. If publication fails on an external volume, choose a compatible download folder.
+
+## Video
 - The **ffmpeg** and **yt-dlp** paths (automatic by default), and whether to use yt-dlp for video sites.
 
 ### Schedule
@@ -205,7 +209,7 @@ Click to select, ⌘-click to add or remove a download, and Shift-click to selec
 | Socket the browser extension talks to | `~/Library/Application Support/YDM/ydm.sock` |
 | Logs (one file per day) | `~/Library/Logs/YDM/` |
 | Unfinished downloads | next to the final file, as `name.ext.part` (video: a `name.mp4.ydm-media/` folder) |
-| Passwords | macOS Keychain, service `YDM` |
+| Passwords | macOS Keychain, service `YDM`, with local database fallback |
 
 `YDM_DATA_DIR` moves the data folder (useful for testing).
 

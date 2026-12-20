@@ -6,12 +6,15 @@ import {
   formatDuration,
   matchesView,
   parseRate,
+  rangeIds,
   sortRows,
+  taskFields,
+  visibleSelection,
   type Row,
 } from "./format";
 import { emptyKind, matchesSearch, percentLabel, summarize } from "./format";
 import { isBatchTemplate, parseExtensions, streamLabel, validChecksum, validTime, videoFileName } from "./format";
-import type { TaskInfo } from "./api";
+import type { Capture, MediaProbe, ProbeResult, TaskInfo } from "./api";
 
 const task = (over: Partial<TaskInfo>): TaskInfo => ({
   id: 1,
@@ -167,5 +170,51 @@ describe("toolbar and list helpers", () => {
     expect(percentLabel(1000, 1000, false)).toBe("100%");
     expect(percentLabel(5, null, true)).toBe("100%");
     expect(percentLabel(5, null, false)).toBe("");
+  });
+});
+
+describe("task selection after filtering or sorting", () => {
+  const rows = [3, 5, 2, 1].map((id) => ({ task: task({ id }) }));
+
+  it("only keeps IDs shown in the current view, even for an empty search result", () => {
+    const selected = new Set([1, 5, 4]);
+    expect(visibleSelection(rows, selected)).toEqual(new Set([1, 5]));
+    expect(visibleSelection([], selected)).toEqual(new Set());
+    expect(visibleSelection(rows.slice(0, 1), selected)).toEqual(new Set());
+  });
+
+  it("uses the current positions of the anchor and clicked ID", () => {
+    expect(rangeIds(rows, 5, 1)).toEqual([5, 2, 1]);
+    expect(rangeIds([...rows].reverse(), 5, 1)).toEqual([1, 2, 5]);
+  });
+
+  it("starts a new range at the click when the previous anchor disappeared", () => {
+    expect(rangeIds(rows.slice(0, 1), 1, 3)).toEqual([3]);
+    expect(rangeIds(rows, null, 2)).toEqual([2]);
+  });
+});
+
+describe("new download suggestions", () => {
+  const old = "https://example.test/first.zip";
+  const url = "https://example.test/second.pdf";
+  const capture = { url: old, file_name: "first.zip", title: "First" } as Capture;
+  const probe = { filename: "second.pdf", category: "documents", suggested_dir: "/docs" } as ProbeResult;
+  const media = { title: "Film", suggested_dir: "/videos" } as MediaProbe;
+
+  it("discards suggestions and media results that belong to another URL", () => {
+    expect(taskFields(url, capture, { url: old, media }, {})).toMatchObject({
+      name: "", category: "", dir: "", media: undefined,
+    });
+    expect(taskFields(url, capture, { url, probe }, {})).toMatchObject({
+      name: "second.pdf", category: "documents", dir: "/docs",
+    });
+  });
+
+  it("uses the matching capture or media suggestions and keeps deliberate overrides", () => {
+    expect(taskFields(old, capture, null, {}).name).toBe("first.zip");
+    expect(taskFields(url, capture, { url, media }, {}).name).toBe("Film.mp4");
+    const edits = { name: "notes.pdf", dir: "/manual", category: "own" };
+    expect(taskFields(url, capture, { url, probe }, edits)).toMatchObject(edits);
+    expect(taskFields(url, capture, { url, media }, edits)).toMatchObject(edits);
   });
 });

@@ -1,14 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type Capture, type MediaProbe, type ProbeResult, type QueueInfo, type Settings, type TaskInfo } from "../api";
+import { api, type Capture, type QueueInfo, type Settings, type TaskInfo } from "../api";
 import {
   displayName,
   formatBytes,
   formatDuration,
   isBatchTemplate,
   streamLabel,
+  taskFields,
   validChecksum,
-  videoFileName,
+  type Inspection,
+  type TaskEdits,
 } from "../format";
 import { categoryLabel, useT } from "../i18n";
 import Modal from "./Modal";
@@ -23,7 +25,7 @@ interface Props {
   queues: QueueInfo[];
   onClose(): void;
   onAdded(): void;
-  onRefresh?(id: number, url: string): void;
+  onRefresh?(id: number, url: string, headers: [string, string][]): void;
 }
 
 export default function NewTaskDialog({
@@ -38,16 +40,12 @@ export default function NewTaskDialog({
 }: Props) {
   const t = useT();
   const [url, setUrl] = useState(capture ? capture.url : urls.join("\n"));
-  const [name, setName] = useState(capture?.file_name ?? "");
-  const [dir, setDir] = useState("");
-  const [category, setCategory] = useState("");
+  const [edits, setEdits] = useState<TaskEdits>({});
   const [connections, setConnections] = useState(settings.connections);
   const [queue, setQueue] = useState(1);
   const [start, setStart] = useState(true);
-  const [probe, setProbe] = useState<ProbeResult | null>(null);
-  const [probing, setProbing] = useState(false);
+  const [inspection, setInspection] = useState<Inspection | null>(null);
   const [dups, setDups] = useState<TaskInfo[]>([]);
-  const [media, setMedia] = useState<MediaProbe | null>(null);
   const [video, setVideo] = useState("");
   const [audio, setAudio] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -56,62 +54,82 @@ export default function NewTaskDialog({
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [checksum, setChecksum] = useState("");
-  const [expanded, setExpanded] = useState<string[] | null>(null);
+  const [batch, setBatch] = useState<{ template: string; urls: string[] } | null>(null);
   const [conflict, setConflict] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const targetVersion = useRef(0);
   const [probeNonce, setProbeNonce] = useState(0);
 
   const typed = url.split(/\s+/).filter(Boolean);
   const template = typed.length === 1 && isBatchTemplate(typed[0]) ? typed[0] : null;
-  const list = template && expanded ? expanded : typed;
+  const expanded = batch?.template === template ? batch.urls : null;
+  const list = template ? expanded ?? [] : typed;
   const single = list.length === 1 ? list[0] : null;
   const login = user.trim() ? { user: user.trim(), password } : null;
+  const { name, category, dir, probe, media, mediaError } = taskFields(single, capture, inspection, edits);
+  const probing = !!single && /^(https?|ftp):\/\//i.test(single) && inspection?.url !== single;
+  const canSubmit = list.length > 0 && !probing && !mediaError && !submitting;
+  const retryProbe = () => {
+    setInspection(null);
+    setProbeNonce((n) => n + 1);
+  };
 
   // A batch template expands into many URLs.
   useEffect(() => {
-    setExpanded(null);
+    setBatch(null);
+    setError(null);
     if (!template) return;
+    let active = true;
     api
       .expandBatch(template)
-      .then((u) => setExpanded(u))
-      .catch((e) => setError(String(e)));
+      .then((urls) => {
+        if (active) setBatch({ template, urls });
+      })
+      .catch((e) => {
+        if (active) setError(String(e));
+      });
+    return () => {
+      active = false;
+    };
   }, [template]);
   // Browser headers (cookies, referrer) only apply to the captured URL.
-  const headers = capture && single === capture.url ? capture.headers : undefined;
+  const source = capture && single === capture.url ? capture : undefined;
+  const headers = source?.headers;
   // Expired tasks for the same file: offer to refresh instead of re-downloading.
-  const refreshable = capture
+  const refreshable = source
     ? tasks.filter((x) => x.status === "needs_refresh" && name && displayName(x) === name)
     : [];
 
   // Probe a single URL to fill in name, size, category and folder.
   useEffect(() => {
-    setProbe(null);
-    setMedia(null);
+    setInspection(null);
     setError(null);
     setDups([]);
     setNeedsLogin(false);
     if (!single || !/^(https?|ftp):\/\//i.test(single)) return;
+    let active = true;
     const timer = setTimeout(async () => {
-      setProbing(true);
-      api.findDuplicates(single).then(setDups).catch(() => {});
+      api.findDuplicates(single).then((d) => {
+        if (active) setDups(d);
+      }).catch(() => {});
+      let inspectingMedia = !/^ftp:/i.test(single);
       try {
         // A playlist (HLS/DASH) becomes a video task with a quality choice.
-        const mime = single === capture?.url ? capture.mime : null;
-        const m = /^ftp:/i.test(single) ? null : await api.inspectMedia(single, mime, headers);
+        const m = inspectingMedia ? await api.inspectMedia(single, source?.mime, headers) : null;
+        if (!active) return;
         if (m) {
-          setMedia(m);
+          setInspection({ url: single, media: m });
           setVideo(m.video[0]?.id ?? "");
           setAudio(m.audio[0]?.id ?? "");
-          setName((n) => (n && n.endsWith(".mp4") ? n : videoFileName(capture?.title ?? m.title, single)));
-          setCategory("video");
-          setDir((d) => d || m.suggested_dir);
           return;
         }
+        inspectingMedia = false;
         const p = await api.probeUrl(single, headers, login);
-        setProbe(p);
-        setName((n) => n || p.filename);
-        setCategory((c) => c || p.category);
-        setDir((d) => d || p.suggested_dir);
+        if (active) setInspection({ url: single, probe: p });
       } catch (e) {
+        if (!active) return;
+        // A rejected media inspection must never silently turn a playlist into a file task.
+        setInspection({ url: single, mediaError: inspectingMedia });
         const msg = String(e);
         // 401 (HTTP) or 530 login incorrect (FTP): ask for a login.
         if (/HTTP 401|login|530/i.test(msg)) {
@@ -120,23 +138,37 @@ export default function NewTaskDialog({
         } else {
           setError(msg);
         }
-      } finally {
-        setProbing(false);
       }
     }, 400);
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [single, probeNonce]);
 
+  // An overwrite decision only applies to the destination that was checked.
+  useEffect(() => {
+    setConflict(false);
+    return () => {
+      targetVersion.current++;
+    };
+  }, [url, name, dir, category]);
+
   const submit = async (overwrite?: boolean) => {
-    if (single && !validChecksum(checksum)) {
+    if (!canSubmit) return;
+    if (single && !media && !validChecksum(checksum)) {
       setError(t("badChecksum"));
       return;
     }
+    setSubmitting(true);
+    const version = targetVersion.current;
     try {
       // Ask before replacing / renaming an existing file.
       const folder = dir || probe?.suggested_dir || settings.download_dir;
       if (overwrite === undefined && single && name && !media && settings.on_conflict === "ask") {
-        if (await api.fileExists(folder, name)) {
+        const exists = await api.fileExists(folder, name);
+        if (version !== targetVersion.current) return;
+        if (exists) {
           setConflict(true);
           return;
         }
@@ -151,7 +183,7 @@ export default function NewTaskDialog({
           start,
           login,
         });
-        onAdded();
+        if (version === targetVersion.current) onAdded();
         return;
       }
       for (const u of list) {
@@ -169,19 +201,21 @@ export default function NewTaskDialog({
               ? { kind: media.kind, video: video || null, audio: audio || null }
               : null,
           login,
-          checksum: single ? checksum.trim() || null : null,
+          checksum: single && !media ? checksum.trim() || null : null,
           overwrite: overwrite ?? false,
         });
       }
-      onAdded();
+      if (version === targetVersion.current) onAdded();
     } catch (e) {
-      setError(String(e));
+      if (version === targetVersion.current) setError(String(e));
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const chooseDir = async () => {
     const picked = await open({ directory: true, defaultPath: dir || settings.download_dir });
-    if (typeof picked === "string") setDir(picked);
+    if (typeof picked === "string") setEdits((prev) => ({ ...prev, dir: picked }));
   };
 
   return (
@@ -192,7 +226,7 @@ export default function NewTaskDialog({
       footer={
         <>
           <button onClick={onClose}>{t("cancel")}</button>
-          <button className="primary" disabled={list.length === 0} onClick={() => submit()}>
+          <button className="primary" disabled={!canSubmit} onClick={() => submit()}>
             {t("start")}
           </button>
         </>
@@ -208,10 +242,10 @@ export default function NewTaskDialog({
           spellCheck={false}
         />
       </label>
-      {capture && (
+      {source && (
         <p className="muted">
           {t("captured")}
-          {capture.page_url ? ` · ${capture.page_url}` : ""}
+          {source.page_url ? ` · ${source.page_url}` : ""}
         </p>
       )}
       {refreshable.map((x) => (
@@ -219,7 +253,7 @@ export default function NewTaskDialog({
           <span className="grow">
             {t("needs_refresh")}: {displayName(x)}
           </span>
-          <button onClick={() => single && onRefresh?.(x.id, single)}>{t("useToRefresh")}</button>
+          <button disabled={!canSubmit} onClick={() => single && onRefresh?.(x.id, single, headers ?? [])}>{t("useToRefresh")}</button>
         </p>
       ))}
       {template && expanded && (
@@ -230,7 +264,7 @@ export default function NewTaskDialog({
       {probing && <p className="muted">{t("probing")}</p>}
       {probe && (
         <p className="muted">
-          {formatBytes(probe.size ?? capture?.file_size ?? null)} · {probe.resumable ? t("resumable") : t("notResumable")}
+          {formatBytes(probe.size ?? source?.file_size ?? null)} · {probe.resumable ? t("resumable") : t("notResumable")}
         </p>
       )}
       {media && (
@@ -264,23 +298,24 @@ export default function NewTaskDialog({
       {conflict && (
         <p className="warn row">
           <span className="grow">{t("fileExists")}</span>
-          <button onClick={() => submit(false)}>{t("autoRename")}</button>
-          <button onClick={() => submit(true)}>{t("overwrite")}</button>
+          <button disabled={!canSubmit} onClick={() => submit(false)}>{t("autoRename")}</button>
+          <button disabled={!canSubmit} onClick={() => submit(true)}>{t("overwrite")}</button>
           <button onClick={() => setConflict(false)}>{t("cancel")}</button>
         </p>
       )}
       {error && <p className="error">{error}</p>}
       {needsLogin && <p className="warn">{t("needsLogin")}</p>}
+      {mediaError && <button onClick={retryProbe}>{t("retryProbe")}</button>}
       {single && (
         <label>
           {t("fileName")}
-          <input value={name} onChange={(e) => setName(e.target.value)} />
+          <input value={name} onChange={(e) => setEdits({ ...edits, name: e.target.value })} />
         </label>
       )}
       <div className="row">
         <label className="grow">
           {t("saveTo")}
-          <input value={dir} placeholder={settings.download_dir} onChange={(e) => setDir(e.target.value)} />
+          <input value={dir} placeholder={settings.download_dir} onChange={(e) => setEdits({ ...edits, dir: e.target.value })} />
         </label>
         <button onClick={chooseDir}>{t("browse")}</button>
       </div>
@@ -291,9 +326,8 @@ export default function NewTaskDialog({
             value={category}
             onChange={(e) => {
               const c = e.target.value;
-              setCategory(c);
               const rule = settings.categories.find((x) => x.id === c);
-              setDir(rule?.dir ?? settings.download_dir);
+              setEdits({ ...edits, category: c, dir: rule?.dir ?? settings.download_dir });
             }}
           >
             <option value="">—</option>
@@ -337,8 +371,8 @@ export default function NewTaskDialog({
             {t("password")}
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
           </label>
-          {single && (
-            <button disabled={!user.trim()} onClick={() => setProbeNonce((n) => n + 1)}>
+          {single && !mediaError && (
+            <button disabled={!user.trim()} onClick={retryProbe}>
               {t("retryProbe")}
             </button>
           )}

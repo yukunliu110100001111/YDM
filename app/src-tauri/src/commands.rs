@@ -205,8 +205,13 @@ pub async fn refresh_task_url(
     state: State<'_, AppState>,
     id: TaskId,
     url: String,
+    headers: Option<Vec<(String, String)>>,
 ) -> CmdResult<()> {
-    state.manager.refresh_url(id, &url).await.map_err(err)
+    state
+        .manager
+        .refresh_with_headers(id, &url, headers)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]

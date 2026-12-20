@@ -18,6 +18,7 @@ import {
   matchesView,
   sortRows,
   summarize,
+  visibleSelection,
   type Row,
   type SortKey,
   type View,
@@ -38,7 +39,7 @@ type Dialog =
   | { kind: "new"; urls: string[]; capture?: Capture }
   | { kind: "settings" }
   | { kind: "grab" }
-  | { kind: "remove"; ids: number[] }
+  | { kind: "remove"; tasks: TaskInfo[] }
   | { kind: "refresh"; id: number };
 
 export default function App() {
@@ -49,7 +50,7 @@ export default function App() {
   const [speeds, setSpeeds] = useState<Map<number, number>>(new Map());
   const [view, setView] = useState<View>({ kind: "all" });
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [selection, setSelected] = useState<Set<number>>(new Set());
   const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: "added", asc: false });
   const [dialog, setDialog] = useState<Dialog>({ kind: "none" });
   const [error, setError] = useState<string | null>(null);
@@ -159,8 +160,18 @@ export default function App() {
     return sortRows(list, sort.key, sort.asc);
   }, [viewTasks, progress, speeds, sort, search]);
 
-  const selectedIds = [...selected].filter((id) => tasks.some((x) => x.id === id));
+  const selected = visibleSelection(rows, selection);
+  const selectedIds = [...selected];
   const current = selectedIds.length === 1 ? rows.find((r) => r.task.id === selectedIds[0]) : undefined;
+  // A task can leave a filtered list while its removal is being confirmed.
+  // Never apply an old confirmation to a changed selection, even for one render.
+  const staleRemoval = dialog.kind === "remove" && (
+    dialog.tasks.length !== selected.size || dialog.tasks.some((task) => !selected.has(task.id))
+  );
+  useEffect(() => {
+    if (selected !== selection) setSelected(selected);
+    if (staleRemoval) setDialog({ kind: "none" });
+  }, [selected, selection, staleRemoval]);
 
   const summary = summarize(viewTasks, speeds);
   const subtitle = [
@@ -174,7 +185,11 @@ export default function App() {
   const act = (f: () => Promise<unknown>) => f().then(reload).catch(report);
   const pauseSel = () => act(() => Promise.all(selectedIds.map(api.pauseTask)));
   const resumeSel = () => act(() => Promise.all(selectedIds.map(api.resumeTask)));
-  const removeSel = () => selectedIds.length && setDialog({ kind: "remove", ids: selectedIds });
+  const removeSel = () => {
+    if (selected.size) {
+      setDialog({ kind: "remove", tasks: rows.filter((r) => selected.has(r.task.id)).map((r) => r.task) });
+    }
+  };
 
   const openNew = (urls: string[] = []) => setDialog({ kind: "new", urls });
 
@@ -383,9 +398,9 @@ export default function App() {
               setDialog({ kind: "none" });
               reload();
             }}
-            onRefresh={(id, url) => {
+            onRefresh={(id, url, headers) => {
               setDialog({ kind: "none" });
-              act(() => api.refreshTaskUrl(id, url));
+              act(() => api.refreshTaskUrl(id, url, headers));
             }}
           />
         )}
@@ -411,15 +426,17 @@ export default function App() {
             }}
           />
         )}
-        {dialog.kind === "remove" && (
+        {dialog.kind === "remove" && !staleRemoval && (
           <ConfirmRemoveDialog
-            count={dialog.ids.length}
+            tasks={dialog.tasks}
             onCancel={() => setDialog({ kind: "none" })}
             onConfirm={(deleteFile) => {
-              const ids = dialog.ids;
+              const reviewed = dialog.tasks;
               setDialog({ kind: "none" });
               setSelected(new Set());
-              act(() => Promise.all(ids.map((id) => api.removeTask(id, deleteFile))));
+              act(() => Promise.all(reviewed.map((task) =>
+                api.removeTask(task.id, deleteFile && task.status === "completed"),
+              )));
             }}
           />
         )}

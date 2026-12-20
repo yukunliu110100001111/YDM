@@ -1,5 +1,5 @@
 // Pure helpers (unit-tested in format.test.ts).
-import type { TaskInfo, TaskProgress } from "./api";
+import type { Capture, MediaProbe, ProbeResult, TaskInfo, TaskProgress } from "./api";
 
 export function formatBytes(n: number | null | undefined): string {
   if (n == null) return "—";
@@ -85,6 +85,23 @@ export interface Row {
   total: number | null;
   speed: number;
   eta: number;
+}
+
+/** Only filtered rows can be acted on. Virtual scrolling does not change this list. */
+export function visibleSelection(rows: Pick<Row, "task">[], selected: Set<number>): Set<number> {
+  if (!selected.size) return selected;
+  const ids = new Set<number>();
+  for (const { task } of rows) if (selected.has(task.id)) ids.add(task.id);
+  return ids.size === selected.size ? selected : ids;
+}
+
+/** Shift-click anchors are task IDs, since row indices change under sorting and filtering. */
+export function rangeIds(rows: Pick<Row, "task">[], anchor: number | null, id: number): number[] {
+  const from = rows.findIndex((r) => r.task.id === anchor);
+  const to = rows.findIndex((r) => r.task.id === id);
+  if (to < 0) return [];
+  if (from < 0) return [id];
+  return rows.slice(Math.min(from, to), Math.max(from, to) + 1).map((r) => r.task.id);
 }
 
 const statusOrder: Record<string, number> = {
@@ -240,6 +257,44 @@ export function videoFileName(title: string | null | undefined, url: string): st
     base = base ? `video-${base}` : "video";
   }
   return `${base}.mp4`;
+}
+
+export interface Inspection {
+  url: string;
+  probe?: ProbeResult;
+  media?: MediaProbe;
+  mediaError?: boolean;
+}
+
+export interface TaskEdits {
+  name?: string;
+  category?: string;
+  dir?: string;
+}
+
+/** Suggestions belong to one address. Only explicit edits survive a URL change. */
+export function taskFields(
+  url: string | null,
+  capture: Capture | undefined,
+  result: Inspection | null,
+  edits: TaskEdits,
+) {
+  const source = capture?.url === url ? capture : undefined;
+  const current = result?.url === url ? result : null;
+  const probe = current?.probe;
+  const media = current?.media;
+  const suggested = source?.file_name || probe?.filename || "";
+  const videoName = media && url && !suggested.endsWith(".mp4")
+    ? videoFileName(source?.title ?? media.title, url)
+    : suggested;
+  return {
+    probe,
+    media,
+    mediaError: current?.mediaError,
+    name: edits.name ?? videoName,
+    category: edits.category ?? (media ? "video" : probe?.category ?? ""),
+    dir: edits.dir ?? media?.suggested_dir ?? probe?.suggested_dir ?? "",
+  };
 }
 
 /** Does the URL contain a batch range like `[001-120]` or `[a-z]`? */

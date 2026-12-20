@@ -41,7 +41,8 @@ Internet Download Manager made Windows downloads fast and reliable for years, bu
 - 1 to 32 connections per file (8 by default), written straight into one pre-allocated file. There are no chunk files to join afterwards.
 - Dynamic segmentation: a connection that finishes early takes over half of the largest remaining piece. Slow connections are detected and reconnected.
 - Per-server connection limits with automatic back-off on `429`/`503`, and retries with exponential back-off for timeouts, resets and `5xx` errors.
-- Resume checks that the file has not changed on the server (`If-Range` with ETag or Last-Modified).
+- Resume checks the server's version using `If-Range` where available. A refreshed address must match the original origin, path, size and strong ETag to reuse partial data. If verification fails, the partial download stays on disk.
+- Resume respects the original overwrite choice. Verification runs before replacement. Saving a new file without overwriting requires a filesystem with hard-link support.
 - Global and per-download speed limits that you can change while a download runs.
 - Proxies (system settings, HTTP, HTTPS, SOCKS5), HTTP Basic and Digest login, FTP, and MD5 or SHA-256 checks of the finished file.
 - Finished files get the macOS quarantine flag with their source address, just like files downloaded by Safari, so Gatekeeper still checks them.
@@ -147,7 +148,7 @@ See the [CLI reference](docs/cli.md) for every command, including persistent tas
 You need:
 
 - macOS 13+ with the Xcode Command Line Tools (`xcode-select --install`). Building the Safari extension needs the full Xcode.
-- [Rust](https://rustup.rs) 1.85 or later
+- [Rust](https://rustup.rs) 1.94 or later
 - [Node.js](https://nodejs.org) 22 (for the app's interface)
 
 ```sh
