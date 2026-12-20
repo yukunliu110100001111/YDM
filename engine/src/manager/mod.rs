@@ -1645,6 +1645,7 @@ mod tests {
         let st = SavedState {
             version: STATE_VERSION,
             url: "http://x/a".into(),
+            resource_id: Some("a".repeat(64)),
             size: 100,
             etag: Some("\"e\"".into()),
             last_modified: None,

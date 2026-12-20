@@ -384,6 +384,14 @@ impl From<&Settings> for SettingsView {
 }
 
 #[tauri::command]
+pub async fn network_links() -> CmdResult<Vec<engine::network::NetworkLink>> {
+    tauri::async_runtime::spawn_blocking(engine::network::discover)
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsView> {
     Ok(SettingsView::from(&*state.settings.read().map_err(err)?))
 }
@@ -418,6 +426,7 @@ pub fn save_settings(
     *current = settings.clone();
     let m = &state.manager;
     m.engine().set_proxy(proxy).map_err(err)?;
+    m.engine().set_multipath(settings.multipath);
     m.engine()
         .global_limit()
         .set_rate(settings.global_rate_limit);

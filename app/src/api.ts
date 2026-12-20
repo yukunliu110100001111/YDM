@@ -73,7 +73,22 @@ export interface SegmentState {
   end: number;
 }
 
+export interface NetworkLink {
+  name: string;
+  address: string;
+}
+
+export interface LinkProgress {
+  name: string;
+  /** Bytes written on this interface since the current run started. */
+  bytes: number;
+  active: number;
+  failures: number;
+  cooling: boolean;
+}
+
 export interface TaskProgress {
+  links?: LinkProgress[];
   id: number;
   total: number | null;
   downloaded: number;
@@ -129,6 +144,7 @@ export interface Settings {
   ffmpeg_path: string;
   use_ytdlp: boolean;
   ytdlp_path: string;
+  multipath: boolean;
   proxy: ProxySettings;
   proxy_password_saved?: boolean;
   schedules: Schedule[];
@@ -279,6 +295,7 @@ export const api = {
   deleteEmptyQueue: (id: number) => invoke<void>("delete_empty_queue", { id }),
   setQueueLimit: (id: number, maxConcurrent: number) =>
     invoke<void>("set_queue_limit", { id, maxConcurrent }),
+  networkLinks: () => invoke<NetworkLink[]>("network_links"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings, clearProxyPassword = false) =>
     invoke<Settings>("save_settings", { settings, clearProxyPassword }),

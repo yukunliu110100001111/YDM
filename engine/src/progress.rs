@@ -121,6 +121,8 @@ pub fn plan_segments(size: u64, connections: usize, min_segment: u64) -> Vec<Seg
 /// Snapshot of a whole download.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::LinkSnapshot>,
     /// Total size, if known.
     pub total: Option<u64>,
     /// Bytes on disk so far.
@@ -139,6 +141,7 @@ pub struct ProgressSnapshot {
 /// Shared progress tracker for one download.
 #[derive(Debug, Default)]
 pub struct Progress {
+    links: RwLock<Option<Arc<crate::multipath::Pool>>>,
     total: RwLock<Option<u64>>,
     segments: RwLock<Vec<Arc<Segment>>>,
     /// Bytes written by a single-stream (non-segmented) download.
@@ -165,12 +168,24 @@ impl Progress {
             segments.iter().map(SegmentState::downloaded).sum()
         };
         ProgressSnapshot {
+            links: self
+                .links
+                .read()
+                .ok()
+                .and_then(|p| p.as_ref().map(|pool| pool.snapshots()))
+                .unwrap_or_default(),
             total: self.total.read().map(|t| *t).unwrap_or(None),
             downloaded,
             segments,
             active_connections: self.active.load(Ordering::Acquire) as usize,
             parts_done: self.parts_done.load(Ordering::Acquire),
             parts_total: self.parts_total.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn set_links(&self, links: Option<Arc<crate::multipath::Pool>>) {
+        if let Ok(mut active) = self.links.write() {
+            *active = links;
         }
     }
 

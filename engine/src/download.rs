@@ -8,7 +8,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,6 +29,8 @@ use crate::{
     file_identity::Identity,
     filename::{self, part_path},
     limit::{HostLimiter, HostSlot, RateLimiter},
+    multipath::{Attempt, Pool},
+    network::NetworkLink,
     probe::{self, RemoteInfo, parse_content_range},
     progress::{Progress, Segment, plan_segments},
     proxy::ProxySettings,
@@ -118,6 +123,9 @@ pub enum Output {
 #[derive(Clone)]
 pub struct DownloadRequest {
     pub url: String,
+    /// Explicit direct HTTP interfaces, primarily for controlled benchmarks.
+    /// Empty uses the engine's automatic discovery policy.
+    pub links: Vec<NetworkLink>,
     pub output: Output,
     /// Parallel connections (1–32, SPEC §3.2). Default 8.
     pub connections: usize,
@@ -156,6 +164,7 @@ impl DownloadRequest {
     pub fn new(url: impl Into<String>, output: Output) -> Self {
         Self {
             url: url.into(),
+            links: Vec::new(),
             output,
             connections: 8,
             min_segment: 1 << 20,
@@ -197,6 +206,7 @@ pub struct Started {
 /// per-host limits and the global speed limit apply to all downloads.
 #[derive(Debug, Clone)]
 pub struct Engine {
+    multipath: Arc<AtomicBool>,
     client: Arc<RwLock<Client>>,
     config: Arc<RwLock<EngineConfig>>,
     pub(crate) hosts: Arc<HostLimiter>,
@@ -215,6 +225,7 @@ impl Engine {
     pub fn new(config: EngineConfig) -> Result<Self> {
         let client = build_client(&config)?;
         Ok(Self {
+            multipath: Arc::default(),
             client: Arc::new(RwLock::new(client)),
             hosts: HostLimiter::new(config.max_connections_per_host),
             global: RateLimiter::new(config.global_rate_limit),
@@ -222,6 +233,79 @@ impl Engine {
             targets: Arc::default(),
             config: Arc::new(RwLock::new(config)),
         })
+    }
+
+    /// Opt in to direct multi-interface HTTP downloads, starting with the next job.
+    pub fn set_multipath(&self, enabled: bool) {
+        self.multipath.store(enabled, Ordering::Release);
+    }
+
+    async fn paths(
+        &self,
+        req: &DownloadRequest,
+        auth: bool,
+        automatic: Option<&Url>,
+    ) -> Result<Option<Arc<Pool>>> {
+        let explicit = !req.links.is_empty();
+        if !explicit && (!self.multipath.load(Ordering::Acquire) || req.connections < 2) {
+            return Ok(None);
+        }
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| Error::State("network configuration unavailable".into()))?
+            .clone();
+        if cfg.proxy.mode != crate::ProxyMode::None || auth || !req.headers.is_empty() {
+            if explicit {
+                return Err(Error::State("interface selection requires direct HTTP(S) without credentials or custom headers".into()));
+            }
+            return Ok(None);
+        }
+        let found;
+        let links = if explicit {
+            &req.links
+        } else {
+            found = match tokio::task::spawn_blocking(crate::network::discover).await {
+                Ok(Ok(links)) if links.len() >= 2 => links,
+                _ => return Ok(None),
+            };
+            &found
+        };
+        // Resolve once on the ordinary route. Pin this public destination
+        // across connection pools, keeping the hostname for TLS and Host.
+        let destination = if let Some(url) = automatic {
+            let Some(dest) = crate::multipath::destination(url).await else {
+                return Ok(None);
+            };
+            Some(dest)
+        } else {
+            None
+        };
+        let pool = Pool::new(links, |link| {
+            let b = client_builder(&cfg)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .local_address(std::net::IpAddr::V4(link.address));
+            let b = if let Some((host, addr)) = destination {
+                b.resolve(host, addr)
+            } else {
+                b
+            };
+            // Winsock source binding uses the per-NIC unicast IPv4 address.
+            // Unix additionally binds the actual device. Loopback is used
+            // only in tests, where interface names differ between platforms.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let b = if link.address.is_loopback() {
+                b
+            } else {
+                b.interface(&link.name)
+            };
+            b.build().map_err(Error::Network)
+        });
+        match pool {
+            Err(_) if !explicit => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     /// The shared HTTP client (cheap to clone).
@@ -330,11 +414,16 @@ impl Engine {
         auth: Option<&Authorizer>,
         retry: &RetryPolicy,
         cancel: &CancelToken,
-    ) -> Result<RemoteInfo> {
+        pool: Option<&Pool>,
+    ) -> Result<(RemoteInfo, Client)> {
         let mut attempt = 0;
         let mut authed = false;
         loop {
-            let client = self.client();
+            let path = pool.map(Pool::take);
+            let client = path
+                .as_ref()
+                .map(|p| p.client().clone())
+                .unwrap_or_else(|| self.client());
             let res = tokio::select! {
                 r = async {
                     if let (Some(a), false) = (auth, authed) {
@@ -345,6 +434,9 @@ impl Engine {
                 } => r,
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
             };
+            if let Some(path) = path {
+                path.finish(&res);
+            }
             match res {
                 Err(e) if e.is_retryable() && attempt < retry.max_retries => {
                     attempt += 1;
@@ -355,7 +447,7 @@ impl Engine {
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                     }
                 }
-                other => return other,
+                other => return other.map(|info| (info, client)),
             }
         }
     }
@@ -393,6 +485,9 @@ impl Engine {
             req.url = auth::strip_credentials(&url).to_string();
         }
         if url.scheme() == "ftp" {
+            if !req.links.is_empty() {
+                return Err(Error::State("interface selection requires HTTP(S)".into()));
+            }
             crate::ftp::download(self, &req, url, progress, cancel, store, on_started).await
         } else {
             self.download_http(req, url, progress, cancel, store, on_started)
@@ -412,9 +507,52 @@ impl Engine {
         let (url, auth) = split_auth(url, req.auth.clone());
         let headers = header_map(&req.headers)?;
 
-        let info = self
-            .probe_with_retry(&url, &headers, auth.as_deref(), &req.retry, &cancel)
+        let explicit = !req.links.is_empty();
+        // Keep the default path for private/signed URLs. Explicit interface
+        // selection may also be used for a controlled local test.
+        let mut links = if explicit {
+            self.paths(&req, auth.is_some(), None).await?
+        } else {
+            None
+        };
+        let (info, probe_client) = self
+            .probe_with_retry(
+                &url,
+                &headers,
+                auth.as_deref(),
+                &req.retry,
+                &cancel,
+                links.as_deref(),
+            )
             .await?;
+        let strong = info
+            .etag
+            .as_deref()
+            .is_some_and(crate::multipath::strong_tag);
+        if !explicit
+            && strong
+            && info.resumable()
+            && url.query().is_none()
+            && info.final_url.query().is_none()
+            && info.size.is_some_and(|n| n > req.min_segment)
+            && crate::multipath::eligible_origin(&info.final_url)
+        {
+            links = self
+                .paths(&req, auth.is_some(), Some(&info.final_url))
+                .await?;
+        }
+        // The probe may have succeeded only on a secondary adapter.
+        // On single-route fallback keep that exact client, even if a failed
+        // adapter's cooldown expired while we waited for the response.
+        let client = if explicit {
+            probe_client
+        } else {
+            self.client()
+        };
+        if !info.resumable() || !strong || req.connections < 2 {
+            links = None;
+        }
+        progress.set_links(links.clone());
         tracing::info!(
             url = %crate::error::diagnostic_url(&info.final_url), size = ?info.size, ranges = info.accepts_ranges,
             name = %info.filename, "probed"
@@ -427,7 +565,8 @@ impl Engine {
             limiters.push(l.clone());
         }
         let ctx = Ctx {
-            client: self.client(),
+            client,
+            links,
             headers: scoped_headers(&headers, &url, &info.final_url),
             auth: auth.filter(|_| url.origin() == info.final_url.origin()),
             remote: info,
@@ -463,15 +602,22 @@ pub(crate) fn scoped_headers(headers: &HeaderMap, origin: &Url, target: &Url) ->
     scoped
 }
 
-fn build_client(config: &EngineConfig) -> Result<Client> {
-    let b = Client::builder()
+fn client_builder(config: &EngineConfig) -> reqwest::ClientBuilder {
+    Client::builder()
         // One TCP connection per segment: HTTP/2 would multiplex all
         // segments over one connection and defeat per-connection limits.
         .http1_only()
         .user_agent(config.user_agent.clone())
         .connect_timeout(config.connect_timeout)
-        .read_timeout(config.read_timeout);
-    config.proxy.apply(b)?.build().map_err(Error::Network)
+        .read_timeout(config.read_timeout)
+}
+
+fn build_client(config: &EngineConfig) -> Result<Client> {
+    config
+        .proxy
+        .apply(client_builder(config))?
+        .build()
+        .map_err(Error::Network)
 }
 
 /// Move credentials out of the URL (or use `creds`) into an authorizer.
@@ -583,6 +729,7 @@ fn resolve_target(
 
 /// Shared per-download context for the connection workers.
 pub(crate) struct Ctx {
+    pub(crate) links: Option<Arc<Pool>>,
     pub(crate) client: Client,
     pub(crate) remote: RemoteInfo,
     pub(crate) headers: HeaderMap,
@@ -612,11 +759,12 @@ pub(crate) fn check_resume(
     if info.size != Some(saved.size) || !info.accepts_ranges {
         return Err(Error::RemoteChanged);
     }
-    if saved.etag.is_some() && saved.etag != info.etag
-        || saved.etag.as_ref().is_none_or(|tag| tag.starts_with("W/"))
-            && saved.last_modified.is_some()
-            && saved.last_modified != info.last_modified
-    {
+    // A newly appearing validator cannot retroactively verify saved bytes.
+    let strong = saved
+        .etag
+        .as_deref()
+        .is_some_and(crate::multipath::strong_tag);
+    if saved.etag != info.etag || !strong && saved.last_modified != info.last_modified {
         return Err(Error::RemoteChanged);
     }
     if saved.url != url {
@@ -624,15 +772,21 @@ pub(crate) fn check_resume(
         // is scoped to the resource, not globally unique across sites.
         let old = parse_any_url(&saved.url)?;
         let new = parse_any_url(url)?;
-        if !saved
-            .etag
-            .as_deref()
-            .is_some_and(|tag| tag.starts_with('"') && tag.ends_with('"'))
-            || old.origin() != new.origin()
-            || old.path() != new.path()
-        {
+        if !strong || old.origin() != new.origin() || old.path() != new.path() {
             return Err(Error::State("cannot verify refreshed link; partial download kept, restart explicitly to download from scratch".into()));
         }
+    }
+    // A legacy checkpoint identifies only its requested URL. Keep direct
+    // resumes compatible, but never guess a previous redirect destination.
+    let current = crate::state::resource_id(&info.final_url, info.etag.as_deref());
+    let matches = match &saved.resource_id {
+        Some(previous) => previous == &current,
+        None => {
+            crate::state::resource_id(&parse_any_url(&saved.url)?, saved.etag.as_deref()) == current
+        }
+    };
+    if !matches {
+        return Err(Error::RemoteChanged);
     }
     match Identity::at(part, false) {
         Ok(id) if id.size == saved.size => {
@@ -927,6 +1081,10 @@ async fn segmented(
     let base_state = SavedState {
         version: STATE_VERSION,
         url: req.url.clone(),
+        resource_id: Some(crate::state::resource_id(
+            &ctx.remote.final_url,
+            etag.as_deref(),
+        )),
         size,
         etag,
         last_modified,
@@ -1316,8 +1474,6 @@ pub(crate) async fn throttle(ctx: &Ctx, n: usize) -> Result<()> {
 }
 
 /// One HTTP request for the remaining part of `seg`.
-// `flush!` resets `last_flush` also right before returning.
-#[allow(unused_assignments)]
 async fn fetch_range(
     ctx: &Ctx,
     seg: &Segment,
@@ -1328,13 +1484,32 @@ async fn fetch_range(
         p = ctx.host.acquire() => p,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
+    let mut path = ctx.links.as_ref().map(|pool| pool.take());
+    let result = fetch_on_path(ctx, seg, file, validator, path.as_mut()).await;
+    if let Some(p) = path {
+        p.finish(&result);
+    }
+    result
+}
+
+// `flush!` resets `last_flush` also right before returning.
+#[allow(unused_assignments)]
+async fn fetch_on_path(
+    ctx: &Ctx,
+    seg: &Segment,
+    file: &Arc<PartFile>,
+    validator: Option<&str>,
+    mut path: Option<&mut Attempt<'_>>,
+) -> Result<()> {
     let pos = seg.pos();
     let end = seg.end();
+    let end = path.as_deref().map_or(end, |p| p.request_end(pos, end));
     if pos >= end {
         return Ok(());
     }
-    let rb = ctx
-        .client
+    let rb = path
+        .as_deref()
+        .map_or(&ctx.client, Attempt::client)
         .get(ctx.remote.final_url.clone())
         .headers(ctx.headers.clone());
     let mut rb = auth::apply(ctx.auth.as_deref(), rb, "GET", &ctx.remote.final_url)
@@ -1346,7 +1521,7 @@ async fn fetch_range(
         r = rb.send() => match r {
             Ok(r) => r,
             Err(e) => {
-                if e.is_connect() {
+                if path.is_none() && e.is_connect() {
                     ctx.host.throttle(None);
                 }
                 return Err(e.into());
@@ -1355,6 +1530,19 @@ async fn fetch_range(
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
 
+    if let Some(p) = path.as_deref_mut() {
+        p.headers();
+        if resp.status() == StatusCode::PARTIAL_CONTENT
+            && (resp.url() != &ctx.remote.final_url
+                || resp
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    != validator)
+        {
+            return Err(Error::RemoteChanged);
+        }
+    }
     match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
             let range = resp
@@ -1403,13 +1591,16 @@ async fn fetch_range(
     // been shortened by a split), then publish the new position.
     macro_rules! flush {
         () => {{
-            let limit = seg.end().saturating_sub(write_pos) as usize;
+            let limit = seg.end().min(end).saturating_sub(write_pos) as usize;
             buf.truncate(limit);
             if !buf.is_empty() {
                 let n = buf.len() as u64;
                 write_at(file, &mut buf, write_pos).await?;
                 write_pos += n;
                 seg.set_pos(write_pos);
+                if let Some(p) = path.as_deref_mut() {
+                    p.written(n);
+                }
             }
             last_flush = tokio::time::Instant::now();
         }};
@@ -1431,11 +1622,11 @@ async fn fetch_range(
                     return Err(e);
                 }
                 buf.extend_from_slice(&chunk);
-                let reached_end = write_pos + buf.len() as u64 >= seg.end();
+                let reached_end = write_pos + buf.len() as u64 >= seg.end().min(end);
                 if buf.len() >= WRITE_BUF || reached_end || last_flush.elapsed() >= FLUSH_INTERVAL {
                     flush!();
                 }
-                if write_pos >= seg.end() {
+                if write_pos >= seg.end().min(end) {
                     // Done (or the range was shortened by a split).
                     ctx.host.success();
                     return Ok(());
@@ -1451,13 +1642,13 @@ async fn fetch_range(
             }
             None => {
                 flush!();
-                return if write_pos >= seg.end() {
+                return if write_pos >= seg.end().min(end) {
                     ctx.host.success();
                     Ok(())
                 } else {
                     Err(Error::InvalidResponse(format!(
                         "connection closed at {write_pos}, expected data up to {}",
-                        seg.end()
+                        seg.end().min(end)
                     )))
                 };
             }

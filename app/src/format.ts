@@ -1,5 +1,5 @@
 // Pure helpers (unit-tested in format.test.ts).
-import type { Capture, MediaProbe, ProbeResult, TaskInfo, TaskProgress } from "./api";
+import type { Capture, LinkProgress, MediaProbe, ProbeResult, TaskInfo, TaskProgress } from "./api";
 
 export function formatBytes(n: number | null | undefined): string {
   if (n == null) return "—";
@@ -52,9 +52,18 @@ export function displayName(t: TaskInfo): string {
   }
 }
 
+export interface LinkRow extends LinkProgress {
+  speed: number | null;
+  share: number | null;
+}
+
+export interface LiveProgress extends TaskProgress {
+  linkRows: LinkRow[];
+}
+
 /** Moving-window speed per task from successive progress samples. */
 export class SpeedTracker {
-  private samples = new Map<number, { t: number; b: number }[]>();
+  private samples = new Map<number, { t: number; b: number; links?: LinkProgress[] }[]>();
   constructor(private windowMs = 3000) {}
 
   update(progress: TaskProgress[], now = Date.now()): Map<number, number> {
@@ -63,7 +72,9 @@ export class SpeedTracker {
     for (const p of progress) {
       live.add(p.id);
       const list = this.samples.get(p.id) ?? [];
-      list.push({ t: now, b: p.downloaded });
+      const previous = list.at(-1);
+      if (previous && (previous.b > p.downloaded || previous.t > now)) list.length = 0;
+      list.push({ t: now, b: p.downloaded, links: p.links });
       while (list.length > 2 && now - list[0].t > this.windowMs) list.shift();
       this.samples.set(p.id, list);
       const first = list[0];
@@ -73,6 +84,29 @@ export class SpeedTracker {
     }
     for (const id of [...this.samples.keys()]) if (!live.has(id)) this.samples.delete(id);
     return speeds;
+  }
+
+  /** Keep each rate within one continuous run, even if the interface list changes. */
+  linkRows(id: number): LinkRow[] {
+    const samples = this.samples.get(id) ?? [];
+    const last = samples.at(-1);
+    if (!last?.links?.length) return [];
+    const total = last.links.reduce((sum, link) => sum + link.bytes, 0);
+    return last.links.map(link => {
+      let start = last.t;
+      let bytes = link.bytes;
+      for (let i = samples.length - 2; i >= 0; i--) {
+        const previous = samples[i].links?.find(item => item.name === link.name);
+        if (!previous || previous.bytes > bytes) break;
+        start = samples[i].t;
+        bytes = previous.bytes;
+      }
+      return {
+        ...link,
+        speed: last.t > start ? (link.bytes - bytes) * 1000 / (last.t - start) : null,
+        share: total > 0 ? 100 * link.bytes / total : null,
+      };
+    });
   }
 }
 

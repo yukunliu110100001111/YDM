@@ -902,6 +902,47 @@ html.inactive .tr.selected {
   font-variant-numeric: tabular-nums;
 }
 .metrics b { color: var(--text); font-weight: 550; }
+.link-details {
+  margin-top: 9px;
+  overflow-x: auto;
+  font-variant-numeric: tabular-nums;
+}
+.link-details table {
+  width: 100%;
+  margin-bottom: 4px;
+  border-collapse: collapse;
+  white-space: nowrap;
+}
+.link-details th, .link-details td {
+  text-align: right;
+  padding: 3px 6px;
+}
+.link-details th:first-child {
+  text-align: left;
+  padding-left: 0;
+  max-width: 180px;
+}
+.link-details thead th {
+  border-bottom: 1px solid var(--separator);
+  color: var(--text-2);
+  font-weight: 500;
+}
+.link-share {
+  display: inline-block;
+  vertical-align: middle;
+  width: clamp(54px, 8vw, 130px);
+  height: 5px;
+  border-radius: 4px;
+  background: var(--track);
+  overflow: hidden;
+  margin-right: 7px;
+}
+.link-share span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.link-details tr:nth-child(even) .link-share span { background: var(--green); }
 .diagnosis {
   align-items: flex-start;
   gap: 7px;
@@ -1048,6 +1089,29 @@ input.small:not([type="checkbox"]) {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.network-settings {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.network-settings .row { align-items: center; }
+.network-cost {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+}
+.network-list {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.network-list > div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 0;
+  border-top: 1px solid var(--separator);
 }
 /* Settings sections as a segmented control. */
 .tabs {

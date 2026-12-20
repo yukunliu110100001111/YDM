@@ -6,7 +6,6 @@ import {
   type QueueInfo,
   type Settings,
   type TaskInfo,
-  type TaskProgress,
 } from "./api";
 import {
   SpeedTracker,
@@ -21,6 +20,7 @@ import {
   sortRows,
   summarize,
   visibleSelection,
+  type LiveProgress,
   type Row,
   type SortKey,
   type View,
@@ -53,7 +53,7 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskInfo[]>([]);
   const [compact, setCompact] = useState(() => localStorage.getItem("ydm.compact") === "1");
   const [rawQueues, setQueues] = useState<QueueInfo[]>([]);
-  const [progress, setProgress] = useState<Map<number, TaskProgress>>(new Map());
+  const [progress, setProgress] = useState<Map<number, LiveProgress>>(new Map());
   const [speeds, setSpeeds] = useState<Map<number, number>>(new Map());
   const [view, setView] = useState<View>({ kind: "all" });
   const [search, setSearch] = useState("");
@@ -146,8 +146,9 @@ export default function App() {
       api
         .getProgress()
         .then((list) => {
-          setProgress(new Map(list.map((p) => [p.id, p])));
-          setSpeeds(tracker.current.update(list));
+          const rates = tracker.current;
+          setSpeeds(rates.update(list));
+          setProgress(new Map(list.map((p) => [p.id, { ...p, linkRows: rates.linkRows(p.id) }])));
         })
         .catch(() => {});
     }, busy ? 500 : 3000);

@@ -225,6 +225,7 @@ pub(crate) async fn download(
         limiters.push(l.clone());
     }
     let ctx = Ctx {
+        links: None,
         client: engine.client(),
         remote: info,
         headers: Default::default(),

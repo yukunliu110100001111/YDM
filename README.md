@@ -30,6 +30,7 @@ Multi-connection downloads · resume after crashes, sleep and reboots · browser
 
 YDM brings transfer progress, recovery and queue controls into one workspace.
 
+- **Multiple network adapters.** On this branch, opt in under Settings → Network with direct connections. Eligible HTTP(S) downloads can use several available IPv4 networks. Check per-adapter speeds and traffic shares in the details panel. Metered data charges may apply. See [measurements and limitations](docs/multipath.md).
 - **Faster downloads from throttled servers.** YDM opens several connections to one file and splits the work between them on the fly, like IDM and `aria2c -x16`. With a 1 MB/s per-connection limit, 8 connections reach about 8 MB/s ([benchmarks](docs/benchmarks.md)).
 - **Nothing is lost.** Progress is saved every second. Downloads continue after a crash, a forced quit, sleep, a network change or a reboot, and an expired link can be replaced with a fresh one without starting over.
 - **Works with your browser.** The YDM extension for Chrome, Edge, Brave, Firefox and Safari hands downloads to YDM, together with the cookies and headers the site expects.

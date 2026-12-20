@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     downloaded    INTEGER NOT NULL DEFAULT 0,
     resumable     INTEGER,
     state_url     TEXT,
+    resource_id   TEXT,
     etag          TEXT,
     last_modified TEXT,
     error         TEXT,
@@ -78,7 +79,14 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    for col in ["media", "auth", "checksum", "file_stamp", "credential_ref"] {
+    for col in [
+        "media",
+        "auth",
+        "checksum",
+        "file_stamp",
+        "credential_ref",
+        "resource_id",
+    ] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} TEXT"), [])?;
         }
@@ -98,6 +106,18 @@ fn migrate(conn: &Connection) -> Result<()> {
          BEGIN SELECT RAISE(ABORT, 'protected request requires a new credential reference'); END;",
     )?;
     Ok(())
+}
+
+// A read-only CLI snapshot may predate any of the additive migrations.
+fn migrated<T: rusqlite::types::FromSql>(
+    r: &Row<'_>,
+    col: &str,
+    fallback: T,
+) -> rusqlite::Result<T> {
+    match r.get(col) {
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(fallback),
+        other => other,
+    }
 }
 
 // Old clients deserialize StoredAuth and interpret keychain=true as
@@ -518,17 +538,6 @@ impl Db {
 
     fn row_to_task(r: &Row<'_>) -> rusqlite::Result<TaskInfo> {
         let headers: String = r.get("headers")?;
-        // A read-only CLI snapshot may predate any of the additive migrations.
-        fn migrated<T: rusqlite::types::FromSql>(
-            r: &Row<'_>,
-            col: &str,
-            fallback: T,
-        ) -> rusqlite::Result<T> {
-            match r.get(col) {
-                Err(rusqlite::Error::InvalidColumnName(_)) => Ok(fallback),
-                other => other,
-            }
-        }
         let status: String = r.get("status")?;
         let secret_ref: Option<String> = migrated(r, "credential_ref", None)?;
         let auth_user = migrated::<Option<String>>(r, "auth", None)?.and_then(|value| {
@@ -763,7 +772,8 @@ impl Db {
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
         tx.execute(
             "UPDATE tasks SET status = 'queued', target = NULL, size = NULL, downloaded = 0,
-                    file_stamp = NULL, resumable = NULL, state_url = NULL, etag = NULL, last_modified = NULL,
+                    file_stamp = NULL, resumable = NULL, state_url = NULL, resource_id = NULL,
+                    etag = NULL, last_modified = NULL,
                     error = NULL, retry_at = NULL, auto_retries = 0, completed_at = NULL
              WHERE id = ?1",
             [id.0],
@@ -965,21 +975,19 @@ impl Db {
     pub(super) fn load_state(&self, id: TaskId) -> Result<Option<SavedState>> {
         let c = self.lock();
         let head = c
-            .query_row(
-                "SELECT state_url, size, etag, last_modified, file_stamp FROM tasks WHERE id = ?1",
-                [id.0],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, Option<i64>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
+            .query_row("SELECT * FROM tasks WHERE id = ?1", [id.0], |r| {
+                Ok((
+                    r.get::<_, Option<String>>("state_url")?,
+                    r.get::<_, Option<i64>>("size")?,
+                    r.get::<_, Option<String>>("etag")?,
+                    r.get::<_, Option<String>>("last_modified")?,
+                    migrated(r, "file_stamp", None)?,
+                    migrated(r, "resource_id", None)?,
+                ))
+            })
             .optional()?;
-        let Some((Some(url), Some(size), etag, last_modified, file_stamp)) = head else {
+        let Some((Some(url), Some(size), etag, last_modified, file_stamp, resource_id)) = head
+        else {
             return Ok(None);
         };
         let mut st =
@@ -999,6 +1007,7 @@ impl Db {
         Ok(Some(SavedState {
             version: STATE_VERSION,
             url,
+            resource_id,
             size: size as u64,
             etag,
             last_modified,
@@ -1013,7 +1022,8 @@ impl Db {
         tx.execute(
             "UPDATE tasks SET target = ?2, state_url = ?3, size = ?4, etag = ?5,
                     last_modified = ?6, downloaded = ?7, resumable = 1,
-                    file_stamp = CASE WHEN state_url IS NULL THEN ?8 ELSE COALESCE(file_stamp, ?8) END
+                    file_stamp = CASE WHEN state_url IS NULL THEN ?8 ELSE COALESCE(file_stamp, ?8) END,
+                    resource_id = ?9
              WHERE id = ?1",
             params![
                 id.0,
@@ -1023,7 +1033,8 @@ impl Db {
                 s.etag,
                 s.last_modified,
                 s.downloaded() as i64,
-                s.file_stamp
+                s.file_stamp,
+                s.resource_id
             ],
         )?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
@@ -1049,7 +1060,8 @@ impl Db {
         let tx = c.transaction()?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
         tx.execute(
-            "UPDATE tasks SET state_url = NULL, etag = NULL, last_modified = NULL WHERE id = ?1",
+            "UPDATE tasks SET state_url = NULL, resource_id = NULL,
+                    etag = NULL, last_modified = NULL WHERE id = ?1",
             [id.0],
         )?;
         tx.commit()?;

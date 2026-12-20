@@ -1,11 +1,12 @@
 import { useState } from "react";
-import type { QueueInfo, TaskInfo, TaskProgress } from "../api";
+import type { QueueInfo, TaskInfo } from "../api";
 import {
   canPause, canResume, formatBytes, formatDate, formatDuration, formatSpeed, parseRate,
-  recoveryHint, sourceHost, type Row,
+  recoveryHint, sourceHost, type LiveProgress, type Row,
 } from "../format";
 import { useT } from "../i18n";
 import Icon, { categoryIcon } from "./Icon";
+import { LinkDetails } from "./Network";
 import SegmentBar from "./SegmentBar";
 
 interface Props {
@@ -13,7 +14,7 @@ interface Props {
   selected: TaskInfo[];
   queues: QueueInfo[];
   busy: boolean;
-  progress?: TaskProgress;
+  progress?: LiveProgress;
   onOpen(id: number): void;
   onReveal(id: number): void;
   onRefresh(task: TaskInfo): void;
@@ -37,6 +38,7 @@ export default function DetailPanel(p: Props) {
       : t("noSelection")}
   </section>;
   const task = row.task;
+  const links = progress?.linkRows ?? [];
   const done = task.status === "completed";
   const hint = recoveryHint(task);
   const remaining = row.total == null ? null : Math.max(0, row.total - row.downloaded);
@@ -70,11 +72,15 @@ export default function DetailPanel(p: Props) {
       <div className="metrics">
         <span>{t("saved")} <b>{formatBytes(row.downloaded)} / {formatBytes(row.total)}</b></span>
         {remaining != null && !done && <span>{t("remaining")} <b>{formatBytes(remaining)}</b></span>}
-        {row.speed > 0 && <b>{formatSpeed(row.speed)} · {formatDuration(row.eta)}</b>}
+        {links.length ? (
+          <span>{t("totalSpeed")} <b>{formatSpeed(row.speed) || (links.some(link => link.speed != null) ? "0 B/s" : "—")}
+            {Number.isFinite(row.eta) && " · " + formatDuration(row.eta)}</b></span>
+        ) : row.speed > 0 && <b>{formatSpeed(row.speed)} · {formatDuration(row.eta)}</b>}
         {progress && <span>{t("connections")} <b>{progress.active_connections} / {task.connections}</b></span>}
         {task.resumable === false && !done && <span>{t("notResumable")}</span>}
         {!!progress?.parts_total && <span>{t("mediaParts")} {progress.parts_done} / {progress.parts_total}</span>}
       </div>
+      {!!links.length && <LinkDetails rows={links} />}
       {hint && <div className="diagnosis">
         <Icon name={task.retry_at != null ? "clock" : "warning"} size={16} />
         <div>{t(hint).replace("{time}", formatDate(task.retry_at ?? 0))}

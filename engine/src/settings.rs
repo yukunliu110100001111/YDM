@@ -134,6 +134,7 @@ impl Default for CaptureRules {
 pub struct Settings {
     pub download_dir: PathBuf,
     pub connections: usize,
+    pub multipath: bool,
     pub max_connections_per_host: usize,
     /// Global speed limit, bytes/s (0 = unlimited).
     pub global_rate_limit: u64,
@@ -168,6 +169,7 @@ impl Default for Settings {
         Self {
             download_dir: default_download_dir(),
             connections: 8,
+            multipath: false,
             max_connections_per_host: 16,
             global_rate_limit: 0,
             max_concurrent_downloads: 3,
@@ -241,6 +243,7 @@ impl Settings {
         }
         self.ffmpeg_path = self.ffmpeg_path.trim().to_string();
         self.ytdlp_path = self.ytdlp_path.trim().to_string();
+        self.multipath &= self.proxy.mode == crate::ProxyMode::None;
         self.proxy.url = self.proxy.url.trim().to_string();
         for s in &mut self.schedules {
             s.start = s.start.trim().to_string();

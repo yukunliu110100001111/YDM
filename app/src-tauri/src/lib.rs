@@ -41,6 +41,7 @@ fn build_manager(
         proxy,
         ..EngineConfig::default()
     })?;
+    engine.set_multipath(settings.multipath);
     let cfg = ManagerConfig {
         retry: RetryPolicy {
             max_retries: settings.max_retries,
@@ -229,6 +230,7 @@ pub fn run() {
             commands::delete_empty_queue,
             commands::set_queue_limit,
             commands::get_settings,
+            commands::network_links,
             commands::save_settings,
             commands::find_duplicates,
             commands::open_file,

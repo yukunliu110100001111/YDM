@@ -34,6 +34,7 @@ During development you can run it without installing: `cargo run -p ydm-cli -- <
 | [`ydm task`](#ydm-task) | Persistent downloads and queues stored in SQLite. |
 | [`ydm expand`](#ydm-expand) | Print the URLs a batch template expands to. |
 | [`ydm grab`](#ydm-grab) | List links to files of given types on a web page. |
+| `ydm interfaces [--json]` | List eligible IPv4 adapters. Names and addresses stay local. |
 | `ydm info` | Print the CLI and engine versions. |
 
 Every command has `--help`.
@@ -79,6 +80,18 @@ ydm download 'https://example.com/report.pdf' \
 YDM_PASSWORD=secret ydm download 'https://example.com/data.tar.gz' \
   --user alice --proxy socks5h://127.0.0.1:1080 --checksum sha256:9f86d0…
 ```
+
+### Multiple interfaces
+
+```sh
+ydm interfaces
+ydm download https://example.org/archive.zip --proxy none --multipath -n 8
+ydm download https://example.org/archive.zip --proxy none --interface en0 --interface en5 --link-events -n 8
+```
+
+Replace the example URL and adapter names. Both routing options require explicit direct mode. `--multipath` discovers eligible physical IPv4 adapters for this task. It may incur metered charges. Repeating `--interface` selects specific adapters for a direct, unauthenticated URL. Explicit selection refuses redirects and custom request headers. These options are mutually exclusive. `-n` limits total connections across the selected adapters. A strong ETag and range support are required to split across adapters. See the [network experiment](multipath.md) for the full selection rules.
+
+`--link-events` emits JSON arrays to standard output every 250 ms and at exit. Entries contain `name`, cumulative written `bytes` for this invocation, `active`, `failures` and `cooling`. An empty array indicates no active multipath statistics. These flags apply to `ydm download`. The desktop setting is separate.
 
 ## `ydm probe`
 

@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { api, type AfterDone, type BrowserStatus, type QueueInfo, type Schedule, type Settings, type ToolStatus } from "../api";
 import { formatBytes, parseRate, validTime } from "../format";
 import { categoryLabel, isMac, useT, type Key } from "../i18n";
+import { NetworkSettings } from "./Network";
 import Modal from "./Modal";
 
 type Tab =
@@ -38,7 +39,10 @@ export default function SettingsDialog({
   onSaved(s: Settings): void;
 }) {
   const t = useT();
-  const [s, setS] = useState<Settings>(structuredClone(settings));
+  const [s, setS] = useState<Settings>(() => ({
+    ...structuredClone(settings),
+    multipath: settings.proxy.mode === "none" && settings.multipath === true,
+  }));
   const [clearPassword, setClearPassword] = useState(false);
   const sameProxy = s.proxy.url.trim() === settings.proxy.url && s.proxy.username === settings.proxy.username;
   const [tab, setTab] = useState<Tab>("general");
@@ -162,7 +166,7 @@ export default function SettingsDialog({
                   type="radio"
                   name="proxy"
                   checked={s.proxy.mode === m}
-                  onChange={() => set("proxy", { ...s.proxy, mode: m })}
+                  onChange={() => setS({ ...s, multipath: false, proxy: { ...s.proxy, mode: m } })}
                 />
                 {t(m === "system" ? "proxySystem" : m === "none" ? "proxyNone" : "proxyManual")}
               </label>
@@ -208,6 +212,7 @@ export default function SettingsDialog({
               </>
             )}
           </fieldset>
+          <NetworkSettings mode={s.proxy.mode} enabled={s.multipath} onChange={(v) => set("multipath", v)} />
         </div>
       )}
       {tab === "scheduleTab" && (

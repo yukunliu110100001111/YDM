@@ -8,6 +8,7 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Added
 
+- Opt-in multi-interface routing for direct HTTP(S) ranges, per-adapter desktop statistics, CLI interface selection and a controlled throughput benchmark.
 - Windows verification scripts for prebuilt binaries, disposable Credential Manager entries, isolated NSIS upgrades and a separate-account IDM comparison.
 - OS-backed task logins, request headers and proxy passwords on macOS, Windows and Linux, with verified migration and recovery for missing credentials.
 - NSIS and deb packaging, package content checks, guarded local upgrades and signed update checks.
@@ -18,6 +19,8 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Fixed
 
+- Resume now checks the final resource after redirects and refuses to mix saved bytes with newly appearing validators. New checkpoints store a digest of the final identity.
+- Unix media downloads release their workspace lock even when a child process has temporarily inherited the file descriptor.
 - Resume and removal now check file identity, reject multi-linked files and preserve unverifiable Windows partials. Stopping waits for pending writes from every segment.
 - Direct HTTP and FTP resume files omit URL login details. Replacing a proxy endpoint cannot transfer a saved password to it.
 

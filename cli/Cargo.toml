@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 ydm-engine.workspace = true
+serde_json.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

@@ -17,6 +17,17 @@ pub(super) struct Workspace {
     _lock: File,
 }
 
+#[cfg(unix)]
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // A forked child may still hold a duplicate until exec. Release the
+        // lock once the last writer has stopped, even if close alone cannot.
+        if let Err(error) = self._lock.unlock() {
+            tracing::warn!(%error, "could not explicitly unlock media workspace");
+        }
+    }
+}
+
 fn owner(task: Option<TaskId>) -> String {
     format!(
         "ydm-media-v1:{}",
@@ -130,4 +141,28 @@ pub(super) fn record(path: &Path, digest: &str) -> Result<()> {
     crate::download::remove_if_exists(&p)?;
     File::create_new(p)?.write_all(digest.as_bytes())?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inherited_descriptor_does_not_keep_idle_workspace_locked() {
+    let output = std::env::temp_dir().join(format!("ydm-inherited-media-{}", std::process::id()));
+    let dir = work_dir(&output);
+    let id = TaskId(1);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(MARKER), owner(Some(id))).unwrap();
+    let workspace = Workspace::resume(&dir, Some(id)).unwrap().unwrap();
+    // Simulate a concurrent child process between fork and exec.
+    let inherited = workspace._lock.try_clone().unwrap();
+    assert!(matches!(
+        cleanup_work_dir(&output, id),
+        Err(Error::TargetBusy(_))
+    ));
+    drop(workspace);
+    let result = cleanup_work_dir(&output, id);
+    drop(inherited);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    result.unwrap();
 }

@@ -8,10 +8,26 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{Error, Result, file_identity::Identity, progress::SegmentState};
 
 pub const STATE_VERSION: u32 = 1;
+
+/// Bind progress to the final resource without storing a redirect's credentials,
+/// signed URL or path. A refreshed query is allowed only with a strong ETag.
+pub(crate) fn resource_id(url: &crate::Url, etag: Option<&str>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(url.origin().ascii_serialization());
+    digest.update(url.path());
+    if !etag.is_some_and(crate::multipath::strong_tag)
+        && let Some(query) = url.query()
+    {
+        digest.update(b"?");
+        digest.update(query);
+    }
+    crate::auth::hex(&digest.finalize())
+}
 
 /// A symlink, hard link or reparse point cannot grant access to a partial.
 pub(crate) fn sidecar_identity(path: &Path) -> io::Result<Option<Identity>> {
@@ -27,6 +43,9 @@ pub struct SavedState {
     pub version: u32,
     /// URL the user asked for.
     pub url: String,
+    /// Fingerprint of the resource reached after following redirects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
     /// Total size (state is only saved for resumable downloads).
     pub size: u64,
     pub etag: Option<String>,
@@ -130,6 +149,7 @@ mod tests {
         SavedState {
             version: STATE_VERSION,
             url: "http://x/y".into(),
+            resource_id: None,
             size: 100,
             etag: Some("\"e\"".into()),
             last_modified: None,

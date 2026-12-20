@@ -26,6 +26,12 @@ struct Cli {
 enum Command {
     /// Print CLI and engine versions.
     Info,
+    /// List direct IPv4 network interfaces available to the scheduler.
+    Interfaces {
+        /// Print a machine-readable list of interface names and IPv4 addresses.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show what the server reports about a URL, without downloading.
     Probe {
         url: String,
@@ -155,6 +161,15 @@ struct DownloadArgs {
     #[arg(short = 'n', long, default_value_t = 8,
           value_parser = clap::value_parser!(u16).range(1..=32))]
     connections: u16,
+    /// Use available network interfaces automatically (requires --proxy none).
+    #[arg(long, conflicts_with = "interface")]
+    multipath: bool,
+    /// Bind to a discovered interface by name. Repeat for multiple interfaces.
+    #[arg(long)]
+    interface: Vec<String>,
+    /// Emit newline-delimited JSON arrays of per-interface progress on stdout.
+    #[arg(long)]
+    link_events: bool,
     /// Extra request header, e.g. -H 'Referer: https://x/' (repeatable).
     #[arg(short = 'H', long = "header")]
     headers: Vec<String>,
@@ -192,6 +207,27 @@ async fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::Interfaces { json } => match engine::network::discover() {
+            Ok(links) => {
+                if json {
+                    return match serde_json::to_string(&links) {
+                        Ok(data) => {
+                            println!("{data}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(_) => ExitCode::FAILURE,
+                    };
+                }
+                for link in links {
+                    println!("{}\t{}", link.name.escape_debug(), link.address);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Info => {
             println!("ydm-cli {}", env!("CARGO_PKG_VERSION"));
             println!("{}", engine::version_string());
@@ -324,6 +360,29 @@ async fn download(args: DownloadArgs) -> ExitCode {
     };
     let mut req = DownloadRequest::new(args.url, output);
     req.connections = args.connections as usize;
+    if args.multipath || !args.interface.is_empty() {
+        if engine.proxy().mode != engine::ProxyMode::None {
+            eprintln!("error: interface routing requires explicit --proxy none");
+            return ExitCode::from(2);
+        }
+        engine.set_multipath(args.multipath);
+        if !args.interface.is_empty() {
+            let links = match engine::network::discover() {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            for name in &args.interface {
+                let Some(link) = links.iter().find(|l| &l.name == name) else {
+                    eprintln!("error: unavailable interface; see ydm interfaces");
+                    return ExitCode::from(2);
+                };
+                req.links.push(link.clone());
+            }
+        }
+    }
     req.headers = headers;
     req.restart = args.restart;
     req.auth = args.net.credentials();
@@ -348,12 +407,22 @@ async fn download(args: DownloadArgs) -> ExitCode {
         let (progress, cancel) = (progress.clone(), cancel.clone());
         tokio::spawn(async move { engine.download(req, progress, cancel).await })
     };
-    let reporter = (!args.quiet).then(|| tokio::spawn(report(progress.clone())));
+    let events = args
+        .link_events
+        .then(|| tokio::spawn(report_links(progress.clone())));
+    let reporter =
+        (!args.quiet && !args.link_events).then(|| tokio::spawn(report(progress.clone())));
 
     let res = match task.await {
         Ok(r) => r,
         Err(e) => Err(Error::State(format!("download task failed: {e}"))),
     };
+
+    if let Some(events) = events {
+        events.abort();
+        let _ = events.await;
+        emit_links(&progress);
+    }
     if let Some(r) = reporter {
         r.abort();
         eprint!("\r\x1b[2K");
@@ -390,6 +459,20 @@ async fn download(args: DownloadArgs) -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+fn emit_links(progress: &Progress) {
+    if let Ok(line) = serde_json::to_string(&progress.snapshot().links) {
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
+    }
+}
+
+async fn report_links(progress: Arc<Progress>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tick.tick().await;
+        emit_links(&progress);
     }
 }
 

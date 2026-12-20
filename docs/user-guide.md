@@ -159,6 +159,11 @@ Open with **⌘,** or the gear button.
 - **Global speed limit** for all downloads together, such as `2M` (0 means unlimited). Changes apply immediately.
 
 ### Network
+
+**Multiple network adapters** is off by default. Choose **No proxy**, enable automatic splitting, then save. New and resumed tasks rediscover active IPv4 interfaces. This may use every eligible metered network. Keep it off if you rely on a VPN or require a particular exit address. Switching to a proxy clears the opt-in.
+
+Eligible public HTTP(S) downloads need multiple connections, byte ranges and a strong ETag. Authenticated requests, custom headers, URL queries and non-file streams keep their existing route. Per-adapter speed and share reflect bytes written during this run. Use the [comparison tool](multipath.md) for a measured speedup against the fastest individual adapter. Windows uses a bound source IPv4 address and needs a strong-host configuration. Dual-tether performance on Windows still needs hardware verification.
+
 - **Proxy:** use the system proxy settings (default, including `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`), no proxy, or a manual proxy: `http://`, `https://`, `socks5://` or `socks5h://` (`socks5h` resolves host names through the proxy), with an optional user name and password. Leave the password blank to keep it for the same address and username. Use **Remove saved password** to clear it. Changing either the address or the username drops the old password. The saved value is never returned to the settings form. If the app cannot read a configured proxy login, it stops before starting downloads. Unlock the store and reopen YDM. New tasks use the new proxy immediately.
 
 ### Categories

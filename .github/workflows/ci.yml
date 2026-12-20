@@ -93,8 +93,8 @@ jobs:
       - name: Verify Windows Credential Manager across CLI restarts
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         run: python -I scripts/vault-smoke.py target/debug
-      - name: Test local install safeguards and rollback
-        run: python -B scripts/test_packages.py -v
+      - name: Check installer, recovery and network diagnostic fixtures
+        run: python -B -m unittest discover -s scripts -v
       - name: Bundle NSIS or deb and verify the embedded host
         run: python scripts/package.py --debug
       - uses: actions/upload-artifact@v4
