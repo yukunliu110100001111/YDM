@@ -1,12 +1,11 @@
 //! Native messaging host manifests (SPEC §5.2 "安装与修复").
 //!
-//! Each browser looks for `<HOST_NAME>.json` in its own
-//! `NativeMessagingHosts` directory. We only write into browsers whose
-//! profile directory exists, so we never create directories for browsers the
-//! user does not have.
+//! Unix browsers discover manifests in their profile directories. Windows
+//! browsers use per-user registry entries pointing to a manifest file.
+//! Write entries only for browsers whose profiles are present.
 
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -35,18 +34,141 @@ pub struct Browser {
 }
 
 impl Browser {
+    fn profile_path(&self, home: &Path) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if home_dir().as_deref() == Some(home)
+            && let Some(sub) = self.profile_dir.strip_prefix(".config/")
+            && let Some(base) = absolute_env("XDG_CONFIG_HOME")
+        {
+            return base.join(sub);
+        }
+        #[cfg(windows)]
+        if home_dir().as_deref() == Some(home) {
+            for (prefix, env) in [
+                ("AppData/Local/", "LOCALAPPDATA"),
+                ("AppData/Roaming/", "APPDATA"),
+            ] {
+                if let Some(sub) = self.profile_dir.strip_prefix(prefix)
+                    && let Some(base) = absolute_env(env)
+                {
+                    return base.join(sub);
+                }
+            }
+        }
+        home.join(self.profile_dir)
+    }
+
+    #[cfg(windows)]
+    pub fn manifest_dir(&self, home: &Path) -> PathBuf {
+        let base = absolute_env("LOCALAPPDATA")
+            .filter(|_| home_dir().as_deref() == Some(home))
+            .unwrap_or_else(|| home.join("AppData/Local"));
+        base.join("YDM/NativeMessagingHosts").join(self.name)
+    }
+
+    #[cfg(unix)]
     pub fn manifest_dir(&self, home: &Path) -> PathBuf {
         let sub = match self.kind {
             // Firefox on Linux uses a lower-case directory name.
             Kind::Firefox if !cfg!(target_os = "macos") => "native-messaging-hosts",
             _ => "NativeMessagingHosts",
         };
-        home.join(self.profile_dir).join(sub)
+        self.profile_path(home).join(sub)
     }
 
     pub fn manifest_path(&self, home: &Path) -> PathBuf {
         self.manifest_dir(home).join(format!("{HOST_NAME}.json"))
     }
+
+    #[cfg(any(windows, test))]
+    fn registry_key(&self) -> String {
+        let vendor = match self.name {
+            "Google Chrome" => r"Google\Chrome",
+            "Chromium" => "Chromium",
+            "Microsoft Edge" => r"Microsoft\Edge",
+            "Firefox" => "Mozilla",
+            _ => unreachable!("not a Windows browser"),
+        };
+        format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{HOST_NAME}")
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn absolute_env(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_BROWSERS: &[Browser] = &[
+    Browser {
+        name: "Google Chrome",
+        profile_dir: "AppData/Local/Google/Chrome/User Data",
+        kind: Kind::Chromium,
+    },
+    Browser {
+        name: "Chromium",
+        profile_dir: "AppData/Local/Chromium/User Data",
+        kind: Kind::Chromium,
+    },
+    Browser {
+        name: "Microsoft Edge",
+        profile_dir: "AppData/Local/Microsoft/Edge/User Data",
+        kind: Kind::Chromium,
+    },
+    Browser {
+        name: "Firefox",
+        profile_dir: "AppData/Roaming/Mozilla/Firefox",
+        kind: Kind::Firefox,
+    },
+];
+
+#[cfg(windows)]
+pub const BROWSERS: &[Browser] = WINDOWS_BROWSERS;
+
+/// Use reg.exe's exact data comparison so non-ASCII paths never need
+/// decoding from the user's console code page.
+#[cfg(windows)]
+fn registered(b: &Browser, path: &Path) -> io::Result<bool> {
+    let output = crate::windows::system_tool("reg.exe")?
+        .args(["query", &b.registry_key(), "/ve", "/f"])
+        .arg(path)
+        .args(["/d", "/e", "/t", "REG_SZ"])
+        .output()?;
+    Ok(output.status.success())
+}
+
+#[cfg(windows)]
+fn register(b: &Browser, path: &Path) -> io::Result<()> {
+    let output = crate::windows::system_tool("reg.exe")?
+        .args(["add", &b.registry_key(), "/ve", "/t", "REG_SZ", "/d"])
+        .arg(path)
+        .arg("/f")
+        .output()?;
+    if !output.status.success() || !registered(b, path)? {
+        return Err(io::Error::other(format!(
+            "cannot register {}",
+            b.registry_key()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn unregister(b: &Browser, path: &Path) -> io::Result<()> {
+    if registered(b, path)? {
+        let output = crate::windows::system_tool("reg.exe")?
+            .args(["delete", &b.registry_key(), "/ve", "/f"])
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "cannot unregister {}",
+                b.registry_key()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -83,8 +205,8 @@ pub const BROWSERS: &[Browser] = &[
     },
 ];
 
-/// Linux locations, so the code can be developed and tested off-Mac.
-#[cfg(not(target_os = "macos"))]
+/// Standard Linux browser profiles. Chromium browsers also honor XDG_CONFIG_HOME.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub const BROWSERS: &[Browser] = &[
     Browser {
         name: "Google Chrome",
@@ -104,6 +226,11 @@ pub const BROWSERS: &[Browser] = &[
     Browser {
         name: "Brave",
         profile_dir: ".config/BraveSoftware/Brave-Browser",
+        kind: Kind::Chromium,
+    },
+    Browser {
+        name: "Vivaldi",
+        profile_dir: ".config/vivaldi",
         kind: Kind::Chromium,
     },
     Browser {
@@ -165,9 +292,45 @@ pub fn manifest_json(kind: Kind, host_path: &Path) -> serde_json::Value {
     m
 }
 
+fn validate_host(host: &Path) -> io::Result<()> {
+    if !host.is_absolute() || host.to_str().is_none() {
+        return Err(io::Error::other("host must have an absolute Unicode path"));
+    }
+    if !host.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("host binary missing: {}", host.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if host.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "host binary is not executable",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    if !host
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(io::Error::other("host must be a Windows executable"));
+    }
+    Ok(())
+}
+
 fn check_one(b: &Browser, home: &Path, host_path: &Path) -> Status {
-    if !home.join(b.profile_dir).is_dir() {
+    let firefox_on_mac = cfg!(target_os = "macos")
+        && b.kind == Kind::Firefox
+        && home.join("Library/Application Support/Firefox").is_dir();
+    if !b.profile_path(home).is_dir() && !firefox_on_mac {
         return Status::BrowserMissing;
+    }
+    if let Err(e) = validate_host(host_path) {
+        return Status::NeedsRepair(e.to_string());
     }
     let path = b.manifest_path(home);
     let text = match std::fs::read_to_string(&path) {
@@ -184,8 +347,11 @@ fn check_one(b: &Browser, home: &Path, host_path: &Path) -> Status {
     if found != manifest_json(b.kind, host_path) {
         return Status::NeedsRepair("manifest is out of date".into());
     }
-    if !host_path.is_file() {
-        return Status::NeedsRepair(format!("host binary missing: {}", host_path.display()));
+    #[cfg(windows)]
+    match registered(b, &path) {
+        Ok(true) => {}
+        Ok(false) => return Status::NeedsRepair("host registry entry missing or stale".into()),
+        Err(e) => return Status::Failed(e.to_string()),
     }
     Status::Installed
 }
@@ -203,13 +369,26 @@ pub fn check(home: &Path, host_path: &Path) -> Vec<Report> {
 }
 
 fn write_one(b: &Browser, home: &Path, host_path: &Path) -> io::Result<()> {
+    // Never redirect a working browser installation to a missing developer build.
+    validate_host(host_path)?;
     let dir = b.manifest_dir(home);
     std::fs::create_dir_all(&dir)?;
     let path = b.manifest_path(home);
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let body = serde_json::to_vec_pretty(&manifest_json(b.kind, host_path))?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path)
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&body)?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    #[cfg(windows)]
+    register(b, &path)?;
+    Ok(())
 }
 
 /// Install or repair the manifests for every browser that is present.
@@ -238,6 +417,8 @@ pub fn install(home: &Path, host_path: &Path) -> Vec<Report> {
 pub fn uninstall(home: &Path) -> io::Result<usize> {
     let mut removed = 0;
     for b in BROWSERS {
+        #[cfg(windows)]
+        unregister(b, &b.manifest_path(home))?;
         match std::fs::remove_file(b.manifest_path(home)) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -249,14 +430,27 @@ pub fn uninstall(home: &Path) -> io::Result<usize> {
 
 /// `$HOME`.
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
 }
 
 #[cfg(test)]
+#[test]
+fn windows_keys_are_scoped_to_the_current_user_and_ydm() {
+    let expected = [r"Google\Chrome", "Chromium", r"Microsoft\Edge", "Mozilla"];
+    for (browser, vendor) in WINDOWS_BROWSERS.iter().zip(expected) {
+        assert_eq!(
+            browser.registry_key(),
+            format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\app.ydm.host")
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ydm-install-{name}-{}", std::process::id()));
@@ -270,6 +464,7 @@ mod tests {
         let home = tmp("a");
         let host = home.join("ydm-native-host");
         std::fs::write(&host, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
         let chrome = BROWSERS[0];
         let firefox = *BROWSERS.iter().find(|b| b.kind == Kind::Firefox).unwrap();
         std::fs::create_dir_all(home.join(chrome.profile_dir)).unwrap();
@@ -303,6 +498,7 @@ mod tests {
         // Host moved (e.g. app moved to /Applications): detected and repaired.
         let moved = home.join("moved-host");
         std::fs::write(&moved, b"x").unwrap();
+        std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(
             check(&home, &moved)[0].status,
             Status::NeedsRepair(_)
@@ -320,6 +516,28 @@ mod tests {
             Status::NeedsRepair(_)
         ));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn missing_host_never_replaces_a_working_manifest() {
+        let home = tmp("preserve");
+        let b = BROWSERS[0];
+        std::fs::create_dir_all(home.join(b.profile_dir)).unwrap();
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(install(&home, &current)[0].status, Status::Written);
+        let before = std::fs::read(b.manifest_path(&home)).unwrap();
+        let missing = home.join("missing");
+        let reports = install(&home, &missing);
+        assert!(matches!(reports[0].status, Status::Failed(_)));
+        std::fs::write(&missing, b"not executable").unwrap();
+        std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            install(&home, &missing)[0].status,
+            Status::Failed(_)
+        ));
+        assert_eq!(std::fs::read(b.manifest_path(&home)).unwrap(), before);
+        assert_eq!(check(&home, &current)[0].status, Status::Installed);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

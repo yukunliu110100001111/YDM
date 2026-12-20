@@ -17,7 +17,7 @@ Supported browsers: **Chrome, Edge, Brave, Chromium and Vivaldi** (Manifest V3),
 
 - **Takes over downloads.** When the browser starts a download that matches your rules (**YDM → Settings → Browser**: file extensions, minimum size, sites to skip or to capture only), the extension cancels the browser's download and sends it to YDM. YDM shows its New Download dialog, or starts right away if you turned the dialog off.
 - **Option-click to skip.** Hold **Option** while clicking a link to let the browser download it itself.
-- **Falls back safely.** If YDM can't be reached, the download goes back to the browser, and the extension stops trying to capture for 60 seconds.
+- **Browser fallback.** On Chrome and Firefox the extension pauses a matching GET and waits for YDM to accept the task or dialog. A failure or timeout resumes the same browser download. POSTs, unknown methods and explicitly single-use URLs stay with the browser. If a reply is lost after the app accepted a task, check both lists for duplicates.
 - **Context menu.** Right-click a link for **Download link with YDM**, a video or audio element for **Download this media with YDM**, or a page for **Download all links on the page with YDM…**, which opens a list where you can filter by type and tick the links you want.
 - **Video.** The extension notices video and audio responses, `.m3u8` (HLS) and `.mpd` (DASH) on the page. A **Download this video with YDM** button appears when you hover over a video player, and the toolbar icon shows how many media items it found.
 - **Toolbar popup.** Shows whether YDM is connected (and its version), a switch to turn capturing on or off, the media found on the current page, and a **Reconnect** button. A red **!** on the icon means YDM and the extension are different versions; update both.
@@ -79,6 +79,8 @@ Then:
 CI also builds an unsigned *YDM for Safari* app on every push to `main` (artifact **YDM-for-Safari**). More details are in [safari/README.md](../safari/README.md) (in Chinese).
 
 ## How the extension reaches YDM
+
+The diagram shows macOS. Linux uses a Unix socket under the app data directory. Windows uses a local named pipe with per-launch credentials and user-level browser registration. See [platform details](workspace.md).
 
 ```text
 Chrome / Edge / Firefox extension

@@ -4,8 +4,8 @@
 // context menu entries and talks to YDM through the native host.
 
 import {
-  DEFAULT_RULES,
   HOST_NAME,
+  PROTOCOL_VERSION,
   addSniffed,
   baseName,
   classifyMedia,
@@ -36,19 +36,33 @@ async function getState() {
   return s;
 }
 
-/** URLs we re-downloaded through the browser after YDM failed. */
-const bypass = new Set();
 /** Last Option/Alt-click on a link, reported by the content script. */
 let altClick = null;
 
 // ---- native host ----
 
 async function send(msg) {
+  let timeout;
   try {
-    return await ext.runtime.sendNativeMessage(HOST_NAME, envelope(msg));
+    // The host normally gives up after 15s for launch + 30s for IPC. Guard
+    // against a hung host too, so no download stays paused indefinitely.
+    const reply = await Promise.race([
+      ext.runtime.sendNativeMessage(HOST_NAME, envelope(msg)),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("YDM host timeout")), 50_000);
+      }),
+    ]);
+    if (reply?.ok === false) return reply;
+    if (reply?.ok !== true || reply.v !== PROTOCOL_VERSION) {
+      const mismatch = reply?.v != null && reply.v !== PROTOCOL_VERSION;
+      return { ok: false, code: mismatch ? "version_mismatch" : "bad_reply", error: "Invalid YDM reply" };
+    }
+    return reply;
   } catch (e) {
     // Host not installed / crashed.
     return { ok: false, code: "host_unavailable", error: String(e?.message ?? e) };
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -59,8 +73,15 @@ async function setStatus(status) {
   if (bad) await ext.action.setBadgeBackgroundColor({ color: "#d93025" });
 }
 
-/** Handshake: fetch rules and versions. */
-async function hello() {
+// Installation, popup and first download can race while the app starts.
+// Share one native process and one attempt to launch the app.
+let pendingHello;
+function hello() {
+  pendingHello ??= handshake().finally(() => { pendingHello = null; });
+  return pendingHello;
+}
+
+async function handshake() {
   const reply = await send({ type: "hello", ext_version: ext.runtime.getManifest().version });
   const status = reply.code === "host_unavailable"
     ? { state: "host_unavailable", error: reply.error }
@@ -72,22 +93,21 @@ async function hello() {
   return status;
 }
 
-/** Rules for a capture decision; refreshes them in the background. */
+/** Wait for the app's capture preferences before pausing a browser download. */
 async function currentRules(state) {
-  const age = Date.now() - state.rulesAt;
-  if (age > RULES_MAX_AGE) {
-    const failedRecently =
-      state.status && state.status.state !== "ok" && Date.now() - state.status.at < RETRY_AFTER_FAILURE;
-    if (!failedRecently) hello(); // not awaited: decide with what we have
+  if (!state.enabled || appDown(state)) return null;
+  if (state.rules && Date.now() - state.rulesAt <= RULES_MAX_AGE && (!state.status || state.status.state === "ok")) {
+    return state.rules;
   }
-  return state.rules ?? DEFAULT_RULES;
+  if ((await hello()).state !== "ok") return null;
+  const fresh = await getState();
+  return fresh.enabled && Date.now() - fresh.rulesAt <= RULES_MAX_AGE ? fresh.rules : null;
 }
 
 /** YDM looked unreachable very recently: let the browser download. */
 function appDown(state) {
   const s = state.status;
   if (!s || s.state === "ok") return false;
-  if (s.state === "mismatch") return true;
   return Date.now() - s.at < RETRY_AFTER_FAILURE;
 }
 
@@ -115,20 +135,72 @@ async function buildItem(url, extra = {}) {
 
 const ownId = ext.runtime.id;
 
-async function decide(item) {
-  if (item.byExtensionId === ownId || bypass.has(item.url) || bypass.has(item.finalUrl)) {
+// Only explicit single-use markers. Signatures and tokens by themselves are
+// common on ordinary CDN links and say nothing about replayability.
+function singleUse(url) {
+  try {
+    const u = new URL(url);
+    const marker = /^(?:one[-_]?(?:time|use|shot)|single[-_]?use|use[-_]?once)(?:[-_]?(?:url|link|token|key|download))?$/i;
+    if (decodeURIComponent(u.pathname).split("/").some((part) => marker.test(part))) return true;
+    for (const [key, value] of u.searchParams) {
+      if (marker.test(key) && !/^(?:false|0|no|off)$/i.test(value)) return true;
+      if (/^max[-_]?(?:uses|downloads)$/i.test(key) && value === "1") return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// DownloadItem usually lacks the request method. Keep a small, short-lived
+// memory-only index of responses; an unobserved request stays in the browser.
+const responses = new Map();
+const unsafeRedirects = new Map();
+const RESPONSE_MAX_AGE = 60_000;
+const requestKey = (url) => url.split("#")[0];
+function remember(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > 512) map.delete(map.keys().next().value);
+}
+
+if (ext.downloads) {
+  ext.webRequest?.onHeadersReceived.addListener((d) => {
+    const now = Date.now();
+    for (const [url, entry] of responses) {
+      if (now - entry.at < RESPONSE_MAX_AGE) break;
+      responses.delete(url);
+    }
+    const key = requestKey(d.url);
+    const redirect = d.statusCode >= 300 && d.statusCode < 400;
+    const safe = d.method === "GET" && d.statusCode < 400 && !unsafeRedirects.has(d.requestId) && !singleUse(key);
+    if (redirect && !safe) remember(unsafeRedirects, d.requestId, true);
+    if (!redirect) unsafeRedirects.delete(d.requestId);
+    // DownloadItem does not expose requestId. If GET and POST race to the
+    // same URL we cannot tell which one became a download.
+    const blockedUntil = safe ? responses.get(key)?.blockedUntil ?? 0 : now + RESPONSE_MAX_AGE;
+    remember(responses, key, { blockedUntil, requestId: d.requestId, at: now });
+  }, { urls: ["http://*/*", "https://*/*"] });
+}
+
+function replayable(item) {
+  if (item.method && item.method !== "GET") return false;
+  const from = responses.get(requestKey(item.url));
+  const to = responses.get(requestKey(item.finalUrl || item.url));
+  const now = Date.now();
+  return from && to && from.requestId === to.requestId &&
+    now >= Math.max(from.blockedUntil, to.blockedUntil) &&
+    now - Math.min(from.at, to.at) < RESPONSE_MAX_AGE;
+}
+
+/** Return true only if a later Content-Disposition filename may change the decision. */
+async function tryCapture(item) {
+  if (item.byExtensionId === ownId || item.paused || (item.state && item.state !== "in_progress")) {
     return false;
   }
-  const state = await getState();
-  if (!state.enabled) return false;
-  // Not cleared on use: Chrome asks twice per download; it expires anyway.
-  if (isAltBypassed(altClick, item, Date.now())) return false;
-  if (appDown(state)) {
-    // Try to recover in the background for next time.
-    if (state.status?.state !== "mismatch") currentRules({ ...state, rulesAt: 0, status: null });
-    return false;
-  }
-  const rules = await currentRules(state);
+  if (!replayable(item) || isAltBypassed(altClick, item, Date.now())) return false;
+  const rules = await currentRules(await getState());
+  if (!rules) return false;
   const d = shouldCapture(
     {
       url: item.url,
@@ -140,21 +212,13 @@ async function decide(item) {
     },
     rules,
   );
-  return d.capture;
+  if (d.capture) await takeOver(item);
+  return d.reason === "extension";
 }
 
 async function takeOver(item) {
   const url = item.finalUrl || item.url;
-  try {
-    await ext.downloads.cancel(item.id);
-  } catch {
-    // already finished or gone
-  }
-  try {
-    await ext.downloads.erase({ id: item.id });
-  } catch {
-    // ignore
-  }
+  if (!ext.downloads.pause || !ext.downloads.resume) return;
   const dl = await buildItem(url, {
     filename: baseName(item.filename) || null,
     referrer: item.referrer,
@@ -162,31 +226,50 @@ async function takeOver(item) {
     mime: item.mime,
     pageUrl: item.referrer,
   });
-  const reply = await send({ type: "download", item: dl });
-  if (reply.ok) return;
-  await setStatus(
-    reply.code === "host_unavailable" ? { state: "host_unavailable", error: reply.error } : replyStatus(reply),
-  );
-  // YDM failed: give the download back to the browser.
-  bypass.add(url);
-  bypass.add(item.url);
   try {
-    await ext.downloads.download({ url: item.url });
+    await ext.downloads.pause(item.id);
+  } catch {
+    return; // finished, gone, or cannot be paused safely
+  }
+  const reply = await send({ type: "download", item: dl });
+  if (!reply.ok) {
+    // Keep the original request, cookies, file location and browser history.
+    try {
+      await ext.downloads.resume(item.id);
+    } catch (e) {
+      console.warn("YDM: browser resume failed", e);
+    }
+    await setStatus(
+      reply.code === "host_unavailable" ? { state: "host_unavailable", error: reply.error } : replyStatus(reply),
+    );
+    return;
+  }
+  // The host accepted the task. Never start a second request if cancellation fails.
+  try {
+    await ext.downloads.cancel(item.id);
+    await ext.downloads.erase({ id: item.id });
   } catch (e) {
-    console.warn("YDM: browser fallback failed", e);
+    console.warn("YDM: browser cleanup failed", e);
   }
 }
 
-/** Download id -> promise of "was it taken over". */
+/** Chrome may fire both events while the same handoff is pending. */
 const decisions = new Map();
 
-function onCreated(item) {
-  const p = decide(item).then((capture) => {
-    if (capture) takeOver(item);
-    return capture;
+function decide(item, withFilename = false) {
+  const earlier = decisions.get(item.id);
+  if (earlier && !withFilename) return earlier;
+  const p = (async () => {
+    if (earlier && !(await earlier)) return false;
+    return tryCapture(item);
+  })().catch((e) => {
+    console.warn("YDM:", e);
+    return false;
   });
   decisions.set(item.id, p);
-  setTimeout(() => decisions.delete(item.id), 60_000);
+  p.then(() => setTimeout(() => {
+    if (decisions.get(item.id) === p) decisions.delete(item.id);
+  }, 60_000));
   return p;
 }
 
@@ -194,23 +277,14 @@ function onCreated(item) {
 // is the only event in Firefox, where the name is known too). Safari has no
 // downloads API: there the content script captures link clicks instead.
 ext.downloads?.onCreated.addListener((item) => {
-  onCreated(item).catch((e) => console.warn("YDM:", e));
+  decide(item);
 });
 
 if (ext.downloads?.onDeterminingFilename) {
   // Chrome: the real file name (Content-Disposition) arrives later. Downloads
   // that only match by that name are taken over here.
   ext.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    (async () => {
-      const earlier = decisions.get(item.id);
-      if (earlier && (await earlier)) return; // already cancelled
-      if (await decide(item)) {
-        decisions.set(item.id, Promise.resolve(true));
-        takeOver(item);
-      } else {
-        suggest();
-      }
-    })().catch(() => suggest());
+    decide(item, true).then(() => suggest());
     return true; // suggest() is called asynchronously
   });
 }
@@ -355,9 +429,10 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
     case "linkClick":
       // Safari: a held link click. Reply {taken} so the page can fall back.
       (async () => {
-        const state = await getState();
-        const rules = await currentRules(state);
-        if (!linkClickDecision(msg.url, msg.pageUrl, rules).capture) return respond({ taken: false });
+        const rules = await currentRules(await getState());
+        if (!rules || singleUse(msg.url) || !linkClickDecision(msg.url, msg.pageUrl, rules).capture) {
+          return respond({ taken: false });
+        }
         const item = await buildItem(msg.url, { referrer: msg.pageUrl, pageUrl: msg.pageUrl });
         const reply = await send({ type: "download", item });
         if (!reply.ok) {

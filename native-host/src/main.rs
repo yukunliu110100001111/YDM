@@ -2,8 +2,8 @@
 //!
 //! Started by the browser with stdin/stdout connected to the extension. Each
 //! framed message is forwarded unchanged as one line to the YDM app's Unix
-//! socket; the app's one-line reply is framed and written back. If the app is
-//! not running it is launched in the background and we wait for its socket.
+//! socket or Windows named pipe. The host frames each reply for the browser.
+//! If the app is not running it is launched in the background.
 //!
 //! Manual use:
 //!
@@ -13,8 +13,11 @@
 //! ydm-native-host --uninstall   # remove manifests
 //! ```
 
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::fs::File as Stream;
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Stream;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -62,7 +65,7 @@ enum Mode {
 
 fn manage(mode: Mode) -> ExitCode {
     let Some(home) = install::home_dir() else {
-        eprintln!("HOME is not set");
+        eprintln!("user profile directory is not set");
         return ExitCode::FAILURE;
     };
     let host = match std::env::current_exe() {
@@ -107,7 +110,27 @@ fn manage(mode: Mode) -> ExitCode {
 fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
     let socket = socket_path();
     while let Some(msg) = read_message(input)? {
-        let reply = match forward(&socket, &msg) {
+        #[cfg(unix)]
+        let result = forward(&socket, &msg);
+        #[cfg(windows)]
+        let result = {
+            // Synchronous pipe handles do not support Unix-style read timeouts.
+            let (send, receive) = std::sync::mpsc::channel();
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(forward(&socket, &msg));
+            });
+            receive
+                .recv_timeout(LAUNCH_TIMEOUT + IO_TIMEOUT)
+                .unwrap_or_else(|_| {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "YDM pipe timeout"))
+                })
+        };
+        #[cfg(windows)]
+        let timed_out = result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+        let reply = match result {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("ydm-native-host: {e}");
@@ -118,6 +141,11 @@ fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
             }
         };
         write_message(output, &reply)?;
+        // Do not let a blocked worker send a late download on a reused port.
+        #[cfg(windows)]
+        if timed_out {
+            break;
+        }
     }
     Ok(())
 }
@@ -131,12 +159,19 @@ fn forward(socket: &Path, msg: &[u8]) -> io::Result<Vec<u8>> {
         .collect();
     line.push(b'\n');
 
-    let stream = connect_or_launch(socket)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    (&stream).write_all(&line)?;
+    let mut stream = connect_or_launch(socket)?;
+    stream.write_all(&line)?;
     let mut reply = Vec::new();
-    BufReader::new(&stream).read_until(b'\n', &mut reply)?;
+    let limit = native_host::framing::MAX_MESSAGE + 1;
+    BufReader::new(stream)
+        .take(limit as u64)
+        .read_until(b'\n', &mut reply)?;
+    if !reply.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete or oversized reply",
+        ));
+    }
     while reply.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
         reply.pop();
     }
@@ -149,8 +184,30 @@ fn forward(socket: &Path, msg: &[u8]) -> io::Result<Vec<u8>> {
     Ok(reply)
 }
 
-fn connect_or_launch(socket: &Path) -> io::Result<UnixStream> {
-    if let Ok(s) = UnixStream::connect(socket) {
+#[cfg(unix)]
+fn connect(path: &Path) -> io::Result<Stream> {
+    let stream = Stream::connect(path)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(stream)
+}
+
+#[cfg(windows)]
+fn connect(path: &Path) -> io::Result<Stream> {
+    use native_host::windows::Session;
+    use std::os::windows::fs::OpenOptionsExt;
+    let session = Session::read(path)?;
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(0x0001_0000) // SECURITY_IDENTIFICATION
+        .open(session.pipe_name())?;
+    session.authenticate(&mut pipe)?;
+    Ok(pipe)
+}
+
+fn connect_or_launch(socket: &Path) -> io::Result<Stream> {
+    if let Ok(s) = connect(socket) {
         return Ok(s);
     }
     launch_app()?;
@@ -161,7 +218,7 @@ fn connect_or_launch(socket: &Path) -> io::Result<UnixStream> {
         .unwrap_or(LAUNCH_TIMEOUT);
     let deadline = Instant::now() + timeout;
     loop {
-        match UnixStream::connect(socket) {
+        match connect(socket) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
                 return Err(io::Error::new(
@@ -176,6 +233,9 @@ fn connect_or_launch(socket: &Path) -> io::Result<UnixStream> {
 
 /// Start the app without bringing it to the front.
 fn launch_app() -> io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = Command::new(std::env::current_exe()?.with_file_name("ydm-app.exe"));
+    #[cfg(unix)]
     let mut cmd = if let Some(c) = std::env::var_os("YDM_APP_COMMAND") {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(c);
@@ -185,10 +245,7 @@ fn launch_app() -> io::Result<()> {
         cmd.args(["-g", "-b", "app.ydm.desktop"]);
         cmd
     } else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "YDM is not running (set YDM_APP_COMMAND to auto-start it)",
-        ));
+        Command::new(std::env::current_exe()?.with_file_name("ydm-app"))
     };
     // Never let the child touch our stdio: stdout is the browser channel.
     cmd.stdin(std::process::Stdio::null())

@@ -1,13 +1,21 @@
 //! Runs the real host binary against a fake app socket.
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::thread;
 
+#[cfg(unix)]
 use native_host::framing::{read_message, write_message};
 
+#[cfg(unix)]
 fn tmpdir(name: &str) -> PathBuf {
     // Unix socket paths are limited to ~104 bytes: keep this short.
     let d = PathBuf::from(format!("/tmp/ydmh-{name}-{}", std::process::id()));
@@ -17,15 +25,19 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 fn host() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_ydm-native-host"))
+    let mut host = Command::new(env!("CARGO_BIN_EXE_ydm-native-host"));
+    host.env_remove("XDG_CONFIG_HOME");
+    host
 }
 
+#[cfg(unix)]
 fn frame(json: &str) -> Vec<u8> {
     let mut v = Vec::new();
     write_message(&mut v, json.as_bytes()).unwrap();
     v
 }
 
+#[cfg(unix)]
 fn replies(mut out: &[u8]) -> Vec<serde_json::Value> {
     let mut v = Vec::new();
     while let Some(m) = read_message(&mut out).unwrap() {
@@ -34,6 +46,7 @@ fn replies(mut out: &[u8]) -> Vec<serde_json::Value> {
     v
 }
 
+#[cfg(unix)]
 #[test]
 fn forwards_messages_to_app_socket() {
     let dir = tmpdir("fwd");
@@ -77,6 +90,7 @@ fn forwards_messages_to_app_socket() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn launches_app_when_not_running() {
     let dir = tmpdir("launch");
@@ -114,6 +128,7 @@ fn launches_app_when_not_running() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn reports_app_unavailable() {
     let dir = tmpdir("down");
@@ -139,6 +154,7 @@ fn reports_app_unavailable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn install_and_check_commands() {
     let home = tmpdir("home");
@@ -158,4 +174,38 @@ fn install_and_check_commands() {
     assert!(out.status.success());
     assert!(!chrome.manifest_path(&home).exists());
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn version_never_needs_a_browser_profile() {
+    let result = host().arg("--version").output().unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("ydm-native-host"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn xdg_browser_profiles_are_used_only_for_chromium_browsers() {
+    let home = tmpdir("xdg");
+    let config = home.join("custom_config");
+    std::fs::create_dir_all(config.join("vivaldi")).unwrap();
+    std::fs::create_dir_all(home.join(".mozilla")).unwrap();
+    let output = host()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config)
+        .arg("--install")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        config
+            .join("vivaldi/NativeMessagingHosts/app.ydm.host.json")
+            .is_file()
+    );
+    assert!(
+        home.join(".mozilla/native-messaging-hosts/app.ydm.host.json")
+            .is_file()
+    );
+    assert!(!home.join(".config").exists());
+    std::fs::remove_dir_all(home).unwrap();
 }

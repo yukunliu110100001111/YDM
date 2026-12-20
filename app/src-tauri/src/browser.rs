@@ -85,13 +85,22 @@ impl ipc::Backend for AppBackend {
         add_task_to(&state, task).map(|id| id.0)
     }
 
-    fn show_dialog(&self, item: DownloadItem) {
-        let state = self.0.state::<AppState>();
-        if let Ok(mut p) = state.captures.lock() {
-            p.push(Capture::from(item));
+    fn show_dialog(&self, item: DownloadItem) -> Result<(), String> {
+        if self.0.get_webview_window("main").is_none() {
+            return Err("YDM window unavailable".into());
         }
         crate::show_main_window(&self.0);
-        let _ = self.0.emit("capture", ());
+        let state = self.0.state::<AppState>();
+        let mut pending = state
+            .captures
+            .lock()
+            .map_err(|_| "YDM capture queue unavailable")?;
+        pending.push(Capture::from(item));
+        if let Err(e) = self.0.emit("capture", ()) {
+            pending.pop();
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -117,7 +126,10 @@ pub fn host_path() -> Option<PathBuf> {
         return Some(PathBuf::from(p));
     }
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("ydm-native-host"))
+    Some(
+        exe.parent()?
+            .join(format!("ydm-native-host{}", std::env::consts::EXE_SUFFIX)),
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,7 +158,7 @@ fn to_status(r: install::Report) -> BrowserStatus {
 }
 
 fn paths() -> Result<(PathBuf, PathBuf), String> {
-    let home = install::home_dir().ok_or("HOME is not set")?;
+    let home = install::home_dir().ok_or("user profile directory is not set")?;
     let host = host_path().ok_or("cannot locate ydm-native-host")?;
     Ok((home, host))
 }

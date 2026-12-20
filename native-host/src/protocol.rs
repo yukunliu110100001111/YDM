@@ -152,24 +152,39 @@ pub fn parse_request(json: &[u8]) -> Result<Request, Box<Response>> {
     Ok(env.request)
 }
 
-/// Unix socket the app listens on: `$YDM_SOCKET`, else `ydm.sock` in the
-/// app data directory (`$YDM_DATA_DIR` or the platform default).
+/// Unix socket or Windows per-user named-pipe discovery file.
+/// The host and desktop app must always select the same path.
 pub fn socket_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("YDM_SOCKET") {
+    #[cfg(unix)]
+    if let Some(p) = std::env::var_os("YDM_SOCKET").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
-    if let Some(d) = std::env::var_os("YDM_DATA_DIR") {
-        return PathBuf::from(d).join("ydm.sock");
-    }
-    let home = std::env::var_os("HOME")
+    let dir = std::env::var_os("YDM_DATA_DIR")
+        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_default();
-    let dir = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/YDM")
+        .unwrap_or_else(|| {
+            let home = crate::install::home_dir().unwrap_or_default();
+            if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| home.join("AppData/Local"))
+                    .join("YDM")
+            } else if cfg!(target_os = "macos") {
+                home.join("Library/Application Support/YDM")
+            } else {
+                std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| home.join(".local/share"))
+                    .join("YDM")
+            }
+        });
+    dir.join(if cfg!(windows) {
+        "browser-session.json"
     } else {
-        home.join(".local/share/YDM")
-    };
-    dir.join("ydm.sock")
+        "ydm.sock"
+    })
 }
 
 #[cfg(test)]

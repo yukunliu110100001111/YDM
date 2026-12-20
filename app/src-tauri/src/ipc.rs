@@ -1,15 +1,15 @@
 //! Local IPC server for the native messaging host (SPEC §5.2).
 //!
-//! Listens on a Unix socket; each line is one versioned JSON request from
-//! the browser extension (forwarded unchanged by `ydm-native-host`), each
-//! reply is one JSON line.
+//! Listens on a Unix socket or local Windows named pipe. The native host
+//! forwards one versioned JSON request per line and receives one JSON reply.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use engine::settings::Settings;
 use native_host::protocol::{CaptureRules, DownloadItem, Request, Response, parse_request};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 /// What the IPC server needs from the app. Implemented by the Tauri app and
@@ -19,7 +19,7 @@ pub trait Backend: Send + Sync + 'static {
     /// Add a download directly; returns the task id.
     fn add(&self, item: &DownloadItem) -> Result<i64, String>;
     /// Show the "new download" dialog prefilled with this item.
-    fn show_dialog(&self, item: DownloadItem);
+    fn show_dialog(&self, item: DownloadItem) -> Result<(), String>;
 }
 
 /// Rules the extension applies before taking over a download.
@@ -78,8 +78,10 @@ pub fn handle(backend: &dyn Backend, line: &[u8]) -> Response {
             if !valid_url(&item.url) {
                 Response::error("bad_request", format!("unsupported URL: {}", item.url))
             } else if show_dialog.unwrap_or_else(|| backend.settings().capture.show_dialog) {
-                backend.show_dialog(item);
-                Response::ok()
+                match backend.show_dialog(item) {
+                    Ok(()) => Response::ok(),
+                    Err(e) => Response::error("app_unavailable", e),
+                }
             } else {
                 match backend.add(&item) {
                     Ok(id) => Response {
@@ -111,15 +113,33 @@ pub fn handle(backend: &dyn Backend, line: &[u8]) -> Response {
     with_versions(resp)
 }
 
-async fn serve_conn(backend: Arc<dyn Backend>, stream: UnixStream) -> std::io::Result<()> {
-    let (rd, mut wr) = stream.into_split();
-    let mut lines = BufReader::new(rd).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
+async fn serve_conn(
+    backend: Arc<dyn Backend>,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = BufReader::new(rd);
+    loop {
+        let mut line = Vec::new();
+        let limit = native_host::framing::MAX_MESSAGE + 1;
+        if (&mut reader)
+            .take(limit as u64)
+            .read_until(b'\n', &mut line)
+            .await?
+            == 0
+        {
+            break;
+        }
+        if line.pop() != Some(b'\n') {
+            return Err(std::io::Error::other(
+                "incomplete or oversized browser message",
+            ));
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let b = backend.clone();
-        let resp = tokio::task::spawn_blocking(move || handle(b.as_ref(), line.as_bytes()))
+        let resp = tokio::task::spawn_blocking(move || handle(b.as_ref(), &line))
             .await
             .unwrap_or_else(|e| Response::error("failed", e.to_string()));
         let mut out = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
@@ -131,18 +151,49 @@ async fn serve_conn(backend: Arc<dyn Backend>, stream: UnixStream) -> std::io::R
 
 /// Bind the socket, replacing a stale one left by a crash. Fails if another
 /// YDM instance is already listening.
+#[cfg(unix)]
 pub async fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    use std::{
+        io::ErrorKind,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if path.exists() {
-        if UnixStream::connect(path).await.is_ok() {
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.file_type().is_socket() => {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                format!("{} is in use by another YDM", path.display()),
+                ErrorKind::AlreadyExists,
+                "IPC path is not a socket",
             ));
         }
-        std::fs::remove_file(path)?;
+        Ok(meta) => {
+            match UnixStream::connect(path).await {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::AddrInUse,
+                        "YDM is already listening",
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+                Err(e) => return Err(e),
+            }
+            // Only remove the same stale socket we probed, never a regular
+            // file, a symlink, or a new listener that appeared in the meantime.
+            let current = path.symlink_metadata()?;
+            if !current.file_type().is_socket()
+                || meta.dev() != current.dev()
+                || meta.ino() != current.ino()
+            {
+                return Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "IPC path changed",
+                ));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let listener = UnixListener::bind(path)?;
     // Only this user may talk to the app.
@@ -152,6 +203,7 @@ pub async fn bind(path: &Path) -> std::io::Result<UnixListener> {
 }
 
 /// Accept connections forever.
+#[cfg(unix)]
 pub async fn serve(listener: UnixListener, backend: Arc<dyn Backend>) {
     loop {
         match listener.accept().await {
@@ -171,7 +223,85 @@ pub async fn serve(listener: UnixListener, backend: Arc<dyn Backend>) {
     }
 }
 
-/// Socket path shared with the native host.
+#[cfg(windows)]
+use native_host::windows::Session;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+#[cfg(any(windows, test))]
+async fn serve_pipe(
+    backend: Arc<dyn Backend>,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    client_proof: &[u8],
+    server_proof: &[u8],
+) -> std::io::Result<()> {
+    let mut proof = [0; 32];
+    stream.read_exact(&mut proof).await?;
+    if proof != client_proof {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "incorrect browser session",
+        ));
+    }
+    stream.write_all(server_proof).await?;
+    serve_conn(backend, stream).await
+}
+
+#[cfg(windows)]
+pub async fn bind(path: &Path) -> std::io::Result<(NamedPipeServer, Session)> {
+    let session = tokio::task::spawn_blocking(Session::generate).await??;
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(session.pipe_name())?;
+    // Only publish after successfully claiming the local pipe name.
+    let path = path.to_owned();
+    let copy = session.clone();
+    tokio::task::spawn_blocking(move || copy.publish(&path)).await??;
+    Ok((server, session))
+}
+
+#[cfg(windows)]
+pub async fn serve((mut server, session): (NamedPipeServer, Session), backend: Arc<dyn Backend>) {
+    loop {
+        if let Err(e) = server.connect().await {
+            tracing::warn!(error = %e, "IPC pipe connection failed");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            continue;
+        }
+        // Keep ownership of the pipe name while handling each connection.
+        let stream = server;
+        server = match ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(session.pipe_name())
+        {
+            Ok(next) => next,
+            Err(e) => {
+                tracing::error!(error = %e, "could not renew browser IPC listener");
+                return;
+            }
+        };
+        let session = session.clone();
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                serve_pipe(
+                    backend,
+                    stream,
+                    session.client_proof(),
+                    session.server_proof(),
+                ),
+            )
+            .await;
+            if let Ok(Err(e)) = result {
+                tracing::debug!(error = %e, "IPC pipe connection ended");
+            }
+        });
+    }
+}
+
+/// Socket path or Windows discovery file shared with the native host.
 pub fn socket_path() -> PathBuf {
     native_host::protocol::socket_path()
 }
@@ -186,6 +316,7 @@ mod tests {
         settings: Mutex<Settings>,
         added: Mutex<Vec<DownloadItem>>,
         dialogs: Mutex<Vec<DownloadItem>>,
+        unavailable: bool,
     }
 
     impl Backend for Fake {
@@ -197,9 +328,25 @@ mod tests {
             a.push(item.clone());
             Ok(a.len() as i64)
         }
-        fn show_dialog(&self, item: DownloadItem) {
+        fn show_dialog(&self, item: DownloadItem) -> Result<(), String> {
+            if self.unavailable {
+                return Err("window unavailable".into());
+            }
             self.dialogs.lock().unwrap().push(item);
+            Ok(())
         }
+    }
+
+    #[test]
+    fn unavailable_dialog_does_not_acknowledge_a_capture() {
+        let fake = Fake {
+            unavailable: true,
+            ..Default::default()
+        };
+        let result = handle(&fake, br#"{"v":1,"type":"download","item":{"url":"https://example.invalid/a.zip"},"show_dialog":true}"#);
+        assert!(!result.ok);
+        assert_eq!(result.code.as_deref(), Some("app_unavailable"));
+        assert!(fake.dialogs.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -255,6 +402,97 @@ mod tests {
         assert_eq!(r.task_ids, vec![2, 3]);
     }
 
+    #[tokio::test]
+    async fn pipe_requires_matching_session_before_handling_a_download() {
+        for accepted in [false, true] {
+            let fake = Arc::new(Fake::default());
+            let (mut client, server) = tokio::io::duplex(1024);
+            let mut data = vec![if accepted { b'a' } else { b'x' }; 32];
+            data.extend_from_slice(br#"{"v":1,"type":"download","item":{"url":"https://example.invalid/test.zip"},"show_dialog":true}"#);
+            data.push(b'\n');
+            client.write_all(&data).await.unwrap();
+            client.shutdown().await.unwrap();
+            let result = serve_pipe(fake.clone(), server, &[b'a'; 32], &[b'b'; 32]).await;
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            if accepted {
+                result.unwrap();
+                assert_eq!(&reply[..32], &[b'b'; 32]);
+                assert!(serde_json::from_slice::<Response>(&reply[32..]).unwrap().ok);
+                assert_eq!(fake.dialogs.lock().unwrap().len(), 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                assert!(reply.is_empty());
+                assert!(fake.dialogs.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_truncated_request_never_creates_a_task() {
+        let fake = Arc::new(Fake::default());
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(br#"{"v":1,"type":"download","item":{"url":"https://example.invalid/x.zip"},"show_dialog":false}"#).await.unwrap();
+        client.shutdown().await.unwrap();
+        assert!(serve_conn(fake.clone(), server).await.is_err());
+        assert!(fake.added.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn binding_preserves_unrelated_files_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("ydm-bind-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let regular = dir.join("existing.txt");
+        let link = dir.join("link");
+        std::fs::write(&regular, b"preserve me").unwrap();
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert!(bind(&regular).await.is_err());
+        assert!(bind(&link).await.is_err());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&regular).unwrap(), b"preserve me");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_pipe_roundtrip_in_a_temporary_profile() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let dir = std::env::temp_dir().join(format!("ydm-pipe-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("session.json");
+        let listener = bind(&path).await.unwrap();
+        let session = Session::read(&path).unwrap();
+        let server = tokio::spawn(serve(listener, Arc::new(Fake::default())));
+        let mut client = ClientOptions::new().open(session.pipe_name()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            client.write_all(session.client_proof()).await.unwrap();
+            let mut proof = [0; 32];
+            client.read_exact(&mut proof).await.unwrap();
+            assert_eq!(proof, session.server_proof());
+            client
+                .write_all(b"{\"v\":1,\"type\":\"get_rules\"}\n")
+                .await
+                .unwrap();
+            let line = BufReader::new(client)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Response = serde_json::from_str(&line).unwrap();
+            assert!(reply.ok && reply.rules.is_some());
+        })
+        .await
+        .unwrap();
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn socket_roundtrip_and_stale_socket() {
         let dir = std::env::temp_dir().join(format!("ydm-ipc-{}", std::process::id()));

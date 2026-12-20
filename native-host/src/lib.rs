@@ -12,3 +12,6 @@ pub mod install;
 pub mod protocol;
 
 pub use protocol::{DownloadItem, PROTOCOL_VERSION, Request, Response};
+
+#[cfg(any(windows, test))]
+pub mod windows;
