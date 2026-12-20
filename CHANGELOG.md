@@ -8,6 +8,7 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Fixed
 
+- A scheduled power action requires successful work in an unchanged queue. YDM rechecks the plan and all pending downloads before the countdown expires.
 - Resume preserves the overwrite setting. Verification happens before replacement, and an unverifiable replacement link leaves saved bytes intact.
 - Removing history no longer clears another download's partial data. YDM checks file ownership and locks active partial files.
 - Video downloads validate cached segments, resolve relative paths after redirects and protect existing output and merge files.
