@@ -75,3 +75,27 @@ python3 scripts/local_install.py "$PACKAGE" --sha256 "$EXPECTED_SHA256" \
 | Ubuntu 24.04 ARM64 | 324 项 Rust 和 7 项安装测试。解开 deb 后启动并接收真实宿主转交。私有 D-Bus、GNOME Keyring、Xvfb 和 WebKitGTK 上验证代理密码迁移、跨重启代理与源站认证和 5100 字节 Cookie。核对设置、数据库、日志和结果文件。两版临时 deb 通过真实 minisign 验签和回退 | 其他发行版、浏览器沙箱、系统级包升级、线上签名更新 |
 
 两份实际桌面包均通过本地宿主转交下载同一份 2 MiB 测试文件，SHA-256 为 `d87238e4ba01cf5162190632cc6f3b623819240d65c1da5dc7045e1363184d6a`。Linux 带双重认证的独立测试结果为 `9b6c492626822c4baa6d5d671da45046deffbb4e03ac2ca876d801a08818839e`，使用本地测试页调用真实 Tauri 命令。Windows 和 Ubuntu 原生 CI 入口已补齐，本次未运行远程工作流。
+
+## Windows 独立验收
+
+可以从源码运行，也可以使用含 `ydm.exe`、`testserver.exe` 和同目录脚本的验收包。使用 64 位 Windows 测试账号和 Python 3.10+，确保 TEMP 指向 NTFS。核对来自可信构建的包摘要后执行。实际用户的库和凭据不参与测试。
+
+```powershell
+.\windows-ntfs.ps1 -YdmPath .\ydm.exe -ServerPath .\testserver.exe -IncludeVault
+```
+
+- 使用新目录、临时数据库和回环服务。核验 NTFS 卷与文件身份、额外硬链接、原大小原时间的替身文件、旧检查点、重解析点及恢复后的 SHA-256。若系统禁止创建符号链接，重解析点检查会单列 SKIP。
+- `-IncludeVault` 让 CLI 用随机 Basic 密码与长 Cookie 建立临时任务。进程重启后向本地服务验证完整请求头，核对 Credential Manager 分片和删除结果。只允许访问随机测试 URL 对应的新任务键。未解锁、无凭据会话或清理失败都算未通过。
+
+### 隔离安装、升级和卸载
+
+`scripts/windows_acceptance.py --current CURRENT.exe --previous PREVIOUS.exe --output NEW_DIR` 使用已校验的 NSIS 及配套清单，生成随机产品标识的独立安装器。构建端需 Tauri、NSIS 插件和 7-Zip。传入两个内部版本同为 0.1.0 的不同构建时，仅给安装器设置 0.1.0 和 0.1.1 测试版本号。没有旧包时只验证修复。测试包禁止启动应用、登记浏览器和安装 WebView2。
+
+在专用测试账号的验收包目录运行以下命令。`$pin` 使用构建端提供的清单 SHA-256。先检查只读预检输出，确认没有正在运行的 YDM 或冲突的注册项。第二条命令实际安装并卸载隔离产品，检查文件摘要、修复缺失宿主、HKCU 测试项、既有生产注册信息及哨兵文件。任一步失败时保留 JSON 报告，避免直接清理不明目录。
+
+```powershell
+.\windows-nsis-acceptance.ps1 -ManifestSha256 $pin
+.\windows-nsis-acceptance.ps1 -ManifestSha256 $pin -Apply
+```
+
+这些检查不覆盖正式代码签名、线上更新、真实旧数据库迁移、WebView2 安装和浏览器接管。当前本地证据为交叉链接、NSIS 解包、脚本预检和模拟测试。Windows 本机执行及 IDM 对比仍待接通测试机。

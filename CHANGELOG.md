@@ -8,6 +8,7 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Added
 
+- Windows verification scripts for prebuilt binaries, disposable Credential Manager entries, isolated NSIS upgrades and a separate-account IDM comparison.
 - OS-backed task logins, request headers and proxy passwords on macOS, Windows and Linux, with verified migration and recovery for missing credentials.
 - NSIS and deb packaging, package content checks, guarded local upgrades and signed update checks.
 
