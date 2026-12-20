@@ -56,7 +56,7 @@ pub fn aes_key(seed: u64) -> [u8; 16] {
 /// IV used for segment `i`: explicit for even segments, the sequence number
 /// (media sequence 0) for odd ones.
 pub fn aes_iv(i: u64) -> [u8; 16] {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         let mut iv = [0u8; 16];
         content::fill(0x1111 + i, 0, &mut iv);
         iv

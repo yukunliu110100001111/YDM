@@ -2,6 +2,12 @@
 
 按时间倒序。每次保存（提交）都在这里记一笔。
 
+## 2026-12-20 · 下载与媒体可靠性
+
+- 分离断点与覆盖权限，校验后再提交。修复换链混写、历史清理误伤、分片误复用和合并覆盖。补齐 macOS 隔离属性中的空代理名。
+- 数据库执行者加锁，查询使用只读连接，领取任务与重试改为条件更新。并发取消等待同一个任务停止，低速下也可暂停。CLI 在 run 阶段应用代理，批次失败返回非零。
+- 先复现后修复。用临时库验证 SHA-256、异常终止恢复、同名原件保留和真实 FFmpeg 合并。按已锁定的桌面依赖对齐 Rust 1.94，并完成对应的 Clippy 格式整理。
+
 ## 2026-12-13 · 发布 v0.1.0：打 tag 自动构建并发布 GitHub Release
 
 - 新增 `.github/workflows/release.yml`：推送 `v*` tag 时在 macos-latest 上构建通用版 DMG、通用版命令行 `ydm`（tar.gz，附 LICENSE）、Chrome 和 Firefox 扩展 zip、未签名的 *YDM for Safari*（zip），加上 `SHA256SUMS.txt`，发布为 Pre-release（构建没有签名）。也可以在 Actions 里手动对已有 tag 重新构建并替换文件；tag 对应的 Release 已存在时（例如手动上传的签名版）推 tag 不会覆盖。改动发布相关脚本的 PR 会跑一遍不发布的演练，文件留作 `release-files` 产物。

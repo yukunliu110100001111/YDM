@@ -6,6 +6,19 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ## [Unreleased]
 
+### Fixed
+
+- Resume preserves the overwrite setting. Verification happens before replacement, and an unverifiable replacement link leaves saved bytes intact.
+- Removing history no longer clears another download's partial data. YDM checks file ownership and locks active partial files.
+- Video downloads validate cached segments, resolve relative paths after redirects and protect existing output and merge files.
+- The CLI reads task lists without re-queuing active tasks, waits for scheduled retries and reports failed batches. Low speed limits no longer prevent prompt cancellation.
+- Restore missing macOS quarantine agent names while preserving system flags and event identifiers.
+
+### Changed
+
+- Only one manager may edit or run a given database at once. Set a temporary proxy with `ydm task run --proxy URL`. Custom proxy settings on `task add` now produce an error.
+- Building the workspace requires Rust 1.94 or later. No-replace publication requires hard-link support.
+
 ## [0.1.0] - 2026-12-13
 
 The first public preview. The app is not signed or notarized yet, and has had little real-world use.

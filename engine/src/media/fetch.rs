@@ -2,7 +2,7 @@
 //!
 //! Each part is written to `<prefix><index>.tmp` and renamed to
 //! `<prefix><index>.part` when complete (decrypted, if it was AES-128
-//! encrypted), so a finished part on disk is the resume record.
+//! encrypted). Only parts with a matching content receipt can be reused.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -13,12 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures_util::StreamExt;
 use reqwest::header::{self, HeaderMap};
 use reqwest::{StatusCode, Url};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use super::cache;
 use super::crypt::Aes128Cbc;
 use super::hls::ByteRange;
 use crate::cancel::CancelToken;
-use crate::download::{Engine, io_context, retry_after};
+use crate::download::{Engine, io_context, retry_after, scoped_headers};
 use crate::error::{Error, Result};
 use crate::limit::RateLimiter;
 use crate::progress::Progress;
@@ -53,6 +55,8 @@ impl Part {
 pub struct FetchCtx<'a> {
     pub engine: &'a Engine,
     pub headers: HeaderMap,
+    /// Origin that supplied the request headers, before playlist redirects.
+    pub origin: Url,
     pub connections: usize,
     pub retry: RetryPolicy,
     pub cancel: CancelToken,
@@ -78,12 +82,15 @@ pub async fn fetch_parts(
         .collect();
     let mut todo = Vec::new();
     for (i, p) in paths.iter().enumerate() {
-        match std::fs::metadata(p) {
-            Ok(m) => {
-                ctx.progress.add_stream_bytes(m.len());
+        if ctx.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match cache::verified(p).await? {
+            Some(size) => {
+                ctx.progress.add_stream_bytes(size);
                 ctx.progress.part_done();
             }
-            Err(_) => todo.push(i),
+            None => todo.push(i),
         }
     }
     if todo.is_empty() {
@@ -156,11 +163,11 @@ async fn get(
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     }
     .ok_or(Error::Cancelled)?;
-    let mut rb = ctx
-        .engine
-        .client()
-        .get(url.clone())
-        .headers(ctx.headers.clone());
+    let mut rb = ctx.engine.client().get(url.clone()).headers(scoped_headers(
+        &ctx.headers,
+        &ctx.origin,
+        url,
+    ));
     if let Some(r) = range {
         rb = rb.header(header::RANGE, r.header());
     }
@@ -184,6 +191,21 @@ async fn get(
             status: status.as_u16(),
             url: resp.url().to_string(),
         });
+    }
+    if let Some(r) = range {
+        let actual = resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::probe::parse_content_range);
+        if !actual.is_some_and(|(start, end, _)| {
+            start == r.offset
+                && end.checked_sub(start).and_then(|n| n.checked_add(1)) == Some(r.length)
+        }) {
+            return Err(Error::InvalidResponse(
+                "media segment Content-Range mismatch".into(),
+            ));
+        }
     }
     host.success();
     Ok((resp, permit))
@@ -222,10 +244,12 @@ async fn fetch_one(
     };
     let (resp, _permit) = get(ctx, &part.url, part.range).await?;
     let tmp = path.with_extension("tmp");
-    let file = std::fs::File::create(&tmp).map_err(|e| io_context(e, &tmp))?;
+    crate::download::remove_if_exists(&tmp)?;
+    let file = std::fs::File::create_new(&tmp).map_err(|e| io_context(e, &tmp))?;
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
     let mut stream = resp.bytes_stream();
     let mut written = 0u64;
+    let mut digest = Sha256::new();
     let mut plain = Vec::new();
     ctx.progress.connection_started();
     let res: Result<()> = async {
@@ -236,9 +260,12 @@ async fn fetch_one(
             };
             let Some(chunk) = chunk else { break };
             let chunk = chunk?;
-            ctx.engine.global.acquire(chunk.len()).await;
+            ctx.engine
+                .global
+                .acquire_or_cancel(chunk.len(), &ctx.cancel)
+                .await?;
             if let Some(l) = &ctx.rate_limit {
-                l.acquire(chunk.len()).await;
+                l.acquire_or_cancel(chunk.len(), &ctx.cancel).await?;
             }
             let data: &[u8] = match cipher.as_mut() {
                 Some(c) => {
@@ -249,6 +276,7 @@ async fn fetch_one(
                 None => &chunk,
             };
             out.write_all(data).map_err(|e| io_context(e, &tmp))?;
+            digest.update(data);
             written += chunk.len() as u64;
             ctx.progress.add_stream_bytes(chunk.len() as u64);
         }
@@ -264,6 +292,7 @@ async fn fetch_one(
             plain.clear();
             c.finish(&mut plain)?;
             out.write_all(&plain).map_err(|e| io_context(e, &tmp))?;
+            digest.update(&plain);
         }
         out.flush().map_err(|e| io_context(e, &tmp))?;
         Ok(())
@@ -274,7 +303,7 @@ async fn fetch_one(
         Ok(()) => {
             drop(out);
             std::fs::rename(&tmp, path).map_err(|e| io_context(e, path))?;
-            Ok(())
+            cache::record(path, &crate::auth::hex(&digest.finalize()))
         }
         Err(e) => {
             // Partial bytes are discarded; undo their progress.
@@ -289,8 +318,9 @@ async fn fetch_one(
 /// Concatenate files into `out` (streaming).
 pub fn concat(files: &[PathBuf], out: &Path) -> Result<()> {
     let tmp = out.with_extension("concat.tmp");
+    crate::download::remove_if_exists(&tmp)?;
     let mut w =
-        std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| io_context(e, &tmp))?);
+        std::io::BufWriter::new(std::fs::File::create_new(&tmp).map_err(|e| io_context(e, &tmp))?);
     for f in files {
         let mut r = std::fs::File::open(f)?;
         std::io::copy(&mut r, &mut w).map_err(|e| io_context(e, &tmp))?;

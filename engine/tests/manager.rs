@@ -922,3 +922,319 @@ async fn wait_idle_waits_for_tasks_marked_downloading() {
         .expect("wait_idle should return once the task is done")
         .unwrap();
 }
+
+/// A deterministic interruption with actual data on disk and a saved segment table.
+async fn interrupted(m: &Manager, url: String, dir: &std::path::Path, overwrite: bool) -> TaskId {
+    let mut nt = NewTask::new(format!("{url}&rate=512K"), dir);
+    nt.file_name = Some("shared.bin".into());
+    nt.connections = 1;
+    nt.overwrite = overwrite;
+    let id = m.add(nt).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !m.progress(id).is_some_and(|p| p.downloaded > 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    m.pause(id).await.unwrap();
+    assert!(m.task(id).unwrap().unwrap().downloaded > 0);
+    id
+}
+
+#[tokio::test]
+async fn reliability_resume_respects_original_overwrite_choice() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("resume-collision");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let url = format!("{}/file?size=2M&seed=115", s.url());
+    let id = interrupted(&m, url.clone(), &dir, false).await;
+    std::fs::write(dir.join("shared.bin"), b"new arrival").unwrap();
+    m.refresh_url(id, &url).await.unwrap();
+    m.wait_idle().await.unwrap();
+    let t = m.task(id).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Completed, "{:?}", t.error);
+    assert_eq!(t.target, Some(dir.join("shared (1).bin")));
+    assert_eq!(
+        std::fs::read(dir.join("shared.bin")).unwrap(),
+        b"new arrival"
+    );
+    assert_eq!(
+        file_sha(&dir.join("shared (1).bin")),
+        expected_sha(115, 2 << 20)
+    );
+}
+
+#[tokio::test]
+async fn reliability_failed_verification_preserves_original_in_every_mode() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("failed-overwrite");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    for query in ["size=32K", "size=32K&range=0", "size=0"] {
+        let path = dir.join("old.bin");
+        std::fs::write(&path, b"known good").unwrap();
+        let mut nt = NewTask::new(format!("{}/file?{query}", s.url()), &dir);
+        nt.file_name = Some("old.bin".into());
+        nt.overwrite = true;
+        nt.checksum = Some("0".repeat(64).parse().unwrap());
+        let id = m.add(nt).unwrap();
+        m.wait_idle().await.unwrap();
+        let t = m.task(id).unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Failed, "{query}: {t:?}");
+        assert!(t.error.unwrap().contains("checksum"));
+        assert!(std::fs::read(&path).unwrap() == b"known good", "{query}");
+        m.remove(id, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reliability_refresh_unverifiable_file_keeps_saved_bytes() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("unverified-refresh");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let url = format!("{}/file?size=2M&seed=116&etag=0&lastmod=0", s.url());
+    let id = interrupted(&m, url, &dir, false).await;
+    let part = dir.join("shared.bin.part");
+    let hash = file_sha(&part);
+    let segments = m.saved_segments(id).unwrap();
+    for query in [
+        "size=2M&seed=117&etag=0&lastmod=0",
+        "size=32K&seed=117&range=0",
+        "size=0",
+    ] {
+        m.refresh_url(id, &format!("{}/file?{query}", s.url()))
+            .await
+            .unwrap();
+        m.wait_idle().await.unwrap();
+        let t = m.task(id).unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Failed, "{query}: {t:?}");
+        assert_eq!(m.saved_segments(id).unwrap(), segments);
+        assert_eq!(file_sha(&part), hash);
+        assert!(!dir.join("shared.bin").exists());
+    }
+    m.restart(id).await.unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(file_sha(&dir.join("shared.bin")), expected_sha(117, 0));
+}
+
+#[tokio::test]
+async fn reliability_history_removal_leaves_other_download_intact() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("delete-isolation");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let old = m
+        .add(NewTask::new(
+            format!("{}/file?size=1K&name=shared.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    let url = format!("{}/file?size=2M&seed=118", s.url());
+    let id = interrupted(&m, url.clone(), &dir, true).await;
+    let part = dir.join("shared.bin.part");
+    let before = file_sha(&part);
+    m.remove(old, false).await.unwrap();
+    assert!(
+        part.exists(),
+        "removing history also removed another task's partial data"
+    );
+    assert_eq!(file_sha(&part), before);
+    m.refresh_url(id, &url).await.unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(
+        file_sha(&dir.join("shared.bin")),
+        expected_sha(118, 2 << 20)
+    );
+}
+
+#[tokio::test]
+async fn reliability_stop_queue_includes_pending_final_retry() {
+    let m = Manager::with_db(
+        Db::open_in_memory().unwrap(),
+        engine(),
+        ManagerConfig {
+            autostart: false,
+            ..cfg()
+        },
+    )
+    .unwrap();
+    let mut t = NewTask::new("http://127.0.0.1/never-requested", tempdir("stop-retry"));
+    t.paused = true;
+    let q = t.queue;
+    let id = m.add(t).unwrap();
+    m.db()
+        .set_status(id, TaskStatus::Failed, Some("offline"))
+        .unwrap();
+    m.db()
+        .set_retry(id, Some(i64::MAX), cfg().max_auto_retries)
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), m.wait_idle())
+            .await
+            .is_err()
+    );
+    assert_eq!(m.stop_queue(q).await.unwrap(), 1);
+    assert!(!m.has_pending_retries(q).unwrap());
+    assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Paused);
+    m.db().set_retry(id, None, 1).unwrap();
+    m.db()
+        .set_status(id, TaskStatus::Failed, Some("permanent"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), m.wait_idle())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reliability_cancel_during_rate_limit_wait() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("cancel-throttled");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let mut task = NewTask::new(format!("{}/file?size=128K&seed=121", s.url()), &dir);
+    task.paused = true;
+    let id = m.add(task).unwrap();
+    m.set_task_rate_limit(id, 1).unwrap();
+    m.resume(id).unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(2), m.pause(id))
+        .await
+        .unwrap()
+        .unwrap();
+    m.set_task_rate_limit(id, 0).unwrap();
+    m.resume(id).unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(
+        file_sha(&m.task(id).unwrap().unwrap().target.unwrap()),
+        expected_sha(121, 128 << 10)
+    );
+}
+
+#[tokio::test]
+async fn reliability_delete_history_after_target_replacement() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("replace-original");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let id = m
+        .add(NewTask::new(
+            format!("{}/file?size=4&name=doc.bin", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    let target = dir.join("doc.bin");
+    std::fs::write(dir.join("new.bin"), b"mine").unwrap();
+    std::fs::rename(dir.join("new.bin"), &target).unwrap();
+    let _ = m.remove(id, true).await;
+    assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+}
+
+#[tokio::test]
+async fn reliability_another_task_cannot_claim_paused_part_as_output() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("reserved-part");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let url = format!("{}/file?size=2M&seed=105", s.url());
+    let first = interrupted(&m, url.clone(), &dir, false).await;
+    let part = dir.join("shared.bin.part");
+    let before = file_sha(&part);
+    let mut second = NewTask::new(format!("{}/file?size=8K", s.url()), &dir);
+    second.file_name = Some("shared.bin.part".into());
+    second.overwrite = true;
+    let second = m.add(second).unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(m.task(second).unwrap().unwrap().status, TaskStatus::Failed);
+    assert_eq!(file_sha(&part), before);
+    m.refresh_url(first, &url).await.unwrap();
+    m.wait_idle().await.unwrap();
+    assert_eq!(
+        file_sha(&dir.join("shared.bin")),
+        expected_sha(105, 2 << 20)
+    );
+}
+
+#[tokio::test]
+async fn reliability_swapped_part_is_never_published_or_deleted() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("live-swap");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    for pause in [true, false] {
+        let name = format!("doc-{pause}.bin");
+        let mut t = NewTask::new(
+            format!("{}/file?size=512K&rate=512K&name={name}", s.url()),
+            &dir,
+        );
+        t.connections = 1;
+        let id = m.add(t).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !m.progress(id).is_some_and(|p| p.downloaded > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let part = dir.join(format!("{name}.part"));
+        std::fs::rename(&part, dir.join(format!("{name}.moved"))).unwrap();
+        std::fs::File::create_new(&part)
+            .unwrap()
+            .set_len(512 << 10)
+            .unwrap();
+        if pause {
+            m.pause(id).await.unwrap();
+        }
+        m.wait_idle().await.unwrap();
+        assert_ne!(m.task(id).unwrap().unwrap().status, TaskStatus::Completed);
+        m.remove(id, false).await.unwrap();
+        assert!(part.is_file() && !dir.join(name).exists());
+    }
+}
+
+#[tokio::test]
+async fn reliability_refresh_drops_stale_site_credentials() {
+    let m = Manager::with_db(
+        Db::open_in_memory().unwrap(),
+        engine(),
+        ManagerConfig {
+            autostart: false,
+            ..cfg()
+        },
+    )
+    .unwrap();
+    let mut t = NewTask::new("https://a.example.test/file", tempdir("changed-site"));
+    t.headers = vec![
+        ("Cookie".into(), "old=1".into()),
+        ("Authorization".into(), "old".into()),
+    ];
+    t.auth = Some(engine::Credentials::new("sample", "sample"));
+    t.paused = true;
+    let id = m.add(t).unwrap();
+    m.refresh_url(id, "https://b.example.test/file")
+        .await
+        .unwrap();
+    let refreshed = m.task(id).unwrap().unwrap();
+    assert!(refreshed.headers.is_empty() && refreshed.auth_user.is_none());
+}
+
+#[tokio::test]
+async fn reliability_simultaneous_stops_wait_for_worker() {
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("wait-worker");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let id = m
+        .add(NewTask::new(
+            format!("{}/file?size=2M&rate=128K", s.url()),
+            &dir,
+        ))
+        .unwrap();
+    wait_status(&m, id, TaskStatus::Downloading).await;
+    let (a, b) = tokio::join!(biased; m.pause(id), async {
+        m.remove(id, false).await.unwrap();
+        m.task(id).unwrap().is_none()
+    });
+    let _ = a;
+    assert!(
+        b,
+        "remove returned before the worker acknowledged cancellation"
+    );
+}

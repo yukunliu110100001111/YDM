@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::process::Command;
 
@@ -50,15 +51,44 @@ pub async fn version(ffmpeg: &Path) -> Result<String> {
     Ok(text.lines().next().unwrap_or_default().to_string())
 }
 
-/// Copy the given inputs (one video track and optionally separate audio
-/// tracks) into one MP4 without re-encoding.
+/// Reserve a new directory next to the destination. FFmpeg never gets a
+/// predictable, possibly user-owned file in the downloads folder.
+struct MergeDir(PathBuf);
+
+impl MergeDir {
+    fn new(output: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..10_000 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = output.with_file_name(format!(".ydm-merge-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::TargetBusy(output.to_owned()))
+    }
+}
+
+impl Drop for MergeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("merged.mp4"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// Copy the inputs to a new MP4. Never replace a file that appeared while
+/// downloading, even if the destination was free when we started.
 pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<()> {
     if inputs.is_empty() {
         return Err(Error::Tool("nothing to merge".into()));
     }
-    let tmp = output.with_extension("merging.mp4");
+    let staging = MergeDir::new(output)?;
+    let tmp = staging.0.join("merged.mp4");
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    cmd.kill_on_drop(true);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-n"]);
     for i in inputs {
         cmd.arg("-i").arg(i);
     }
@@ -84,13 +114,12 @@ pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<(
         .await
         .map_err(|e| Error::Tool(format!("cannot run {}: {e}", ffmpeg.display())))?;
     if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.lines().rev().take(5).collect::<Vec<_>>();
         let err: Vec<&str> = err.into_iter().rev().collect();
         return Err(Error::Tool(format!("ffmpeg failed: {}", err.join(" | "))));
     }
-    std::fs::rename(&tmp, output)?;
+    crate::download::publish_new(&tmp, output)?;
     Ok(())
 }
 

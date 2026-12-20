@@ -15,7 +15,7 @@ pub struct VideoArgs {
     /// Directory to save into.
     #[arg(short = 'd', long, default_value = ".")]
     dir: PathBuf,
-    /// Output file name (default: from the URL, .mp4).
+    /// Exact output name (must be free). By default a numbered name is chosen on conflict.
     #[arg(short = 'o', long)]
     output: Option<String>,
     /// Only list the available qualities and tracks.
@@ -80,7 +80,9 @@ pub async fn run(args: VideoArgs) -> ExitCode {
             Err(e) => fail(&e),
         };
     }
-    let name = args.output.clone().unwrap_or_else(|| {
+    let output = if let Some(name) = &args.output {
+        args.dir.join(name)
+    } else {
         let stem = engine::category::guess_name(&args.url)
             .and_then(|n| {
                 std::path::Path::new(&n)
@@ -88,9 +90,16 @@ pub async fn run(args: VideoArgs) -> ExitCode {
                     .map(|s| s.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "video".into());
-        format!("{stem}.mp4")
-    });
-    let mut req = MediaRequest::new(args.url.clone(), kind, args.dir.join(name));
+        let name = engine::filename::sanitize(&format!("{stem}.mp4"));
+        let Some(path) = (0..10_000)
+            .map(|n| args.dir.join(engine::filename::numbered(&name, n)))
+            .find(|path| matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        else {
+            return fail(&Error::State("no free video file name".into()));
+        };
+        path
+    };
+    let mut req = MediaRequest::new(args.url.clone(), kind, output);
     req.video = args.quality;
     req.audio = args.audio;
     req.headers = headers;

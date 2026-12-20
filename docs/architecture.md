@@ -77,10 +77,10 @@ All Rust crates share one Cargo workspace (edition 2024). Dependency versions ar
 `engine::download` (`Engine::download` / `download_with`) runs one download:
 
 1. **Probe** (`engine::probe`). Send `HEAD`; if that fails or doesn't clearly announce range support, send `GET` with `Range: bytes=0-0`. Collect the size, range support, `ETag`, `Last-Modified`, the file name from `Content-Disposition` or the URL, and the final URL after redirects.
-2. **Pick the target** (`engine::filename`, `engine::targets`). Clean up the file name and resolve conflicts. `Output::Dir` and `Output::Named` add ` (1)`, ` (2)`… to a taken name; only `Output::File` replaces a file. The engine keeps a registry of the files running downloads are writing, and the choice of a name and its registration happen under one lock, so two downloads can never share a target or a `.part` file.
+2. **Pick the target** (`engine::filename`, `engine::targets`). Clean up the file name and resolve conflicts. `Output::Dir` and `Output::Named` add ` (1)`, ` (2)`… to a taken name; `Output::Resume` reopens a fixed partial path while retaining numbering on conflict. Only `Output::File` permits replacing an existing file. The engine keeps a registry of the files running downloads are writing, and the choice of a name and its registration happen under one lock, so two downloads can never share a target or a `.part` file.
 3. **Pre-allocate** `<target>.part` to the full size.
 4. **Download.** If the server supports ranges and the size is known, run N workers (default 8, 1 to 32), each with its own HTTP/1.1 connection, writing at its own offset with positioned writes (`write_all_at`). Otherwise fall back to a single stream.
-5. **Verify** the size, plus an optional MD5 or SHA-256 checksum computed by streaming the file (`engine::checksum`), then rename `.part` to the final name.
+5. **Verify** the size, plus an optional MD5 or SHA-256 checksum computed by streaming the file (`engine::checksum`), before publishing. Explicit replacement uses rename. Other outputs use an exclusive hard link followed by unlinking the partial path. A checksum mismatch is retained for inspection at a free name and reported as a failure.
 6. **Mark** the file with `com.apple.quarantine` (`engine::quarantine`, macOS only, done by the task manager), recording the download and page URLs without credentials.
 
 The engine never loads a whole file into memory; reading and writing are streamed.
@@ -129,10 +129,10 @@ State is saved about once a second (after `sync_data`), not on every chunk. On r
 - Tasks, queues and per-segment progress live in SQLite (`manager::db`, `rusqlite` with the bundled SQLite), with schema migrations.
 - Each queue has its own concurrency limit. Tasks run in queue order and can be reordered.
 - `Manager` emits events (status changes, progress) that the app forwards to the interface.
-- **Crash recovery:** tasks still marked "downloading" when the database is opened go back to "queued" and resume.
-- **Refresh:** `refresh_url` continues a "needs refresh" task from a new URL, keeping the downloaded data.
-- **Restart:** `restart` deletes unfinished data and downloads from scratch, keeping any finished file.
-- Passwords are not stored in the database. The app passes a secret store backed by the macOS Keychain (`keyring`); the database only keeps the user name.
+- A manager holds an OS file lock on `<database>.manager.lock`. Only the owner recovers interrupted downloads and claims queued rows with conditional updates. CLI list commands use read-only snapshots. Workers signal all stop callers after persisting final state.
+- A refresh updates the URL, request context and queue state together. Saved segments retain their original URL until the new probe passes the identity checks. Partial files are locked and checked against the open handle before each save and publication.
+- Restart cleans up identified partial data. A completed file stays in place unless replacement was requested and verification succeeds.
+- The app uses the macOS Keychain when available. CLI credentials, fallback credentials when Keychain writes fail, and request headers can be stored in SQLite. Protect the database and its backups.
 - The manager tells the engine which targets belong to paused, queued or failed tasks (`TargetCheck`), so a new download doesn't take a file name that a paused task will need later.
 
 ## Video
@@ -141,7 +141,7 @@ State is saved about once a second (after `sync_data`), not on every chunk. On r
 
 - `hls` parses master and media playlists (qualities, separate audio tracks, `EXT-X-BYTERANGE`, `EXT-X-MAP`, AES-128 keys) and detects DRM.
 - `dash` parses static MPDs (`SegmentTemplate` with `@duration` or `SegmentTimeline`, `SegmentList`, `SegmentBase`).
-- `fetch` downloads the segments in parallel through the same `Engine` (shared host limits and speed limits) into `<output>.ydm-media/`, so finished segments survive pauses and crashes.
+- `fetch` downloads the segments in parallel through the same `Engine` (shared host limits and speed limits) into `<output>.ydm-media/`, with an ownership marker and an exclusive workspace lock. Cache keys bind the request, selected tracks and manifest version. Local SHA-256 receipts are checked before reuse.
 - `crypt` decrypts AES-128-CBC segments as a stream.
 - `ffmpeg` finds ffmpeg and merges with `-c copy`; `ytdlp` asks yt-dlp (`yt-dlp -J`) for formats on web pages.
 

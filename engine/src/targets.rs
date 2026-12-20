@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, filename::part_path};
 
 /// Tells whether a destination already belongs to another download that the
 /// engine cannot see because it is not running (paused, failed, queued...).
@@ -36,7 +36,9 @@ pub(crate) struct TargetGuard {
 
 impl Drop for TargetGuard {
     fn drop(&mut self) {
-        self.targets.lock().remove(&self.path);
+        let mut set = self.targets.lock();
+        set.remove(&self.path);
+        set.remove(&part_path(&self.path));
     }
 }
 
@@ -54,9 +56,13 @@ impl Targets {
         check: Option<&dyn TargetCheck>,
     ) -> Result<TargetGuard> {
         let mut set = self.lock();
-        if set.contains(path) || check.is_some_and(|c| c.is_taken(path)) {
+        if set.contains(path)
+            || set.contains(&part_path(path))
+            || check.is_some_and(|c| c.is_taken(path))
+        {
             return Err(Error::TargetBusy(path.to_path_buf()));
         }
+        set.insert(part_path(path));
         set.insert(path.to_path_buf());
         Ok(TargetGuard {
             targets: self.clone(),
@@ -76,10 +82,14 @@ impl Targets {
     ) -> Result<(PathBuf, T, TargetGuard)> {
         let mut set = self.lock();
         for cand in candidates {
-            if set.contains(&cand) || check.is_some_and(|c| c.is_taken(&cand)) {
+            if set.contains(&cand)
+                || set.contains(&part_path(&cand))
+                || check.is_some_and(|c| c.is_taken(&cand))
+            {
                 continue;
             }
             if let Some(v) = pick(&cand)? {
+                set.insert(part_path(&cand));
                 set.insert(cand.clone());
                 let guard = TargetGuard {
                     targets: self.clone(),

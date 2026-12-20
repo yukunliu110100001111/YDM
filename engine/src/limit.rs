@@ -20,8 +20,9 @@ use tokio::{
 #[derive(Debug)]
 pub struct RateLimiter {
     rate: AtomicU64,
-    /// Bumped on every `set_rate` so sleepers notice the change.
-    generation: AtomicU64,
+    /// One waiter at a time. Dropping a wait releases its place without
+    /// leaving a potentially hours-long token debt for another task.
+    queue: tokio::sync::Mutex<()>,
     bucket: Mutex<Bucket>,
 }
 
@@ -35,7 +36,7 @@ impl RateLimiter {
     pub fn new(bytes_per_sec: u64) -> Arc<Self> {
         Arc::new(Self {
             rate: AtomicU64::new(bytes_per_sec),
-            generation: AtomicU64::new(0),
+            queue: tokio::sync::Mutex::new(()),
             bucket: Mutex::new(Bucket {
                 tokens: 0.0,
                 last: Instant::now(),
@@ -58,46 +59,48 @@ impl RateLimiter {
             b.tokens = 0.0;
             b.last = Instant::now();
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Account for `n` bytes, sleeping as needed to stay under the rate.
     pub async fn acquire(&self, n: usize) {
-        let wait = {
-            let rate = self.rate();
-            if rate == 0 {
-                return;
-            }
-            let Ok(mut b) = self.bucket.lock() else {
-                return;
-            };
-            let now = Instant::now();
-            let cap = (rate as f64 / 4.0).max(64.0 * 1024.0);
-            let elapsed = now.duration_since(b.last).as_secs_f64();
-            b.tokens = (b.tokens + elapsed * rate as f64).min(cap);
-            b.last = now;
-            // Take the tokens now (possibly going into debt) and wait until
-            // the debt is paid off. Concurrent callers queue up behind it.
-            b.tokens -= n as f64;
-            if b.tokens >= 0.0 {
-                None
-            } else {
-                Some(Duration::from_secs_f64(-b.tokens / rate as f64))
-            }
-        };
-        let Some(wait) = wait else {
+        if self.rate() == 0 {
             return;
-        };
-        // Sleep in short slices so a rate change (e.g. to unlimited) takes
-        // effect immediately instead of after a long pre-computed wait.
-        let generation = self.generation.load(Ordering::Acquire);
-        let deadline = Instant::now() + wait;
+        }
+        let _turn = self.queue.lock().await;
         loop {
-            let now = Instant::now();
-            if now >= deadline || self.generation.load(Ordering::Acquire) != generation {
-                return;
-            }
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+            let wait = {
+                let mut b = self
+                    .bucket
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rate = self.rate() as f64;
+                if rate == 0.0 {
+                    return;
+                }
+                let now = Instant::now();
+                let cap = (rate / 4.0).max(64.0 * 1024.0).max(n as f64);
+                b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * rate).min(cap);
+                b.last = now;
+                if b.tokens >= n as f64 {
+                    b.tokens -= n as f64;
+                    return;
+                }
+                // Recheck on a short interval so rate changes take effect promptly.
+                Duration::from_secs_f64(((n as f64 - b.tokens) / rate).min(0.05))
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    pub(crate) async fn acquire_or_cancel(
+        &self,
+        n: usize,
+        cancel: &crate::CancelToken,
+    ) -> crate::Result<()> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::Error::Cancelled),
+            _ = self.acquire(n) => Ok(()),
         }
     }
 }
@@ -258,6 +261,19 @@ mod tests {
         rl.set_rate(0);
         h.await.unwrap();
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn dropped_wait_does_not_block_the_next_task() {
+        let rl = RateLimiter::new(1024);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), rl.acquire(1 << 20))
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_millis(500), rl.acquire(16))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

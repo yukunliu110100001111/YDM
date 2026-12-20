@@ -78,11 +78,11 @@ async fn sigkill_then_rerun_resumes_correctly() {
     let mut before = 0;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Some(n) = downloaded_in_state(&state) {
-            if n > 0 {
-                before = n;
-                break;
-            }
+        if let Some(n) = downloaded_in_state(&state)
+            && n > 0
+        {
+            before = n;
+            break;
         }
     }
     child.kill().unwrap(); // SIGKILL

@@ -17,7 +17,7 @@ Found a security problem? Please don't open a public issue; see [SECURITY.md](SE
 
 You need:
 
-- [Rust](https://rustup.rs) 1.85 or later (stable), with `rustfmt` and `clippy`
+- [Rust](https://rustup.rs) 1.94 or later (stable), with `rustfmt` and `clippy`
 - [Node.js](https://nodejs.org) 22
 - For the desktop app: macOS 13+ with the Xcode Command Line Tools (`xcode-select --install`). The Safari extension needs the full Xcode.
 - Optional: `ffmpeg` (video merge tests), `aria2c` (benchmarks), `yt-dlp`

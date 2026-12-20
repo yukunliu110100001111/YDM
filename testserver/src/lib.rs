@@ -447,10 +447,10 @@ pub(crate) async fn file_handler(
         header::ACCEPT_RANGES,
         HeaderValue::from_static(if opts.range { "bytes" } else { "none" }),
     );
-    if opts.etag {
-        if let Ok(v) = HeaderValue::from_str(&opts.etag_value()) {
-            resp_headers.insert(header::ETAG, v);
-        }
+    if opts.etag
+        && let Ok(v) = HeaderValue::from_str(&opts.etag_value())
+    {
+        resp_headers.insert(header::ETAG, v);
     }
     if opts.lastmod {
         resp_headers.insert(

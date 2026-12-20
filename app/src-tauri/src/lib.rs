@@ -71,10 +71,10 @@ pub fn apply_theme(app: &tauri::AppHandle, appearance: &engine::settings::Appear
         Appearance::Light => Some(tauri::Theme::Light),
         Appearance::Dark => Some(tauri::Theme::Dark),
     };
-    if let Some(w) = app.get_webview_window("main") {
-        if let Err(e) = w.set_theme(theme) {
-            tracing::warn!(error = %e, "could not set the window theme");
-        }
+    if let Some(w) = app.get_webview_window("main")
+        && let Err(e) = w.set_theme(theme)
+    {
+        tracing::warn!(error = %e, "could not set the window theme");
     }
 }
 

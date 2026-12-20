@@ -64,8 +64,12 @@ pub(crate) struct NetArgs {
 
 impl NetArgs {
     pub(crate) fn proxy(&self) -> Result<engine::ProxySettings, Error> {
+        Self::parse_proxy(&self.proxy)
+    }
+
+    pub(crate) fn parse_proxy(value: &str) -> Result<engine::ProxySettings, Error> {
         use engine::{ProxyMode, ProxySettings};
-        Ok(match self.proxy.trim() {
+        Ok(match value.trim() {
             "" | "system" => ProxySettings::default(),
             "none" | "direct" => ProxySettings {
                 mode: ProxyMode::None,
@@ -74,12 +78,12 @@ impl NetArgs {
             url => {
                 let mut p = ProxySettings::manual(url);
                 // user:pass in the proxy URL go to the proxy's own login.
-                if let Ok(u) = reqwest_url(url) {
-                    if let Some(c) = engine::Credentials::from_url(&u) {
-                        p.username = c.user;
-                        p.password = c.password;
-                        p.url = engine::auth::strip_credentials(&u).to_string();
-                    }
+                if let Ok(u) = reqwest_url(url)
+                    && let Some(c) = engine::Credentials::from_url(&u)
+                {
+                    p.username = c.user;
+                    p.password = c.password;
+                    p.url = engine::auth::strip_credentials(&u).to_string();
                 }
                 p.normalized_url()?;
                 p

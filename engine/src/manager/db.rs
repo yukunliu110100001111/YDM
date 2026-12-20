@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     media         TEXT,
     auth          TEXT,
     checksum      TEXT,
+    file_stamp    TEXT,
     overwrite     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (queue_id, position);
@@ -76,7 +77,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    for col in ["media", "auth", "checksum"] {
+    for col in ["media", "auth", "checksum", "file_stamp"] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} TEXT"), [])?;
         }
@@ -123,6 +124,36 @@ pub(crate) struct NewRow<'a> {
     pub overwrite: bool,
 }
 
+/// A path is not a permanent file identity. For a live partial only the
+/// file identity and preallocated length are stable across crash recovery.
+/// For completed files, also protect in-place edits since completion.
+fn file_stamp(path: &Path, finished: bool) -> Option<String> {
+    let m = path.symlink_metadata().ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return None;
+        }
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = format!("{:?}", m.created().ok()?);
+    let modified = if finished {
+        m.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+    } else {
+        0
+    };
+    Some(format!("{identity}:{}:{modified}", m.len()))
+}
+
 /// Thread-safe handle to the database.
 #[derive(Debug)]
 pub struct Db {
@@ -136,6 +167,46 @@ impl Db {
         }
         let conn = Connection::open(path)?;
         Self::init(conn)
+    }
+
+    /// Inspect an existing database without running migrations or crash recovery.
+    pub fn snapshot(path: &Path) -> Result<Arc<Self>> {
+        if !path.try_exists()? {
+            return Self::open_in_memory();
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Arc::new(Self {
+            conn: Mutex::new(conn),
+        }))
+    }
+
+    /// Keep a separate advisory lock file. SQLite owns its own locking
+    /// protocol. The OS releases this lock even when a downloader is killed.
+    pub(super) fn claim_manager(&self) -> Result<Option<std::fs::File>> {
+        let Some(path) = self
+            .lock()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
+        let mut name = path.canonicalize()?.into_os_string();
+        name.push(".manager.lock");
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(name)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::State(
+                "another YDM instance is managing this database; use that instance or close it first".into()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     pub fn open_in_memory() -> Result<Arc<Self>> {
@@ -249,6 +320,17 @@ impl Db {
 
     fn row_to_task(r: &Row<'_>) -> rusqlite::Result<TaskInfo> {
         let headers: String = r.get("headers")?;
+        // A read-only CLI snapshot may predate any of the additive migrations.
+        fn migrated<T: rusqlite::types::FromSql>(
+            r: &Row<'_>,
+            col: &str,
+            fallback: T,
+        ) -> rusqlite::Result<T> {
+            match r.get(col) {
+                Err(rusqlite::Error::InvalidColumnName(_)) => Ok(fallback),
+                other => other,
+            }
+        }
         let status: String = r.get("status")?;
         Ok(TaskInfo {
             id: TaskId(r.get("id")?),
@@ -268,18 +350,14 @@ impl Db {
             error: r.get("error")?,
             created_at: r.get("created_at")?,
             completed_at: r.get("completed_at")?,
-            category: r.get("category")?,
-            media: r
-                .get::<_, Option<String>>("media")?
+            category: migrated(r, "category", "other".to_string())?,
+            media: migrated::<Option<String>>(r, "media", None)?
                 .and_then(|m| serde_json::from_str(&m).ok()),
-            auth_user: r
-                .get::<_, Option<String>>("auth")?
+            auth_user: migrated::<Option<String>>(r, "auth", None)?
                 .and_then(|a| serde_json::from_str::<crate::auth::StoredAuth>(&a).ok())
                 .map(|c| c.user),
-            checksum: r
-                .get::<_, Option<String>>("checksum")?
-                .and_then(|c| c.parse().ok()),
-            overwrite: r.get("overwrite")?,
+            checksum: migrated::<Option<String>>(r, "checksum", None)?.and_then(|c| c.parse().ok()),
+            overwrite: migrated(r, "overwrite", false)?,
         })
     }
 
@@ -354,6 +432,40 @@ impl Db {
         )?)
     }
 
+    /// A retry counter records past attempts. Only a deadline schedules future work.
+    pub fn retry_pending(&self, id: TaskId) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = 'failed' AND retry_at IS NOT NULL)",
+            [id.0], |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn busy(&self) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('queued','downloading')
+             OR (status = 'failed' AND retry_at IS NOT NULL))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Claim only a still-queued row. A stale scheduler snapshot cannot
+    /// override a pause or start a second worker for the same task.
+    pub(super) fn claim_queued(&self, id: TaskId) -> Result<bool> {
+        Ok(self.lock().execute(
+            "UPDATE tasks SET status='downloading', error=NULL WHERE id=?1 AND status='queued'",
+            [id.0],
+        )? == 1)
+    }
+
+    pub(super) fn queue_retry(&self, id: TaskId, at: i64) -> Result<bool> {
+        Ok(self.lock().execute(
+            "UPDATE tasks SET status='queued', error=NULL, retry_at=NULL
+             WHERE id=?1 AND status='failed' AND retry_at<=?2",
+            params![id.0, at],
+        )? == 1)
+    }
+
     /// Failed tasks whose automatic retry time has come.
     pub fn due_retries(&self, now: i64) -> Result<Vec<TaskId>> {
         let c = self.lock();
@@ -421,7 +533,8 @@ impl Db {
         Ok(self
             .lock()
             .query_row(
-                "SELECT 1 FROM tasks WHERE target = ?1 AND id != ?2 AND status != 'completed'
+                "SELECT 1 FROM tasks WHERE (target = ?1 OR target || '.part' = ?1 OR target = ?1 || '.part')
+                 AND id != ?2 AND status != 'completed'
                  LIMIT 1",
                 params![path.to_string_lossy(), except.0],
                 |_| Ok(()),
@@ -438,7 +551,7 @@ impl Db {
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
         tx.execute(
             "UPDATE tasks SET status = 'queued', target = NULL, size = NULL, downloaded = 0,
-                    resumable = NULL, state_url = NULL, etag = NULL, last_modified = NULL,
+                    file_stamp = NULL, resumable = NULL, state_url = NULL, etag = NULL, last_modified = NULL,
                     error = NULL, retry_at = NULL, auto_retries = 0, completed_at = NULL
              WHERE id = ?1",
             [id.0],
@@ -450,11 +563,27 @@ impl Db {
     pub fn set_completed(&self, id: TaskId, path: &Path, size: u64) -> Result<()> {
         self.lock().execute(
             "UPDATE tasks SET status = 'completed', target = ?2, size = ?3, downloaded = ?3,
-                    error = NULL, retry_at = NULL, auto_retries = 0, completed_at = ?4
+                    error = NULL, retry_at = NULL, auto_retries = 0, completed_at = ?4, file_stamp = ?5
              WHERE id = ?1",
-            params![id.0, path.to_string_lossy(), size as i64, now()],
+            params![id.0, path.to_string_lossy(), size as i64, now(), file_stamp(path, true)],
         )?;
         Ok(())
+    }
+
+    /// None means an old database with no proof of ownership. Never use a
+    /// missing stamp to authorize deletion of an existing file.
+    pub(super) fn same_file(
+        &self,
+        id: TaskId,
+        path: &Path,
+        finished: bool,
+    ) -> Result<Option<bool>> {
+        let stamp: Option<String> = self.lock().query_row(
+            "SELECT file_stamp FROM tasks WHERE id = ?1",
+            [id.0],
+            |row| row.get(0),
+        )?;
+        Ok(stamp.map(|s| file_stamp(path, finished).as_ref() == Some(&s)))
     }
 
     pub fn set_category(&self, id: TaskId, category: &str) -> Result<()> {
@@ -475,6 +604,22 @@ impl Db {
         let t = target.map(|p| p.to_string_lossy().into_owned());
         let rows = st.query_map(params![url, t], |r| Ok(TaskId(r.get(0)?)))?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    pub(super) fn queue_refresh(
+        &self,
+        id: TaskId,
+        url: &str,
+        headers: &[(String, String)],
+        clear_auth: bool,
+    ) -> Result<()> {
+        let json = serde_json::to_string(headers).map_err(|e| Error::State(e.to_string()))?;
+        self.lock().execute(
+            "UPDATE tasks SET url=?2, headers=?3, auth=CASE WHEN ?4 THEN NULL ELSE auth END,
+                status='queued', error=NULL, retry_at=NULL, auto_retries=0 WHERE id=?1",
+            params![id.0, url, json, clear_auth],
+        )?;
+        Ok(())
     }
 
     pub fn set_url(&self, id: TaskId, url: &str) -> Result<()> {
@@ -566,7 +711,8 @@ impl Db {
         let tx = c.transaction()?;
         tx.execute(
             "UPDATE tasks SET target = ?2, state_url = ?3, size = ?4, etag = ?5,
-                    last_modified = ?6, downloaded = ?7, resumable = 1
+                    last_modified = ?6, downloaded = ?7, resumable = 1,
+                    file_stamp = CASE WHEN state_url IS NULL THEN ?8 ELSE COALESCE(file_stamp, ?8) END
              WHERE id = ?1",
             params![
                 id.0,
@@ -575,7 +721,8 @@ impl Db {
                 s.size as i64,
                 s.etag,
                 s.last_modified,
-                s.downloaded() as i64
+                s.downloaded() as i64,
+                file_stamp(&crate::filename::part_path(target), false)
             ],
         )?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
@@ -620,8 +767,19 @@ pub(crate) struct TaskStore {
 }
 
 impl StateStore for TaskStore {
-    fn load(&self, _target: &Path) -> Result<Option<SavedState>> {
-        self.db.load_state(self.id)
+    fn load(&self, target: &Path) -> Result<Option<SavedState>> {
+        let state = self.db.load_state(self.id)?;
+        if state.is_some()
+            && self
+                .db
+                .same_file(self.id, &crate::filename::part_path(target), false)?
+                == Some(false)
+        {
+            return Err(Error::State(
+                "partial file missing or replaced; restart explicitly".into(),
+            ));
+        }
+        Ok(state)
     }
 
     fn save(&self, target: &Path, state: &SavedState) -> Result<()> {

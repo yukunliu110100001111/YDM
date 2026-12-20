@@ -593,3 +593,75 @@ async fn simultaneous_downloads_never_share_a_file() {
     assert!(matches!(b, Err(Error::TargetBusy(_))), "{b:?}");
     assert_eq!(file_sha(&target), expected_sha(125, size));
 }
+
+#[tokio::test]
+async fn reliability_nonresumable_orphan_does_not_block_conversion() {
+    let s = server().await;
+    for query in ["size=32K&range=0", "size=0"] {
+        let dir = tempdir("no-range-orphan");
+        let part = dir.join("data.part");
+        std::fs::write(&part, b"other").unwrap();
+        let target = dir.join("data");
+        let mut req = request(format!("{}/file?{query}&seed=111", s.url()), &dir);
+        req.output = Output::File(target.clone());
+        let done = engine()
+            .download(req, Progress::new(), CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.path, target);
+        assert_eq!(file_sha(&target), expected_sha(111, done.size));
+        assert_eq!(std::fs::read(part).unwrap(), b"other");
+    }
+}
+
+#[tokio::test]
+async fn reliability_empty_file_after_head_rejection() {
+    let s = server().await;
+    let dir = tempdir("head-empty");
+    let req = request(
+        format!("{}/file?head=0&size=0&name=blank.bin", s.url()),
+        &dir,
+    );
+    let done = engine()
+        .download(req, Progress::new(), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(done.size, 0);
+    assert_eq!(file_sha(&done.path), expected_sha(1, 0));
+}
+
+#[tokio::test]
+async fn reliability_same_part_cannot_be_resumed_by_two_engines() {
+    let s = server().await;
+    let dir = tempdir("independent-resume");
+    let mut req = request(
+        format!("{}/file?size=512K&rate=512K&seed=118", s.url()),
+        &dir,
+    );
+    req.output = Output::File(dir.join("locked.bin"));
+    req.connections = 1;
+    let cancel = CancelToken::new();
+    let progress = Progress::new();
+    let first = tokio::spawn({
+        let (r, p, c) = (req.clone(), progress.clone(), cancel.clone());
+        async move { engine().download(r, p, c).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while progress.snapshot().downloaded == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = engine()
+        .download(req.clone(), Progress::new(), CancelToken::new())
+        .await;
+    cancel.cancel();
+    let _ = first.await;
+    assert!(matches!(second, Err(Error::TargetBusy(_))), "{second:?}");
+    let done = engine()
+        .download(req, Progress::new(), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(file_sha(&done.path), expected_sha(118, 512 << 10));
+}

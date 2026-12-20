@@ -57,7 +57,11 @@ enum TaskCmd {
     List,
     /// Run queued tasks until there is nothing left to do (Ctrl-C stops and
     /// keeps them queued).
-    Run,
+    Run {
+        /// Proxy for this run only. Does not persist proxy login details.
+        #[arg(long, default_value = "system")]
+        proxy: String,
+    },
     Pause {
         id: i64,
     },
@@ -133,13 +137,77 @@ pub async fn run(args: TaskArgs) -> ExitCode {
 
 async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
     let db = args.db.unwrap_or_else(default_db);
-    let engine = Engine::new(EngineConfig::default())?;
+    if matches!(args.cmd, TaskCmd::List | TaskCmd::Queues) {
+        let snapshot = engine::manager::Db::snapshot(&db)?;
+        match args.cmd {
+            TaskCmd::List => {
+                let tasks = snapshot.tasks()?;
+                if tasks.is_empty() {
+                    println!("no tasks");
+                }
+                for t in tasks {
+                    let name = t
+                        .target
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .or(t.file_name.clone())
+                        .unwrap_or_else(|| t.url.clone());
+                    let size = t.size.map(bytes).unwrap_or_else(|| "?".into());
+                    let pct = t
+                        .size
+                        .filter(|s| *s > 0)
+                        .map(|s| format!("{:5.1}%", t.downloaded as f64 * 100.0 / s as f64))
+                        .unwrap_or_else(|| "     ".into());
+                    println!(
+                        "{:>4}  q{:<2} {:<13} {pct} {:>10}  {name}{}",
+                        t.id,
+                        t.queue,
+                        t.status,
+                        size,
+                        t.error.map(|e| format!("  ({e})")).unwrap_or_default()
+                    );
+                }
+            }
+            TaskCmd::Queues => {
+                for q in snapshot.queues()? {
+                    println!("{:>3}  {:<20} max {}", q.id, q.name, q.max_concurrent);
+                }
+            }
+            _ => unreachable!(),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let proxy = match &args.cmd {
+        TaskCmd::Run { proxy } => crate::NetArgs::parse_proxy(proxy)?,
+        TaskCmd::Add { net, .. } if net.proxy()?.mode != engine::ProxyMode::System => {
+            return Err(engine::Error::State(
+                "task add does not store a proxy; pass --proxy to ydm task run".into(),
+            ));
+        }
+        _ => engine::ProxySettings::default(),
+    };
+    let db = engine::manager::Db::open(&db)?;
+    let mut batch = std::collections::HashSet::new();
+    if matches!(args.cmd, TaskCmd::Run { .. }) {
+        for t in db.tasks()? {
+            if matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
+                || db.retry_pending(t.id)?
+            {
+                batch.insert(t.id);
+            }
+        }
+    }
+    let engine = Engine::new(EngineConfig {
+        proxy,
+        ..EngineConfig::default()
+    })?;
     // `run` is the only command that downloads.
     let cfg = ManagerConfig {
-        autostart: matches!(args.cmd, TaskCmd::Run),
+        autostart: matches!(args.cmd, TaskCmd::Run { .. }),
         ..ManagerConfig::default()
     };
-    let m = Manager::open(&db, engine, cfg)?;
+    let m = Manager::with_db(db, engine, cfg)?;
     match args.cmd {
         TaskCmd::Add {
             url,
@@ -184,36 +252,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
                 println!("added task {id}");
             }
         }
-        TaskCmd::List => {
-            let tasks = m.tasks()?;
-            if tasks.is_empty() {
-                println!("no tasks");
-            }
-            for t in tasks {
-                let name = t
-                    .target
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .or(t.file_name.clone())
-                    .unwrap_or_else(|| t.url.clone());
-                let size = t.size.map(bytes).unwrap_or_else(|| "?".into());
-                let pct = t
-                    .size
-                    .filter(|s| *s > 0)
-                    .map(|s| format!("{:5.1}%", t.downloaded as f64 * 100.0 / s as f64))
-                    .unwrap_or_else(|| "     ".into());
-                println!(
-                    "{:>4}  q{:<2} {:<13} {pct} {:>10}  {name}{}",
-                    t.id,
-                    t.queue,
-                    t.status,
-                    size,
-                    t.error.map(|e| format!("  ({e})")).unwrap_or_default()
-                );
-            }
-        }
-        TaskCmd::Run => {
+        TaskCmd::Run { .. } => {
             {
                 let m = m.clone();
                 tokio::spawn(async move {
@@ -246,8 +285,17 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
             };
             m.wait_idle().await?;
             reporter.abort();
+            let mut failed = false;
             for t in m.tasks()? {
                 println!("{:>4}  {}", t.id, t.status);
+                if batch.contains(&t.id)
+                    && matches!(t.status, TaskStatus::Failed | TaskStatus::NeedsRefresh)
+                {
+                    failed = true;
+                }
+            }
+            if failed {
+                return Ok(ExitCode::FAILURE);
             }
         }
         TaskCmd::Pause { id } => m.pause(TaskId(id)).await?,
@@ -260,11 +308,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
                 .ok_or_else(|| engine::Error::State(format!("bad rate: {rate}")))?;
             m.set_task_rate_limit(TaskId(id), bps)?;
         }
-        TaskCmd::Queues => {
-            for q in m.queues()? {
-                println!("{:>3}  {:<20} max {}", q.id, q.name, q.max_concurrent);
-            }
-        }
+        TaskCmd::List | TaskCmd::Queues => unreachable!("read-only commands handled above"),
         TaskCmd::QueueAdd {
             name,
             max_concurrent,

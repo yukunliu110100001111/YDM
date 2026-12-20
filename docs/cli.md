@@ -15,7 +15,7 @@ ydm --version
 
 The binary isn't signed yet; the `xattr` line keeps Gatekeeper from blocking it.
 
-Or build it from a clone of the repository (needs [Rust](https://rustup.rs) 1.85+; this also works on Linux):
+Or build it from a clone of the repository (needs [Rust](https://rustup.rs) 1.94+; this also works on Linux):
 
 ```sh
 cargo install --path cli        # installs `ydm` into ~/.cargo/bin
@@ -119,7 +119,7 @@ ydm video 'https://example.com/manifest.mpd' -o talk.mp4
 ydm video --ytdlp 'https://example.com/watch?v=…'
 ```
 
-Ctrl-C pauses; finished segments are kept in `<output>.ydm-media/` and only missing ones are fetched when you run the command again. DRM-protected streams are refused, and live streams aren't supported (see [video.md](video.md), in Chinese).
+Ctrl-C pauses the download. Finished segments live in `<output>.ydm-media/`. On resume YDM checks the request, tracks, manifest identity and local SHA-256 hashes. Older workspaces without an ownership marker are preserved. Move one aside or choose a new name. The default name gets a number on conflict. An explicit `-o` must be free. DRM-protected streams are refused, and live streams aren't supported (see [video.md](video.md), in Chinese).
 
 ## `ydm task`
 
@@ -129,19 +129,19 @@ ydm task [--db FILE] <COMMAND>
 
 Persistent downloads and queues, stored in SQLite, the same way the app manages them. Unlike `ydm download`, tasks survive across runs and can be organized in queues.
 
-> **Note:** by default `ydm task` uses the app's own database (`~/Library/Application Support/YDM/ydm.db` on macOS, `~/.local/share/YDM/ydm.db` on Linux). Don't run `ydm task run` while the YDM app is open, or both will try to run the same downloads. Use `--db` or `YDM_DB` to keep a separate list.
+> The default database is shared with the app (`~/Library/Application Support/YDM/ydm.db` on macOS, `~/.local/share/YDM/ydm.db` on Linux). Use `--db` or `YDM_DB` for a separate list. Only one manager may edit or run a database at once. While the app or a runner owns it, `list` and `queues` still work as read-only snapshots. Use the owning app for changes or stop the running CLI with Ctrl-C.
 >
-> There is no background service: downloads only progress while `ydm task run` is running. `pause`, `resume` and the other commands only change the database.
+> Downloads progress while the desktop app or `ydm task run` is active. The run command waits through scheduled retries. It exits with code 1 if a task in that run failed or needs a new link. Earlier failures outside the batch do not affect its exit code.
 
 | Command | Meaning |
 |---------|---------|
 | `add URL [OPTIONS]` | Add a download (see below). Batch templates such as `img[001-120].jpg` are expanded into one task per URL. |
 | `list` | List tasks with their id, status and progress. |
-| `run` | Run queued tasks until nothing is left. Ctrl-C stops and keeps them queued. |
+| `run [--proxy system\|none\|URL]` | Run queued tasks. The proxy applies to this run only. Ctrl-C saves progress. |
 | `pause ID` / `resume ID` | Pause or resume a task. |
-| `remove ID [--delete-file]` | Remove a task and its partial data; `--delete-file` also deletes a finished file. |
-| `restart ID` | Download again from the start (for example after "the remote file has changed"). A finished file is kept; the new one gets a free name. |
-| `refresh ID URL` | Continue an expired download from a new URL. Downloaded data is kept. |
+| `remove ID [--delete-file]` | Remove the task and its identified partial data. With `--delete-file`, YDM refuses to delete an existing file if ownership cannot be confirmed. |
+| `restart ID` | Download again from the start (for example after "the remote file has changed"). Completed files get a fresh name on restart unless the task explicitly allows replacement. |
+| `refresh ID URL` | Keep the partial file. Reuse requires matching origin, path, size and strong ETag, plus byte-range support. A change of origin clears previous site credentials. |
 | `limit ID RATE` | Per-task speed limit in bytes per second, such as `512K` or `2M` (`0` = none). |
 | `queues` | List queues. |
 | `queue-add NAME [MAX]` | Create a queue that runs up to `MAX` downloads at once (default 3). |
@@ -158,7 +158,7 @@ Options for `task add`:
 | `--paused` | | Add without starting. |
 | `--checksum SUM` | | Verify the finished file. |
 | `--no-batch` | | Don't expand `[…]` ranges. |
-| `-H`, `--proxy`, `--user`, `--password` | | As above. |
+| `-H`, `--user`, `--password` | | As above. Set a custom proxy on `task run`. The add command rejects non-default proxies to avoid silently ignoring them. |
 
 ```sh
 export YDM_DB=/tmp/ydm-demo.db

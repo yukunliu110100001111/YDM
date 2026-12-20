@@ -27,7 +27,7 @@ use crate::{
     filename::{self, part_path},
     limit::{HostLimiter, HostSlot, RateLimiter},
     probe::{self, RemoteInfo, parse_content_range},
-    progress::{Progress, Segment, SegmentState, plan_segments},
+    progress::{Progress, Segment, plan_segments},
     proxy::ProxySettings,
     retry::RetryPolicy,
     state::{STATE_VERSION, SavedState},
@@ -110,6 +110,8 @@ pub enum Output {
     Named { dir: PathBuf, name: String },
     /// Save to exactly this path (overwrites an existing file).
     File(PathBuf),
+    /// Reopen an exact partial download without granting overwrite permission.
+    Resume(PathBuf),
 }
 
 /// One download job.
@@ -373,18 +375,12 @@ impl Engine {
         on_started: Option<OnStarted>,
     ) -> Result<Completed> {
         let url = parse_any_url(&req.url)?;
-        let checksum = req.checksum.clone();
-        let done = if url.scheme() == "ftp" {
-            crate::ftp::download(self, &req, url, progress, cancel, store, on_started).await?
+        if url.scheme() == "ftp" {
+            crate::ftp::download(self, &req, url, progress, cancel, store, on_started).await
         } else {
             self.download_http(req, url, progress, cancel, store, on_started)
-                .await?
-        };
-        if let Some(c) = &checksum {
-            tracing::info!(path = %done.path.display(), algo = c.algo.name(), "verifying checksum");
-            crate::checksum::verify_async(&done.path, c).await?;
+                .await
         }
-        Ok(done)
     }
 
     async fn download_http(
@@ -398,7 +394,6 @@ impl Engine {
     ) -> Result<Completed> {
         let (url, auth) = split_auth(url, req.auth.clone());
         let headers = header_map(&req.headers)?;
-        let connections = req.connections.clamp(1, MAX_CONNECTIONS);
 
         let info = self
             .probe_with_retry(&url, &headers, auth.as_deref(), &req.retry, &cancel)
@@ -407,12 +402,6 @@ impl Engine {
             url = %info.final_url, size = ?info.size, ranges = info.accepts_ranges,
             name = %info.filename, "probed"
         );
-        progress.set_total(info.size);
-
-        // Held until the download ends: no other download may use the file.
-        let (target, saved, _claim) = resolve_target(&req, &info, store.as_ref(), &self.targets)?;
-        tracing::info!(target = %target.display(), resume = saved.is_some(), "target");
-
         let host = self
             .hosts
             .slot(info.final_url.host_str().unwrap_or_default());
@@ -422,9 +411,9 @@ impl Engine {
         }
         let ctx = Ctx {
             client: self.client(),
-            url: info.final_url.clone(),
-            headers,
-            auth,
+            headers: scoped_headers(&headers, &url, &info.final_url),
+            auth: auth.filter(|_| url.origin() == info.final_url.origin()),
+            remote: info,
             ftp: None,
             retry: req.retry.clone(),
             progress,
@@ -438,42 +427,23 @@ impl Engine {
             target_check: req.target_check.clone(),
         };
 
-        if info.size == Some(0) {
-            if let Some(cb) = on_started {
-                cb(&Started {
-                    info: info.clone(),
-                    target: target.clone(),
-                    resumed_from: 0,
-                });
-            }
-            File::create(&target)?;
-            ctx.store.clear(&target)?;
-            return Ok(Completed {
-                path: target,
-                size: 0,
-                resumed_from: 0,
-                resumable: info.accepts_ranges,
-                connections: 0,
-            });
-        }
+        transfer(ctx, &req, on_started).await
+    }
+}
 
-        match info.size {
-            Some(size) if info.accepts_ranges => {
-                segmented(
-                    ctx,
-                    &req,
-                    &info,
-                    size,
-                    connections,
-                    target,
-                    saved,
-                    on_started,
-                )
-                .await
-            }
-            _ => single_stream(ctx, &info, target, &req.output, on_started).await,
+/// Do not replay site credentials when issuing a fresh request after a redirect.
+pub(crate) fn scoped_headers(headers: &HeaderMap, origin: &Url, target: &Url) -> HeaderMap {
+    let mut scoped = headers.clone();
+    if origin.origin() != target.origin() {
+        for name in [
+            header::AUTHORIZATION,
+            header::PROXY_AUTHORIZATION,
+            header::COOKIE,
+        ] {
+            scoped.remove(name);
         }
     }
+    scoped
 }
 
 fn build_client(config: &EngineConfig) -> Result<Client> {
@@ -536,28 +506,18 @@ pub(crate) fn remove_if_exists(p: &Path) -> Result<()> {
     }
 }
 
-fn load_state_lenient(store: &dyn StateStore, target: &Path) -> Option<SavedState> {
-    match store.load(target) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "ignoring unreadable saved state");
-            None
-        }
-    }
-}
-
 /// Directory and base file name for the numbered-name outputs.
 fn numbered_base<'a>(output: &'a Output, info: &'a RemoteInfo) -> Option<(&'a Path, String)> {
     match output {
         Output::Dir(dir) => Some((dir, info.filename.clone())),
         Output::Named { dir, name } => Some((dir, filename::sanitize(name))),
-        Output::File(_) => None,
+        Output::File(_) | Output::Resume(_) => None,
     }
 }
 
 /// Pick the final path and any saved state to resume from, and claim the
 /// path so that no other download writes to it while this one runs.
-pub(crate) fn resolve_target(
+fn resolve_target(
     req: &DownloadRequest,
     info: &RemoteInfo,
     store: &dyn StateStore,
@@ -565,33 +525,34 @@ pub(crate) fn resolve_target(
 ) -> Result<(PathBuf, Option<SavedState>, TargetGuard)> {
     let check = req.target_check.as_deref();
     let Some((dir, name)) = numbered_base(&req.output, info) else {
-        let Output::File(path) = &req.output else {
+        let (Output::File(path) | Output::Resume(path)) = &req.output else {
             return Err(Error::State("unexpected output".into()));
         };
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
         }
         let guard = targets.claim(path, check)?;
-        if req.restart {
+        let saved = store.load(path)?;
+        if req.restart && saved.is_some() {
+            discard_part(&part_path(path))?;
             store.clear(path)?;
-            remove_if_exists(&part_path(path))?;
             return Ok((path.clone(), None, guard));
         }
-        return Ok((path.clone(), load_state_lenient(store, path), guard));
+        return Ok((path.clone(), saved, guard));
     };
     fs::create_dir_all(dir)?;
     let candidates = (0..10_000).map(|n| dir.join(filename::numbered(&name, n)));
     let (path, saved, guard) = targets.claim_first(candidates, check, |cand| {
         let saved = store.load(cand);
-        if let Ok(Some(s)) = &saved {
-            if s.url == req.url {
-                if req.restart {
-                    store.clear(cand)?;
-                    remove_if_exists(&part_path(cand))?;
-                    return Ok(Some(None));
-                }
-                return Ok(Some(saved.ok().flatten()));
+        if let Ok(Some(s)) = &saved
+            && s.url == req.url
+        {
+            if req.restart {
+                discard_part(&part_path(cand))?;
+                store.clear(cand)?;
+                return Ok(Some(None));
             }
+            return Ok(Some(saved.ok().flatten()));
         }
         let state_free = matches!(saved, Ok(None));
         let free = state_free && !cand.exists() && !part_path(cand).exists();
@@ -603,7 +564,7 @@ pub(crate) fn resolve_target(
 /// Shared per-download context for the connection workers.
 pub(crate) struct Ctx {
     pub(crate) client: Client,
-    pub(crate) url: Url,
+    pub(crate) remote: RemoteInfo,
     pub(crate) headers: HeaderMap,
     pub(crate) auth: Option<Arc<Authorizer>>,
     /// Set for `ftp://` downloads: segments are fetched over FTP.
@@ -620,26 +581,179 @@ pub(crate) struct Ctx {
     pub(crate) target_check: Option<Arc<dyn TargetCheck>>,
 }
 
-/// Check that saved state still describes the remote file.
-fn check_resume(saved: &SavedState, info: &RemoteInfo, size: u64, part: &Path) -> Result<bool> {
-    if saved.size != size {
+/// Validate before any transfer mode (including an empty response or a
+/// server that no longer supports ranges) can touch the saved bytes.
+fn check_resume(saved: &SavedState, url: &str, info: &RemoteInfo, part: &Path) -> Result<bool> {
+    if info.size != Some(saved.size) || !info.accepts_ranges {
         return Err(Error::RemoteChanged);
     }
-    let differs =
-        |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a != b);
-    if differs(&saved.etag, &info.etag) {
+    if saved.etag.is_some() && saved.etag != info.etag
+        || saved.etag.as_ref().is_none_or(|tag| tag.starts_with("W/"))
+            && saved.last_modified.is_some()
+            && saved.last_modified != info.last_modified
+    {
         return Err(Error::RemoteChanged);
     }
-    if saved.etag.is_none() && differs(&saved.last_modified, &info.last_modified) {
-        return Err(Error::RemoteChanged);
+    if saved.url != url {
+        // A date or a byte count can match unrelated objects. A strong ETag
+        // is scoped to the resource, not globally unique across sites.
+        let old = parse_any_url(&saved.url)?;
+        let new = parse_any_url(url)?;
+        if !saved
+            .etag
+            .as_deref()
+            .is_some_and(|tag| tag.starts_with('"') && tag.ends_with('"'))
+            || old.origin() != new.origin()
+            || old.path() != new.path()
+        {
+            return Err(Error::State("cannot verify refreshed link; partial download kept, restart explicitly to download from scratch".into()));
+        }
     }
-    // The data file must still be there with the right length.
-    match fs::metadata(part) {
-        Ok(m) if m.len() == size => Ok(true),
-        Ok(_) => Ok(false),
+    match fs::symlink_metadata(part) {
+        Ok(m) if m.is_file() && m.len() == saved.size => Ok(true),
+        Ok(_) => Err(Error::State("partial file was replaced or resized".into())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// A live worker writes through a handle. Never assume that the path still
+/// names that handle after a pause, network wait or checksum calculation.
+fn check_part(file: &File, part: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let open = file.metadata()?;
+    let named = fs::symlink_metadata(part)?;
+    if !named.is_file()
+        || named.nlink() != 1
+        || open.dev() != named.dev()
+        || open.ino() != named.ino()
+    {
+        return Err(Error::State(
+            "partial file replaced while downloading".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn lock_part(file: &File, part: &Path) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => check_part(file, part),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::TargetBusy(part.to_owned())),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+pub(crate) fn discard_part(part: &Path) -> Result<()> {
+    let file = match File::options().read(true).write(true).open(part) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    lock_part(&file, part)?;
+    remove_if_exists(part)
+}
+
+fn open_part(target: &Path, resume: bool, resumable: bool) -> Result<(PathBuf, Arc<File>)> {
+    let mut part = part_path(target);
+    for n in 0..10_000 {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(!resume)
+            .open(&part)
+        {
+            Ok(f) => {
+                lock_part(&f, &part)?;
+                return Ok((part, Arc::new(f)));
+            }
+            // Streams have no saved segment table. A previous crash may
+            // have left a file that cannot be safely identified or removed.
+            Err(e) if !resumable && e.kind() == io::ErrorKind::AlreadyExists => {
+                part =
+                    target.with_file_name(format!(".ydm-stream-{}-{n}.part", std::process::id()));
+            }
+            Err(e) => return Err(io_context(e, &part)),
+        }
+    }
+    Err(Error::TargetBusy(target.to_owned()))
+}
+
+/// Keep the target guard from the first state check through checksum and publication.
+pub(crate) async fn transfer(
+    ctx: Ctx,
+    req: &DownloadRequest,
+    on_started: Option<OnStarted>,
+) -> Result<Completed> {
+    let info = ctx.remote.clone();
+    ctx.progress.set_total(info.size);
+    let (target, mut saved, _claim) = resolve_target(req, &info, ctx.store.as_ref(), &ctx.targets)?;
+    let part = part_path(&target);
+    if let Some(s) = &saved
+        && !check_resume(s, &req.url, &info, &part)?
+    {
+        saved = None;
+    }
+    let (part, file) = open_part(
+        &target,
+        saved.is_some(),
+        info.resumable() && info.size != Some(0),
+    )?;
+    let resumed_from = saved.as_ref().map_or(0, SavedState::downloaded);
+    tracing::info!(target = %target.display(), resumed_from, "target");
+    if let Some(cb) = on_started {
+        cb(&Started {
+            info: info.clone(),
+            target: target.clone(),
+            resumed_from,
+        });
+    }
+    let ctx = Arc::new(ctx);
+    let (size, connections) = match info.size {
+        Some(0) => {
+            file.sync_all()?;
+            (0, 0)
+        }
+        Some(size) if info.accepts_ranges => {
+            let used = segmented(ctx.clone(), req, size, &target, saved, file.clone()).await?;
+            (size, used)
+        }
+        _ => match single_stream(&ctx, file.clone()).await {
+            Ok(bytes) => (bytes, 1),
+            Err(e) => {
+                check_part(&file, &part)?;
+                remove_if_exists(&part)?;
+                return Err(e);
+            }
+        },
+    };
+    if ctx.cancel.is_cancelled() && info.resumable() && size > 0 {
+        return Err(Error::Cancelled);
+    }
+    check_part(&file, &part)?;
+    let verification = match &req.checksum {
+        Some(c) => crate::checksum::verify_async(&part, c).await,
+        None => Ok(()),
+    };
+    // Preserve a mismatch for inspection as before, but it can never replace an existing file.
+    let mismatch = match verification {
+        Ok(()) => None,
+        Err(e @ Error::Checksum { .. }) => Some(e),
+        Err(e) => return Err(e),
+    };
+    check_part(&file, &part)?;
+    let path = finalize(&ctx, &part, &target, &req.output, &info, mismatch.is_none())?;
+    ctx.store.clear(&target)?;
+    if let Some(e) = mismatch {
+        tracing::warn!(path = %path.display(), "kept failed checksum file for inspection");
+        return Err(e);
+    }
+    Ok(Completed {
+        path,
+        size,
+        resumed_from,
+        resumable: info.resumable(),
+        connections,
+    })
 }
 
 /// Map local I/O errors to clearer messages where we can.
@@ -657,55 +771,27 @@ pub(crate) fn io_context(e: io::Error, what: &Path) -> Error {
     Error::Io(io::Error::new(e.kind(), msg))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn segmented(
-    ctx: Ctx,
+async fn segmented(
+    ctx: Arc<Ctx>,
     req: &DownloadRequest,
-    info: &RemoteInfo,
     size: u64,
-    connections: usize,
-    target: PathBuf,
+    target: &Path,
     saved: Option<SavedState>,
-    on_started: Option<OnStarted>,
-) -> Result<Completed> {
-    let part = part_path(&target);
-
-    let resume = match &saved {
-        Some(s) => check_resume(s, info, size, &part)?,
-        None => false,
+    file: Arc<File>,
+) -> Result<usize> {
+    let part = part_path(target);
+    let connections = req.connections.clamp(1, MAX_CONNECTIONS);
+    let resume = saved.is_some();
+    let seg_states = match saved {
+        Some(s) => s.segments,
+        None => plan_segments(size, connections, req.min_segment),
     };
-    let (seg_states, etag, last_modified) = match (resume, saved) {
-        (true, Some(s)) => (s.segments, s.etag, s.last_modified),
-        _ => (
-            plan_segments(size, connections, req.min_segment),
-            info.etag.clone(),
-            info.last_modified.clone(),
-        ),
-    };
-    let resumed_from: u64 = seg_states.iter().map(SegmentState::downloaded).sum();
-    if resume {
-        tracing::info!(resumed_from, "resuming");
-    }
-    if let Some(cb) = on_started {
-        cb(&Started {
-            info: info.clone(),
-            target: target.clone(),
-            resumed_from,
-        });
-    }
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(!resume)
-        .open(&part)
-        .map_err(|e| io_context(e, &part))?;
+    let etag = ctx.remote.etag.clone();
+    let last_modified = ctx.remote.last_modified.clone();
     if !resume {
         // Preallocate: every connection writes at its own offset.
         file.set_len(size).map_err(|e| io_context(e, &part))?;
     }
-    let file = Arc::new(file);
 
     let segments: Vec<Arc<Segment>> = seg_states
         .iter()
@@ -735,9 +821,8 @@ pub(crate) async fn segmented(
             ..base.clone()
         }
     };
-    ctx.store.save(&target, &snapshot_state())?;
-
-    let ctx = Arc::new(ctx);
+    check_part(&file, &part)?;
+    ctx.store.save(target, &snapshot_state())?;
     let mut set = JoinSet::new();
     for _ in 0..connections {
         let (ctx, file, validator) = (ctx.clone(), file.clone(), validator.clone());
@@ -753,7 +838,7 @@ pub(crate) async fn segmented(
         let (ctx, file, target, snapshot_state) = (
             ctx.clone(),
             file.clone(),
-            target.clone(),
+            target.to_path_buf(),
             snapshot_state.clone(),
         );
         tokio::spawn(async move {
@@ -775,6 +860,7 @@ pub(crate) async fn segmented(
                 let res = tokio::task::spawn_blocking(move || -> Result<()> {
                     // Data first, then the state that refers to it.
                     file.sync_data()?;
+                    check_part(&file, &part_path(&target))?;
                     store.save(&target, &st)
                 })
                 .await;
@@ -814,9 +900,10 @@ pub(crate) async fn segmented(
 
     let finish_state = snapshot_state();
     if let Some(e) = first_err {
-        let (f, store, t) = (file.clone(), ctx.store.clone(), target.clone());
+        let (f, store, t) = (file.clone(), ctx.store.clone(), target.to_path_buf());
         tokio::task::spawn_blocking(move || -> Result<()> {
             f.sync_data()?;
+            check_part(&f, &part_path(&t))?;
             store.save(&t, &finish_state)
         })
         .await
@@ -834,23 +921,14 @@ pub(crate) async fn segmented(
     tokio::task::spawn_blocking(move || f.sync_all())
         .await
         .map_err(|e| Error::State(e.to_string()))??;
-    let actual = fs::metadata(&part)?.len();
+    let actual = file.metadata()?.len();
     if actual != size {
         return Err(Error::SizeMismatch {
             expected: size,
             actual,
         });
     }
-    drop(file);
-    let path = finalize(&ctx, &part, &target, &req.output, info)?;
-    ctx.store.clear(&target)?;
-    Ok(Completed {
-        path,
-        size,
-        resumed_from,
-        resumable: true,
-        connections: used.max(1),
-    })
+    Ok(used.max(1))
 }
 
 /// Tracks per-segment speed between saver ticks (1 s apart).
@@ -914,39 +992,64 @@ impl SlowDetector {
     }
 }
 
-/// Rename `.part` to the final name. With a numbered-name output, if the name
-/// was taken meanwhile, pick the next free numbered name (never replace a
-/// file).
+/// Atomic create-if-absent on the destination filesystem. A failed unlink
+/// must not turn a successfully published file into a failed download.
+pub(crate) fn publish_new(part: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(part, target)?;
+    if let Err(error) = fs::remove_file(part) {
+        tracing::warn!(%error, path = %part.display(), "could not unlink published part");
+    }
+    Ok(())
+}
+
 fn finalize(
     ctx: &Ctx,
     part: &Path,
     target: &Path,
     output: &Output,
     info: &RemoteInfo,
+    verified: bool,
 ) -> Result<PathBuf> {
-    let Some((dir, name)) = numbered_base(output, info) else {
+    if verified && matches!(output, Output::File(_)) {
         fs::rename(part, target)?;
         return Ok(target.to_path_buf());
-    };
-    // Choose and rename under the lock so that no download starting right
-    // now can pick the same name.
+    }
+    let (dir, name) = numbered_base(output, info).unwrap_or_else(|| {
+        (
+            target.parent().unwrap_or_else(|| Path::new(".")),
+            target
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    });
     let running = ctx.targets.lock();
     let check = ctx.target_check.as_deref();
-    let taken = |p: &Path| {
-        p.exists()
-            || (p != target
-                && (part_path(p).exists()
-                    || running.contains(p)
-                    || check.is_some_and(|c| c.is_taken(p))))
-    };
-    let mut dest = target.to_path_buf();
-    let mut n = 1;
-    while taken(&dest) {
-        dest = dir.join(filename::numbered(&name, n));
-        n += 1;
+    for n in 0..10_000 {
+        let dest = if n == 0 {
+            target.to_path_buf()
+        } else {
+            dir.join(filename::numbered(&name, n))
+        };
+        if dest != target
+            && (part_path(&dest).try_exists()?
+                || running.contains(&dest)
+                || running.contains(&part_path(&dest))
+                || check.is_some_and(|c| c.is_taken(&dest)))
+        {
+            continue;
+        }
+        match publish_new(part, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    fs::rename(part, &dest)?;
-    Ok(dest)
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free file name",
+    )))
 }
 
 /// One connection: keep taking work (own segment, then splits of others)
@@ -1043,10 +1146,11 @@ pub(crate) fn retry_after(resp: &Response) -> Option<Duration> {
 }
 
 /// Apply all speed limits to `n` bytes.
-pub(crate) async fn throttle(ctx: &Ctx, n: usize) {
+pub(crate) async fn throttle(ctx: &Ctx, n: usize) -> Result<()> {
     for l in &ctx.limiters {
-        l.acquire(n).await;
+        l.acquire_or_cancel(n, &ctx.cancel).await?;
     }
+    Ok(())
 }
 
 /// One HTTP request for the remaining part of `seg`.
@@ -1067,8 +1171,11 @@ async fn fetch_range(
     if pos >= end {
         return Ok(());
     }
-    let rb = ctx.client.get(ctx.url.clone()).headers(ctx.headers.clone());
-    let mut rb = auth::apply(ctx.auth.as_deref(), rb, "GET", &ctx.url)
+    let rb = ctx
+        .client
+        .get(ctx.remote.final_url.clone())
+        .headers(ctx.headers.clone());
+    let mut rb = auth::apply(ctx.auth.as_deref(), rb, "GET", &ctx.remote.final_url)
         .header(header::RANGE, format!("bytes={pos}-{}", end - 1));
     if let Some(v) = validator {
         rb = rb.header(header::IF_RANGE, v);
@@ -1088,16 +1195,27 @@ async fn fetch_range(
 
     match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
-            let start = resp
+            let range = resp
                 .headers()
                 .get(header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range)
-                .map(|(s, _, _)| s);
-            if start != Some(pos) {
+                .and_then(parse_content_range);
+            if range != Some((pos, end - 1, ctx.remote.size)) {
                 return Err(Error::InvalidResponse(format!(
-                    "asked for range starting at {pos}, got {start:?}"
+                    "expected range {pos}-{} of {:?}, got {range:?}",
+                    end - 1,
+                    ctx.remote.size
                 )));
+            }
+            if let Some(v) = validator {
+                let key = if v.starts_with('"') {
+                    header::ETAG
+                } else {
+                    header::LAST_MODIFIED
+                };
+                if resp.headers().get(key).is_some_and(|got| got != v) {
+                    return Err(Error::RemoteChanged);
+                }
             }
         }
         StatusCode::OK if validator.is_some() => return Err(Error::RemoteChanged),
@@ -1146,7 +1264,7 @@ async fn fetch_range(
         };
         match next {
             Some(Ok(chunk)) => {
-                throttle(ctx, chunk.len()).await;
+                throttle(ctx, chunk.len()).await?;
                 buf.extend_from_slice(&chunk);
                 let reached_end = write_pos + buf.len() as u64 >= seg.end();
                 if buf.len() >= WRITE_BUF || reached_end || last_flush.elapsed() >= FLUSH_INTERVAL {
@@ -1184,67 +1302,44 @@ async fn fetch_range(
 
 /// Plain single-connection download for servers without range support or
 /// without a known size. Cannot resume; a retry starts from byte 0.
-pub(crate) async fn single_stream(
-    ctx: Ctx,
-    info: &RemoteInfo,
-    target: PathBuf,
-    output: &Output,
-    on_started: Option<OnStarted>,
-) -> Result<Completed> {
-    let part = part_path(&target);
-    ctx.store.clear(&target)?;
-    if let Some(cb) = on_started {
-        cb(&Started {
-            info: info.clone(),
-            target: target.clone(),
-            resumed_from: 0,
-        });
-    }
+async fn single_stream(ctx: &Ctx, file: Arc<File>) -> Result<u64> {
     let mut attempt = 0u32;
+
     let written = loop {
-        let file = Arc::new(File::create(&part).map_err(|e| io_context(e, &part))?);
+        if attempt != 0 {
+            file.set_len(0)?;
+        }
         ctx.progress.set_stream_bytes(0);
         let res = match &ctx.ftp {
-            Some(t) => crate::ftp::stream_once(&ctx, t, &file).await,
-            None => stream_once(&ctx, &file).await,
+            Some(t) => crate::ftp::stream_once(ctx, t, &file).await,
+            None => stream_once(ctx, &file).await,
         };
         match res {
             Ok(n) => break n,
-            Err(Error::Cancelled) => {
-                remove_if_exists(&part)?;
-                return Err(Error::Cancelled);
-            }
             Err(e) if e.is_retryable() && attempt < ctx.retry.max_retries => {
                 attempt += 1;
                 let delay = ctx.retry.delay(attempt);
                 tracing::warn!(error = %e, attempt, ?delay, "retrying from start (no range support)");
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
-                    _ = ctx.cancel.cancelled() => {
-                        remove_if_exists(&part)?;
-                        return Err(Error::Cancelled);
-                    }
+                    _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
                 }
             }
             Err(e) => return Err(e),
         }
     };
-    if let Some(expected) = info.size {
-        if written != expected {
-            return Err(Error::SizeMismatch {
-                expected,
-                actual: written,
-            });
-        }
+    if let Some(expected) = ctx.remote.size
+        && written != expected
+    {
+        return Err(Error::SizeMismatch {
+            expected,
+            actual: written,
+        });
     }
-    let path = finalize(&ctx, &part, &target, output, info)?;
-    Ok(Completed {
-        path,
-        size: written,
-        resumed_from: 0,
-        resumable: false,
-        connections: 1,
-    })
+    tokio::task::spawn_blocking(move || file.sync_all())
+        .await
+        .map_err(|e| Error::State(e.to_string()))??;
+    Ok(written)
 }
 
 async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
@@ -1255,9 +1350,9 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
     let resp = tokio::select! {
         r = auth::apply(
             ctx.auth.as_deref(),
-            ctx.client.get(ctx.url.clone()).headers(ctx.headers.clone()),
+            ctx.client.get(ctx.remote.final_url.clone()).headers(ctx.headers.clone()),
             "GET",
-            &ctx.url,
+            &ctx.remote.final_url,
         ).send() => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
@@ -1284,7 +1379,7 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
         };
         let done = match next {
             Some(Ok(chunk)) => {
-                throttle(ctx, chunk.len()).await;
+                throttle(ctx, chunk.len()).await?;
                 buf.extend_from_slice(&chunk);
                 false
             }
@@ -1304,12 +1399,12 @@ async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
             break;
         }
     }
-    if let Some(exp) = expected {
-        if written != exp {
-            return Err(Error::InvalidResponse(format!(
-                "body ended after {written} of {exp} bytes"
-            )));
-        }
+    if let Some(exp) = expected
+        && written != exp
+    {
+        return Err(Error::InvalidResponse(format!(
+            "body ended after {written} of {exp} bytes"
+        )));
     }
     ctx.host.success();
     Ok(written)

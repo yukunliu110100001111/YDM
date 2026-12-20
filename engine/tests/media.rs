@@ -56,6 +56,205 @@ async fn run(req: &MediaRequest) -> (Result<PathBuf, Error>, engine::ProgressSna
     (r, progress.snapshot())
 }
 
+// Leave fully fetched parts behind, as happens when merging fails or there is
+// no room for the final file. The next request must prove they still match.
+async fn fail_merge(req: &MediaRequest) {
+    let mut fail = req.clone();
+    fail.ffmpeg = Some(PathBuf::from("/usr/bin/false"));
+    let (result, progress) = run(&fail).await;
+    assert!(matches!(result, Err(Error::Tool(_))), "{result:?}");
+    assert!(progress.parts_done > 0);
+    assert_eq!(progress.parts_done, progress.parts_total);
+}
+
+#[tokio::test]
+async fn media_other_source_never_reuses_previous_parts() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-new-source");
+    let url = |seed| {
+        format!(
+            "{}/hls/master.m3u8?seed={seed}&segments=3&seg_size=32K&map=1",
+            srv.url()
+        )
+    };
+    let mut req = request(url(1), &dir);
+    fail_merge(&req).await;
+    req.url = url(2);
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(2, "v1", 3, SEG, true)])
+    );
+}
+
+#[tokio::test]
+async fn media_same_url_new_playlist_rechecks_cache() {
+    let src = tempdir("media-playlists");
+    let index = src.join("alias.m3u8");
+    let srv = TestServer::spawn_local_with_static(src).await.unwrap();
+    let dir = tempdir("media-stale");
+    let req = request(format!("{}/static/alias.m3u8", srv.url()), &dir);
+    let playlist = |variant| {
+        format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000\n/hls/{variant}/index.m3u8?seed=9&segments=3&seg_size=32K\n"
+        )
+    };
+    std::fs::write(&index, playlist("v0")).unwrap();
+    fail_merge(&req).await;
+    std::fs::write(&index, playlist("v1")).unwrap();
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(9, "v1", 3, SEG, false)])
+    );
+}
+
+#[tokio::test]
+async fn media_same_manifest_new_dash_quality_invalidates_all_parts() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-dash-quality");
+    let mut req = request(
+        format!(
+            "{}/dash/manifest.mpd?seed=4&segments=3&seg_size=32K",
+            srv.url()
+        ),
+        &dir,
+    );
+    req.kind = MediaKind::Dash;
+    req.video = Some("v0".to_string());
+    fail_merge(&req).await;
+    req.video = Some("v1".to_string());
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(4, "v1", 3, SEG, true)])
+    );
+}
+
+#[tokio::test]
+async fn media_same_length_damaged_part_is_refetched() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-damaged");
+    let req = request(
+        format!(
+            "{}/hls/v0/index.m3u8?seed=7&segments=3&seg_size=32K",
+            srv.url()
+        ),
+        &dir,
+    );
+    fail_merge(&req).await;
+    let damaged = std::fs::read_dir(media::work_dir(&req.output))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "part"))
+        .unwrap();
+    std::fs::write(damaged, vec![0; SEG as usize]).unwrap();
+    let (out, _) = run(&req).await;
+    assert_eq!(
+        file_sha(&out.unwrap()),
+        sha(&[tsm::expected_track(7, "v0", 3, SEG, false)])
+    );
+}
+
+#[tokio::test]
+async fn media_merge_preserves_unrelated_sibling_and_existing_output() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-no-clobber");
+    let req = request(format!("{}/hls/v0/index.m3u8?segments=2", srv.url()), &dir);
+    let sibling = dir.join("video.merging.mp4");
+    std::fs::write(&sibling, b"unrelated").unwrap();
+    let out = run(&req).await.0.unwrap();
+    assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
+    std::fs::write(&out, b"original").unwrap();
+    assert!(run(&req).await.0.is_err());
+    // Also cover a collision after the initial existence check.
+    let input = dir.join("video.ts");
+    std::fs::write(&input, b"new").unwrap();
+    let conflict = media::ffmpeg::merge(req.ffmpeg.as_deref().unwrap(), &[input], &out).await;
+    assert!(matches!(conflict,Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read(&out).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn media_preserves_unowned_work_directory() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-foreign");
+    let req = request(format!("{}/hls/v0/index.m3u8?segments=2", srv.url()), &dir);
+    let work = media::work_dir(&req.output);
+    std::fs::create_dir(&work).unwrap();
+    let unrelated = work.join("video-000000.part");
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    let _ = run(&req).await;
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
+}
+
+#[tokio::test]
+async fn media_redirect_resolves_relative_urls_against_final_location() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let url = format!("{}/redirect/0/hls/master.m3u8", srv.url());
+    let info = media::inspect(&engine(), &url, MediaKind::Hls, &[])
+        .await
+        .unwrap();
+    assert_eq!(info.video[0].id, format!("{}/hls/v1/index.m3u8", srv.url()));
+}
+
+#[tokio::test]
+async fn media_cleanup_only_discards_its_own_idle_workspace() {
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-owner");
+    let mut req = request(format!("{}/hls/v0/index.m3u8?segments=2", srv.url()), &dir);
+    let id = engine::TaskId(123);
+    req.task_id = Some(id);
+    fail_merge(&req).await;
+    let work = media::work_dir(&req.output);
+    media::cleanup_work_dir(&req.output, engine::TaskId(456)).unwrap();
+    assert!(work.is_dir());
+    req.task_id = None;
+    assert!(matches!(run(&req).await.0, Err(Error::State(_))));
+    assert!(!req.output.exists());
+    media::cleanup_work_dir(&req.output, id).unwrap();
+    assert!(!work.exists());
+}
+
+#[tokio::test]
+async fn media_very_low_rate_does_not_block_cancel_or_unlock_early() {
+    use tokio::time::{sleep, timeout};
+    let srv = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("media-low-rate");
+    let mut req = request(format!("{}/hls/v0/index.m3u8?segments=2", srv.url()), &dir);
+    let id = engine::TaskId(42);
+    req.task_id = Some(id);
+    req.rate_limit = Some(engine::RateLimiter::new(1));
+    let cancel = CancelToken::new();
+    let progress = Progress::new();
+    let download = {
+        let req = req.clone();
+        let progress = progress.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { media::download_media(&engine(), &req, progress, cancel).await })
+    };
+    timeout(Duration::from_secs(8), async {
+        while progress.snapshot().active_connections == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        media::cleanup_work_dir(&req.output, id),
+        Err(Error::TargetBusy(_))
+    ));
+    cancel.cancel();
+    let result = timeout(Duration::from_secs(2), download)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    media::cleanup_work_dir(&req.output, id).unwrap();
+    assert!(!media::work_dir(&req.output).exists());
+}
+
 #[tokio::test]
 async fn hls_best_quality_with_separate_audio() {
     let srv = TestServer::spawn_local().await.unwrap();

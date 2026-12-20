@@ -62,6 +62,59 @@ pub async fn mark(path: &Path, url: &str, page: Option<&str>) {
     }
 }
 
+// On some macOS versions Foundation records the event but omits the agent
+// for an unbundled osascript process. Only fill a missing name in a recognised
+// record. Never create a quarantine value from scratch or change its flags.
+#[cfg(any(test, target_os = "macos"))]
+fn with_agent(raw: &str) -> Option<String> {
+    let mut fields = raw.trim_end_matches('\n').split(';');
+    let (flags, time, agent, event) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    if fields.next().is_some()
+        || !agent.is_empty()
+        || flags.len() != 4
+        || !flags.bytes().all(|b| b.is_ascii_hexdigit())
+        || time.is_empty()
+        || !time.bytes().all(|b| b.is_ascii_hexdigit())
+        || event.is_empty()
+        || !event.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    Some(format!("{flags};{time};YDM;{event}"))
+}
+
+#[cfg(target_os = "macos")]
+async fn fill_missing_agent(path: &Path) -> Result<()> {
+    use tokio::process::Command;
+    const ATTR: &str = "com.apple.quarantine";
+    let read = Command::new("/usr/bin/xattr")
+        .args(["-p", ATTR])
+        .arg(path)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !read.status.success() {
+        return Err(Error::Tool("could not read quarantine attribute".into()));
+    }
+    if let Some(value) = with_agent(&String::from_utf8_lossy(&read.stdout)) {
+        let written = Command::new("/usr/bin/xattr")
+            .args(["-w", ATTR, &value])
+            .arg(path)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if !written.status.success() {
+            return Err(Error::Tool("could not record quarantine agent".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Like [`mark`], returning the error.
 #[cfg(target_os = "macos")]
 pub async fn try_mark(path: &Path, url: &str, page: Option<&str>) -> Result<()> {
@@ -82,7 +135,9 @@ pub async fn try_mark(path: &Path, url: &str, page: Option<&str>) -> Result<()> 
         .map_err(|_| Error::Tool("osascript did not finish".into()))?
         .map_err(|e| Error::Tool(format!("osascript: {e}")))?;
     if out.status.success() {
-        Ok(())
+        tokio::time::timeout(Duration::from_secs(5), fill_missing_agent(&path))
+            .await
+            .map_err(|_| Error::Tool("quarantine readback timed out".into()))?
     } else {
         Err(Error::Tool(format!(
             "osascript: {}",
@@ -100,6 +155,22 @@ pub async fn try_mark(_path: &Path, _url: &str, _page: Option<&str>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_quarantine_agent_is_filled() {
+        assert_eq!(
+            with_agent("0281;6b27b578;;ABCD-1234\n").as_deref(),
+            Some("0281;6b27b578;YDM;ABCD-1234")
+        );
+        for other in [
+            "0081;ff;Safari;1234",
+            "0281;ff;;abcd;new-field",
+            "unknown",
+            "bad!;ff;;abcd",
+        ] {
+            assert_eq!(with_agent(other), None);
+        }
+    }
 
     #[test]
     fn urls_lose_credentials_and_odd_schemes() {

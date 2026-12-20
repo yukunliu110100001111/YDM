@@ -325,10 +325,10 @@ impl Authorizer {
     /// Use Basic without waiting for a challenge (used for retries and by
     /// callers that know the server wants Basic).
     pub fn assume_basic(&self) {
-        if let Ok(mut g) = self.scheme.lock() {
-            if g.is_none() {
-                *g = Some(Scheme::Basic);
-            }
+        if let Ok(mut g) = self.scheme.lock()
+            && g.is_none()
+        {
+            *g = Some(Scheme::Basic);
         }
     }
 

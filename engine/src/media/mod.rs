@@ -5,6 +5,8 @@
 //! [`download_media`] one choice. Parts go to `<output>.ydm-media/`; finished
 //! parts survive pauses and crashes, so a rerun resumes.
 
+mod cache;
+pub use cache::cleanup_work_dir;
 pub mod crypt;
 pub mod dash;
 pub mod fetch;
@@ -17,9 +19,10 @@ use std::sync::Arc;
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::cancel::CancelToken;
-use crate::download::{Engine, header_map, parse_url};
+use crate::download::{Engine, header_map, parse_url, scoped_headers};
 use crate::error::{Error, Result};
 use crate::limit::RateLimiter;
 use crate::progress::Progress;
@@ -111,6 +114,8 @@ pub struct MediaRequest {
     pub audio: Option<String>,
     /// Final file (normally `.mp4`).
     pub output: PathBuf,
+    /// Only this task may reuse or discard its workspace. None for the CLI.
+    pub task_id: Option<crate::TaskId>,
     pub headers: Vec<(String, String)>,
     pub connections: usize,
     pub retry: RetryPolicy,
@@ -129,6 +134,7 @@ impl MediaRequest {
             video: None,
             audio: None,
             output: output.into(),
+            task_id: None,
             headers: Vec::new(),
             connections: 8,
             retry: RetryPolicy::default(),
@@ -143,6 +149,9 @@ impl MediaRequest {
 #[derive(Debug, Clone)]
 struct Track {
     name: &'static str,
+    /// Effective playlist URL, response validators, playlist content and
+    /// (for DASH) the selected representation.
+    version: String,
     init: Option<Part>,
     parts: Vec<Part>,
     ext: String,
@@ -157,11 +166,16 @@ pub fn work_dir(output: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-async fn fetch_text(engine: &Engine, url: &Url, headers: &[(String, String)]) -> Result<String> {
-    let resp = engine
+async fn fetch_text(
+    engine: &Engine,
+    origin: &Url,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<(String, Url, String)> {
+    let mut resp = engine
         .client()
         .get(url.clone())
-        .headers(header_map(headers)?)
+        .headers(scoped_headers(&header_map(headers)?, origin, url))
         .send()
         .await?;
     let status = resp.status();
@@ -172,21 +186,41 @@ async fn fetch_text(engine: &Engine, url: &Url, headers: &[(String, String)]) ->
         });
     }
     // Playlists are small; cap anyway so a wrong URL can't eat memory.
-    let len = resp.content_length().unwrap_or(0);
-    if len > 32 * 1024 * 1024 {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    if resp.content_length().is_some_and(|n| n > LIMIT as u64) {
         return Err(Error::Media("playlist is too large".into()));
     }
     let final_url = resp.url().clone();
-    let text = resp.text().await?;
-    if final_url != *url {
-        tracing::debug!(%url, %final_url, "playlist redirected");
+    let mut hash = Sha256::new();
+    hash.update(final_url.as_str());
+    for name in [reqwest::header::ETAG, reqwest::header::LAST_MODIFIED] {
+        hash.update([0]);
+        if let Some(value) = resp.headers().get(name) {
+            hash.update(value.as_bytes());
+        }
     }
-    Ok(text)
+    hash.update([0]);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(Error::Media("playlist is too large".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    hash.update(&bytes);
+    let text =
+        String::from_utf8(bytes).map_err(|_| Error::Media("playlist is not UTF-8".into()))?;
+    Ok((text, final_url, crate::auth::hex(&hash.finalize())))
 }
 
-async fn fetch_hls(engine: &Engine, url: &Url, headers: &[(String, String)]) -> Result<Playlist> {
-    let text = fetch_text(engine, url, headers).await?;
-    hls::parse(&text, url)
+async fn fetch_hls(
+    engine: &Engine,
+    origin: &Url,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<(Playlist, String)> {
+    let (text, base, version) = fetch_text(engine, origin, url, headers).await?;
+    Ok((hls::parse(&text, &base)?, version))
 }
 
 /// List the qualities and tracks of a playlist (or, for
@@ -228,7 +262,7 @@ async fn inspect_hls(
     url: &Url,
     headers: &[(String, String)],
 ) -> Result<MediaInfo> {
-    match fetch_hls(engine, url, headers).await? {
+    match fetch_hls(engine, url, url, headers).await?.0 {
         Playlist::Media(p) => {
             check_hls_drm(&p)?;
             Ok(MediaInfo {
@@ -297,9 +331,9 @@ async fn fetch_dash(
     engine: &Engine,
     url: &Url,
     headers: &[(String, String)],
-) -> Result<dash::Manifest> {
-    let text = fetch_text(engine, url, headers).await?;
-    dash::parse(&text, url)
+) -> Result<(dash::Manifest, String)> {
+    let (text, base, version) = fetch_text(engine, url, url, headers).await?;
+    Ok((dash::parse(&text, &base)?, version))
 }
 
 fn dash_option(r: &dash::Representation) -> StreamOption {
@@ -319,7 +353,7 @@ async fn inspect_dash(
     url: &Url,
     headers: &[(String, String)],
 ) -> Result<MediaInfo> {
-    let m = fetch_dash(engine, url, headers).await?;
+    let (m, _) = fetch_dash(engine, url, headers).await?;
     let pick = |k: dash::ContentKind| {
         let mut v: Vec<StreamOption> = m
             .representations
@@ -344,9 +378,10 @@ async fn inspect_dash(
     })
 }
 
-fn dash_track(name: &'static str, r: &dash::Representation) -> Track {
+fn dash_track(name: &'static str, r: &dash::Representation, version: &str) -> Track {
     Track {
         name,
+        version: format!("{version}:{}", r.id),
         init: r.init.clone(),
         parts: r.parts.clone(),
         ext: r.ext().to_string(),
@@ -356,7 +391,7 @@ fn dash_track(name: &'static str, r: &dash::Representation) -> Track {
 
 async fn dash_tracks(engine: &Engine, req: &MediaRequest) -> Result<Vec<Track>> {
     let url = parse_url(&req.url)?;
-    let m = fetch_dash(engine, &url, &req.headers).await?;
+    let (m, version) = fetch_dash(engine, &url, &req.headers).await?;
     let best = |k: dash::ContentKind| {
         m.representations
             .iter()
@@ -388,12 +423,12 @@ async fn dash_tracks(engine: &Engine, req: &MediaRequest) -> Result<Vec<Track>> 
     };
     let mut tracks = vec![Track {
         estimate: estimate(video),
-        ..dash_track("video", video)
+        ..dash_track("video", video, &version)
     }];
     if let Some(a) = audio {
         tracks.push(Track {
             estimate: estimate(a),
-            ..dash_track("audio", a)
+            ..dash_track("audio", a, &version)
         });
     }
     Ok(tracks)
@@ -408,7 +443,12 @@ fn check_hls_drm(p: &MediaPlaylist) -> Result<()> {
     Ok(())
 }
 
-fn hls_track(name: &'static str, p: &MediaPlaylist, bandwidth: u64) -> Result<Track> {
+fn hls_track(
+    name: &'static str,
+    p: &MediaPlaylist,
+    bandwidth: u64,
+    version: String,
+) -> Result<Track> {
     if !p.end_list {
         return Err(Error::Media(
             "live streams are not supported (the playlist has no end)".into(),
@@ -460,6 +500,7 @@ fn hls_track(name: &'static str, p: &MediaPlaylist, bandwidth: u64) -> Result<Tr
     };
     Ok(Track {
         name,
+        version,
         init: map.map(|m| Part {
             url: m.uri,
             range: m.byte_range,
@@ -473,8 +514,9 @@ fn hls_track(name: &'static str, p: &MediaPlaylist, bandwidth: u64) -> Result<Tr
 
 async fn hls_tracks(engine: &Engine, req: &MediaRequest) -> Result<Vec<Track>> {
     let url = parse_url(&req.url)?;
-    let (media_url, bandwidth, audio_url) = match fetch_hls(engine, &url, &req.headers).await? {
-        Playlist::Media(p) => return Ok(vec![hls_track("video", &p, 0)?]),
+    let (playlist, version) = fetch_hls(engine, &url, &url, &req.headers).await?;
+    let (media_url, bandwidth, audio_url) = match playlist {
+        Playlist::Media(p) => return Ok(vec![hls_track("video", &p, 0, version)?]),
         Playlist::Master(m) => {
             for k in &m.session_keys {
                 k.check_drm()?;
@@ -518,17 +560,31 @@ async fn hls_tracks(engine: &Engine, req: &MediaRequest) -> Result<Vec<Track>> {
             )
         }
     };
-    let Playlist::Media(vp) = fetch_hls(engine, &media_url, &req.headers).await? else {
+    let (Playlist::Media(vp), video_version) =
+        fetch_hls(engine, &url, &media_url, &req.headers).await?
+    else {
         return Err(Error::Media("variant is not a media playlist".into()));
     };
-    let mut tracks = vec![hls_track("video", &vp, bandwidth)?];
+    let mut tracks = vec![hls_track(
+        "video",
+        &vp,
+        bandwidth,
+        format!("{version}:{video_version}"),
+    )?];
     if let Some(a) = audio_url {
-        let Playlist::Media(ap) = fetch_hls(engine, &a, &req.headers).await? else {
+        let (Playlist::Media(ap), audio_version) =
+            fetch_hls(engine, &url, &a, &req.headers).await?
+        else {
             return Err(Error::Media(
                 "audio rendition is not a media playlist".into(),
             ));
         };
-        tracks.push(hls_track("audio", &ap, 0)?);
+        tracks.push(hls_track(
+            "audio",
+            &ap,
+            0,
+            format!("{version}:{audio_version}"),
+        )?);
     }
     Ok(tracks)
 }
@@ -543,6 +599,12 @@ pub async fn download_media(
     // Fail before downloading anything if we can't produce the file.
     let ffmpeg = ffmpeg::find_ffmpeg(req.ffmpeg.as_deref())
         .ok_or_else(|| Error::Tool(ffmpeg::INSTALL_HINT.into()))?;
+    if req.output.try_exists()? {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", req.output.display()),
+        )));
+    }
     let tracks = match req.kind {
         MediaKind::Hls => hls_tracks(engine, req).await?,
         MediaKind::Dash => dash_tracks(engine, req).await?,
@@ -556,16 +618,15 @@ pub async fn download_media(
     let estimate: Option<u64> = tracks.iter().map(|t| t.estimate).sum();
     progress.set_total(estimate);
 
-    let dir = work_dir(&req.output);
-    let inputs = fetch_tracks(engine, req, &req.headers, &tracks, &dir, &progress, &cancel).await?;
-    finish_merge(&ffmpeg, &inputs, req, &progress, &dir).await
+    let workspace = cache::Workspace::open(req)?;
+    let inputs = fetch_tracks(engine, req, &tracks, &workspace.dir, &progress, &cancel).await?;
+    finish_merge(&ffmpeg, &inputs, req, &progress, &workspace).await
 }
 
 /// Fetch tracks' parts into `dir` and join each into one file.
 async fn fetch_tracks(
     engine: &Engine,
     req: &MediaRequest,
-    headers: &[(String, String)],
     tracks: &[Track],
     dir: &Path,
     progress: &Arc<Progress>,
@@ -573,7 +634,8 @@ async fn fetch_tracks(
 ) -> Result<Vec<PathBuf>> {
     let ctx = FetchCtx {
         engine,
-        headers: header_map(headers)?,
+        headers: header_map(&req.headers)?,
+        origin: parse_url(&req.url)?,
         connections: req.connections,
         retry: req.retry.clone(),
         cancel: cancel.clone(),
@@ -582,12 +644,16 @@ async fn fetch_tracks(
     };
     let mut inputs = Vec::new();
     for t in tracks {
+        // A changed playlist also invalidates its init section, byte ranges
+        // and segment key references, even if the request URL stayed fixed.
+        let version = cache::identity(req, &t.version)?;
+        let prefix = format!("{}-{version}-", t.name);
         let mut files = Vec::new();
         if let Some(init) = &t.init {
-            let prefix = format!("{}-init-", t.name);
+            let prefix = format!("{prefix}init-");
             files.extend(fetch::fetch_parts(&ctx, std::slice::from_ref(init), dir, &prefix).await?);
         }
-        files.extend(fetch::fetch_parts(&ctx, &t.parts, dir, &format!("{}-", t.name)).await?);
+        files.extend(fetch::fetch_parts(&ctx, &t.parts, dir, &prefix).await?);
         let joined = dir.join(format!("{}.{}", t.name, t.ext));
         fetch::concat(&files, &joined)?;
         inputs.push(joined);
@@ -603,12 +669,13 @@ async fn finish_merge(
     inputs: &[PathBuf],
     req: &MediaRequest,
     progress: &Arc<Progress>,
-    dir: &Path,
+    workspace: &cache::Workspace,
 ) -> Result<PathBuf> {
     ffmpeg::merge(ffmpeg, inputs, &req.output).await?;
     let size = std::fs::metadata(&req.output)?.len();
     progress.set_total(Some(size));
     progress.set_stream_bytes(size);
+    let dir = &workspace.dir;
     if let Err(e) = std::fs::remove_dir_all(dir) {
         tracing::warn!(error = %e, dir = %dir.display(), "could not remove media work dir");
     }
@@ -628,8 +695,9 @@ async fn download_ytdlp(
     let bin = ytdlp::find_ytdlp(req.ytdlp.as_deref()).ok_or_else(ytdlp_missing)?;
     let info = ytdlp::extract(&bin, &req.url, &req.headers).await?;
     let (video, audio) = info.choose(req.video.as_deref(), req.audio.as_deref())?;
-    let dir = work_dir(&req.output);
-    std::fs::create_dir_all(&dir)?;
+    let workspace = cache::Workspace::open(req)?;
+    let dir = &workspace.dir;
+    let origin = parse_url(&req.url)?;
     let chosen: Vec<(&str, &ytdlp::YtFormat)> = std::iter::once(("video", video))
         .chain(audio.map(|a| ("audio", a)))
         .collect();
@@ -637,19 +705,31 @@ async fn download_ytdlp(
     for (i, (name, f)) in chosen.iter().enumerate() {
         progress.set_parts(i as u64, chosen.len() as u64);
         // The page's headers, overridden by what yt-dlp says the format needs.
+        let scoped = scoped_headers(&header_map(&req.headers)?, &origin, &parse_url(&f.url)?);
         let mut headers: Vec<(String, String)> = req
             .headers
             .iter()
-            .filter(|(k, _)| !f.http_headers.keys().any(|h| h.eq_ignore_ascii_case(k)))
+            .filter(|(k, _)| {
+                scoped.contains_key(k.trim())
+                    && !f.http_headers.keys().any(|h| h.eq_ignore_ascii_case(k))
+            })
             .cloned()
             .collect();
         headers.extend(f.headers());
         match f.transfer() {
             Transfer::Direct => {
-                let ext = f.ext.clone().unwrap_or_else(|| "mp4".into());
-                let file = dir.join(format!("{name}.{ext}"));
-                let done = dir.join(format!("{name}.done"));
-                if !done.exists() {
+                let ext = f
+                    .ext
+                    .as_deref()
+                    .filter(|e| {
+                        !e.is_empty()
+                            && e.len() <= 12
+                            && e.bytes().all(|c| c.is_ascii_alphanumeric())
+                    })
+                    .unwrap_or("mp4");
+                let version = cache::identity(req, (&f.format_id, &f.url, ext, &headers))?;
+                let file = dir.join(format!("{name}-{version}.{ext}"));
+                if cache::verified(&file).await?.is_none() {
                     let mut dr = crate::DownloadRequest::new(
                         f.url.clone(),
                         crate::Output::File(file.clone()),
@@ -661,7 +741,8 @@ async fn download_ytdlp(
                     engine
                         .download(dr, progress.clone(), cancel.clone())
                         .await?;
-                    std::fs::write(&done, b"")?;
+                    let digest = cache::digest(&file).await?;
+                    cache::record(&file, &digest)?;
                 }
                 inputs.push(file);
             }
@@ -671,14 +752,11 @@ async fn download_ytdlp(
                 sub.kind = MediaKind::Hls;
                 sub.video = None;
                 sub.audio = None;
-                sub.headers = headers.clone();
+                sub.headers = headers;
                 let tracks = hls_tracks(engine, &sub).await?;
                 let sub_dir = dir.join(format!("{name}-hls"));
                 inputs.extend(
-                    fetch_tracks(
-                        engine, &sub, &headers, &tracks, &sub_dir, &progress, &cancel,
-                    )
-                    .await?,
+                    fetch_tracks(engine, &sub, &tracks, &sub_dir, &progress, &cancel).await?,
                 );
             }
             Transfer::Dash => {
@@ -693,7 +771,7 @@ async fn download_ytdlp(
         }
     }
     progress.set_parts(chosen.len() as u64, chosen.len() as u64);
-    finish_merge(ffmpeg, &inputs, req, &progress, &dir).await
+    finish_merge(ffmpeg, &inputs, req, &progress, &workspace).await
 }
 
 #[cfg(test)]

@@ -138,8 +138,13 @@ pub async fn probe(
         .header(header::RANGE, "bytes=0-0")
         .send()
         .await?;
-    check_status(&resp)?;
     let h = resp.headers();
+    // With no usable HEAD, even 0-0 is unsatisfiable for an empty resource.
+    let empty = resp.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        && header_str(h, header::CONTENT_RANGE).as_deref() == Some("bytes */0");
+    if !empty {
+        check_status(&resp)?;
+    }
     let final_url = resp.url().clone();
     let mut got = RemoteInfo {
         final_url: final_url.clone(),
@@ -150,7 +155,9 @@ pub async fn probe(
         filename: name_for(h, &final_url),
         content_type: header_str(h, header::CONTENT_TYPE),
     };
-    if resp.status() == StatusCode::PARTIAL_CONTENT {
+    if empty {
+        got.size = Some(0);
+    } else if resp.status() == StatusCode::PARTIAL_CONTENT {
         let cr = header_str(h, header::CONTENT_RANGE)
             .and_then(|v| parse_content_range(&v))
             .ok_or_else(|| Error::InvalidResponse("206 without valid Content-Range".into()))?;

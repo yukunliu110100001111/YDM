@@ -21,9 +21,8 @@ use crate::{
     CancelToken, Error, Result,
     auth::{Credentials, strip_credentials},
     download::{
-        ActiveGuard, Completed, Ctx, DownloadRequest, Engine, FLUSH_INTERVAL, MAX_CONNECTIONS,
-        OnStarted, Started, WRITE_BUF, resolve_target, segmented, single_stream, throttle,
-        write_at,
+        ActiveGuard, Completed, Ctx, DownloadRequest, Engine, FLUSH_INTERVAL, OnStarted, WRITE_BUF,
+        throttle, transfer, write_at,
     },
     filename::{self, sanitize},
     probe::RemoteInfo,
@@ -84,15 +83,15 @@ fn decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
                 .ok()
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -220,10 +219,6 @@ pub(crate) async fn download(
     let t = Arc::new(FtpTarget::from_url(&url, req.auth.clone())?);
     let info = probe_with_retry(&url, &t, req, &cancel).await?;
     tracing::info!(url = %info.final_url, size = ?info.size, name = %info.filename, "probed FTP");
-    progress.set_total(info.size);
-    // Held until the download ends: no other download may use the file.
-    let (target, saved, _claim) = resolve_target(req, &info, store.as_ref(), &engine.targets)?;
-
     let host = engine.hosts.slot(&t.host);
     let mut limiters = vec![engine.global.clone()];
     if let Some(l) = &req.rate_limit {
@@ -231,7 +226,7 @@ pub(crate) async fn download(
     }
     let ctx = Ctx {
         client: engine.client(),
-        url: info.final_url.clone(),
+        remote: info,
         headers: Default::default(),
         auth: None,
         ftp: Some(t),
@@ -247,41 +242,7 @@ pub(crate) async fn download(
         target_check: req.target_check.clone(),
     };
 
-    match info.size {
-        Some(0) => {
-            if let Some(cb) = on_started {
-                cb(&Started {
-                    info: info.clone(),
-                    target: target.clone(),
-                    resumed_from: 0,
-                });
-            }
-            File::create(&target)?;
-            ctx.store.clear(&target)?;
-            Ok(Completed {
-                path: target,
-                size: 0,
-                resumed_from: 0,
-                resumable: true,
-                connections: 0,
-            })
-        }
-        Some(size) => {
-            let connections = req.connections.clamp(1, MAX_CONNECTIONS);
-            segmented(
-                ctx,
-                req,
-                &info,
-                size,
-                connections,
-                target,
-                saved,
-                on_started,
-            )
-            .await
-        }
-        None => single_stream(ctx, &info, target, &req.output, on_started).await,
-    }
+    transfer(ctx, req, on_started).await
 }
 
 /// Read from an FTP data stream with a timeout and cancellation.
@@ -368,7 +329,7 @@ pub(crate) async fn fetch_range(
                 retryable: true,
             });
         }
-        throttle(ctx, n).await;
+        throttle(ctx, n).await?;
         buf.extend_from_slice(&chunk[..n]);
         let reached_end = write_pos + buf.len() as u64 >= seg.end();
         if buf.len() >= WRITE_BUF || reached_end || last_flush.elapsed() >= FLUSH_INTERVAL {
@@ -408,7 +369,7 @@ pub(crate) async fn stream_once(ctx: &Ctx, t: &FtpTarget, file: &Arc<File>) -> R
         if n == 0 {
             break;
         }
-        throttle(ctx, n).await;
+        throttle(ctx, n).await?;
         write_at(file, chunk[..n].to_vec(), written).await?;
         written += n as u64;
         ctx.progress.set_stream_bytes(written);

@@ -265,24 +265,24 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
             m.session_keys.push(parse_key(&attributes(rest), base)?);
-        } else if !line.starts_with('#') {
-            if let Some(a) = pending.take() {
-                let resolution = attr(&a, "RESOLUTION").and_then(|r| {
-                    let (w, h) = r.split_once(['x', 'X'])?;
-                    Some((w.parse().ok()?, h.parse().ok()?))
-                });
-                m.variants.push(Variant {
-                    uri: resolve(base, line)?,
-                    bandwidth: attr(&a, "BANDWIDTH")
-                        .and_then(|b| b.parse().ok())
-                        .unwrap_or(0),
-                    average_bandwidth: attr(&a, "AVERAGE-BANDWIDTH").and_then(|b| b.parse().ok()),
-                    resolution,
-                    codecs: attr(&a, "CODECS").map(str::to_string),
-                    frame_rate: attr(&a, "FRAME-RATE").and_then(|f| f.parse().ok()),
-                    audio: attr(&a, "AUDIO").map(str::to_string),
-                });
-            }
+        } else if !line.starts_with('#')
+            && let Some(a) = pending.take()
+        {
+            let resolution = attr(&a, "RESOLUTION").and_then(|r| {
+                let (w, h) = r.split_once(['x', 'X'])?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            });
+            m.variants.push(Variant {
+                uri: resolve(base, line)?,
+                bandwidth: attr(&a, "BANDWIDTH")
+                    .and_then(|b| b.parse().ok())
+                    .unwrap_or(0),
+                average_bandwidth: attr(&a, "AVERAGE-BANDWIDTH").and_then(|b| b.parse().ok()),
+                resolution,
+                codecs: attr(&a, "CODECS").map(str::to_string),
+                frame_rate: attr(&a, "FRAME-RATE").and_then(|f| f.parse().ok()),
+                audio: attr(&a, "AUDIO").map(str::to_string),
+            });
         }
     }
     if m.variants.is_empty() {

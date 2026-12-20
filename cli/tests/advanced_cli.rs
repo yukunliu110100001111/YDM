@@ -222,3 +222,131 @@ async fn task_names_never_replace_files_unless_asked_and_restart() {
     assert_eq!(list.matches("completed").count(), 3, "{list}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_list_is_read_only_and_only_one_runner_may_recover() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = tmp("single-owner");
+    let db = dir.join("test.db");
+    let url = format!("{}/file?size=512K&seed=105&rate=256K", server.url());
+    let args = ["task", "--db", s(&db)];
+    let run = |cmd: &str| ydm(&[args[0], args[1], args[2], cmd]);
+    assert!(
+        ydm(&[
+            "task",
+            "--db",
+            s(&db),
+            "add",
+            &url,
+            "-d",
+            s(&dir),
+            "-n",
+            "1",
+            "-o",
+            "live.bin"
+        ])
+        .status
+        .success()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ydm"))
+        .args(args)
+        .arg("run")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !dir.join("live.bin.part").exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let list = run("list");
+    let second = run("run");
+    let status = child.wait().unwrap();
+    assert!(String::from_utf8_lossy(&list.stdout).contains("downloading"));
+    assert!(!second.status.success());
+    assert!(status.success());
+    assert_eq!(
+        hex_sha(&std::fs::read(dir.join("live.bin")).unwrap()),
+        hex_sha(&content::bytes(105, 0, 512 << 10))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_failed_run_has_nonzero_exit_and_preserves_old_file() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = tmp("bad-checksum");
+    let db = dir.join("test.db");
+    let url = format!("{}/file?size=32K&seed=109", server.url());
+    let path = dir.join("known-good");
+    std::fs::write(&path, b"preserve").unwrap();
+    assert!(
+        ydm(&[
+            "task",
+            "--db",
+            s(&db),
+            "add",
+            &url,
+            "-d",
+            s(&dir),
+            "-o",
+            "known-good",
+            "--overwrite",
+            "--checksum",
+            &"0".repeat(64)
+        ])
+        .status
+        .success()
+    );
+    let run = ydm(&["task", "--db", s(&db), "run"]);
+    assert!(!run.status.success());
+    assert_eq!(std::fs::read(path).unwrap(), b"preserve");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reliability_task_add_does_not_silently_discard_proxy() {
+    let dir = tmp("invalid-proxy");
+    let db = dir.join("test.db");
+    let out = ydm(&[
+        "task",
+        "--db",
+        s(&db),
+        "add",
+        "http://127.0.0.1:9/file",
+        "-d",
+        s(&dir),
+        "--proxy",
+        "invalidscheme://127.0.0.1",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&ydm(&["task", "--db", s(&db), "list"]).stdout)
+            .contains("no tasks")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reliability_proxy_applies_to_task_run() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = tmp("task-proxy");
+    let db = dir.join("test.db");
+    let url = "http://cli.test/file?size=64K&seed=18&name=proxied.bin";
+    assert!(
+        ydm(&["task", "--db", s(&db), "add", url, "-d", s(&dir)])
+            .status
+            .success()
+    );
+    let run = ydm(&["task", "--db", s(&db), "run", "--proxy", &server.url()]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        hex_sha(&std::fs::read(dir.join("proxied.bin")).unwrap()),
+        hex_sha(&content::bytes(18, 0, 64 << 10))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -197,10 +197,10 @@ async fn session(sock: TcpStream, opts: &FtpOptions, stats: &Stats) -> std::io::
                     continue;
                 };
                 stats.retr.fetch_add(1, Ordering::AcqRel);
-                if offset > 0 {
-                    if let Ok(mut v) = stats.rest_offsets.lock() {
-                        v.push(offset);
-                    }
+                if offset > 0
+                    && let Ok(mut v) = stats.rest_offsets.lock()
+                {
+                    v.push(offset);
                 }
                 w.write_all(b"150 opening data connection\r\n").await?;
                 let data = tokio::time::timeout(Duration::from_secs(10), l.accept()).await;

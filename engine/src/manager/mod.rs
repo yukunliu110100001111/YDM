@@ -243,7 +243,6 @@ impl Default for ManagerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopReason {
     Pause,
-    Remove { delete_file: bool },
     Shutdown,
 }
 
@@ -252,11 +251,13 @@ struct Running {
     cancel: CancelToken,
     progress: Arc<Progress>,
     rate: Arc<RateLimiter>,
-    stop: Arc<Mutex<Option<StopReason>>>,
-    handle: Option<JoinHandle<()>>,
+    stop: Option<StopReason>,
+    stopped: CancelToken,
 }
 
 struct Inner {
+    _manager_lock: Option<std::fs::File>,
+    scheduler: Mutex<Option<JoinHandle<()>>>,
     db: Arc<Db>,
     engine: Engine,
     cfg: ManagerConfig,
@@ -282,7 +283,7 @@ impl crate::TargetCheck for OtherTasks {
     fn is_taken(&self, path: &Path) -> bool {
         self.db.target_in_use(path, self.id).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not check other tasks' files");
-            false
+            true
         })
     }
 }
@@ -305,12 +306,15 @@ impl Manager {
     }
 
     pub fn with_db(db: Arc<Db>, engine: Engine, cfg: ManagerConfig) -> Result<Self> {
+        let manager_lock = db.claim_manager()?;
         let recovered = db.recover()?;
         if recovered > 0 {
             tracing::info!(recovered, "re-queued tasks interrupted by a crash");
         }
         let (events, _) = broadcast::channel(1024);
         let inner = Arc::new(Inner {
+            _manager_lock: manager_lock,
+            scheduler: Mutex::new(None),
             db,
             engine,
             cfg,
@@ -327,7 +331,11 @@ impl Manager {
         let m = Self { inner };
         if autostart {
             let sched = m.clone();
-            tokio::spawn(async move { sched.scheduler().await });
+            let handle = tokio::spawn(async move { sched.scheduler().await });
+            *m.inner
+                .scheduler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         }
         Ok(m)
     }
@@ -413,21 +421,20 @@ impl Manager {
             checksum: t.checksum.as_ref(),
             overwrite: t.overwrite,
         })?;
-        if let (Some(store), Some(c)) = (&secrets, &t.auth) {
-            if auth.is_some() {
-                if let Err(e) = store.set(&secret_key(id), &c.password) {
-                    // Keep the download usable: fall back to the database.
-                    tracing::warn!(task = %id, error = %e, "keychain unavailable, storing password locally");
-                    self.inner.db.set_auth(
-                        id,
-                        &crate::auth::StoredAuth {
-                            user: c.user.clone(),
-                            password: c.password.clone(),
-                            keychain: false,
-                        },
-                    )?;
-                }
-            }
+        if let (Some(store), Some(c)) = (&secrets, &t.auth)
+            && auth.is_some()
+            && let Err(e) = store.set(&secret_key(id), &c.password)
+        {
+            // Keep the download usable: fall back to the database.
+            tracing::warn!(task = %id, error = %e, "keychain unavailable, storing password locally");
+            self.inner.db.set_auth(
+                id,
+                &crate::auth::StoredAuth {
+                    user: c.user.clone(),
+                    password: c.password.clone(),
+                    keychain: false,
+                },
+            )?;
         }
         self.emit(Event::Added { id });
         self.inner.wake.notify_one();
@@ -470,7 +477,9 @@ impl Manager {
     /// Pause everything that is queued or running.
     pub async fn pause_all(&self) -> Result<()> {
         for t in self.tasks()? {
-            if matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading) {
+            if matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
+                || self.inner.db.retry_pending(t.id)?
+            {
                 self.pause(t.id).await?;
             }
         }
@@ -504,7 +513,9 @@ impl Manager {
     pub async fn stop_queue(&self, queue: QueueId) -> Result<usize> {
         let mut n = 0;
         for t in self.tasks()? {
-            if t.queue == queue && matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
+            if t.queue == queue
+                && (matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
+                    || self.inner.db.retry_pending(t.id)?)
             {
                 self.pause(t.id).await?;
                 n += 1;
@@ -558,21 +569,22 @@ impl Manager {
 
     /// Pause a task. A running task saves its progress first.
     pub async fn pause(&self, id: TaskId) -> Result<()> {
-        if self.stop_running(id, StopReason::Pause).await {
-            return Ok(());
-        }
-        match self.task(id)?.map(|t| t.status) {
-            Some(TaskStatus::Queued | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
-                self.inner.db.set_retry(id, None, 0)?;
-                self.set_status(id, TaskStatus::Paused, None)
+        self.with_stopped(id, StopReason::Pause, || {
+            match self.task(id)?.map(|t| t.status) {
+                Some(TaskStatus::Queued | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
+                    self.inner.db.set_retry(id, None, 0)?;
+                    self.set_status(id, TaskStatus::Paused, None)
+                }
+                Some(_) => Ok(()),
+                None => Err(Error::State(format!("no such task {id}"))),
             }
-            Some(_) => Ok(()),
-            None => Err(Error::State(format!("no such task {id}"))),
-        }
+        })
+        .await
     }
 
     /// Put a paused/failed task back into its queue.
     pub fn resume(&self, id: TaskId) -> Result<()> {
+        let _running = self.running();
         match self.task(id)?.map(|t| t.status) {
             Some(TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
                 self.inner.db.set_retry(id, None, 0)?;
@@ -600,39 +612,53 @@ impl Manager {
         Ok(ids.len())
     }
 
-    /// Remove a task. Partial data is always deleted; the finished file only
-    /// if `delete_file`.
+    /// Remove a task and its known partial data. Delete a completed file
+    /// only when explicitly requested and its identity can be verified.
     pub async fn remove(&self, id: TaskId, delete_file: bool) -> Result<()> {
-        if self
-            .stop_running(id, StopReason::Remove { delete_file })
+        self.with_stopped(id, StopReason::Pause, || self.remove_now(id, delete_file))
             .await
-        {
+    }
+
+    /// A history row is never evidence of ownership of a partial file.
+    fn discard_partial(&self, task: &TaskInfo) -> Result<()> {
+        let Some(target) = &task.target else {
+            return Ok(());
+        };
+        if task.status == TaskStatus::Completed || self.inner.db.target_in_use(target, task.id)? {
             return Ok(());
         }
-        self.remove_now(id, delete_file)
+        if task.media.is_some() {
+            crate::media::cleanup_work_dir(target, task.id)?;
+        } else if !self.inner.db.segments(task.id)?.is_empty() {
+            let part = part_path(target);
+            if self.inner.db.same_file(task.id, &part, false)? == Some(true) {
+                crate::download::discard_part(&part)?;
+            }
+        }
+        Ok(())
     }
 
     fn remove_now(&self, id: TaskId, delete_file: bool) -> Result<()> {
         if let Some(t) = self.task(id)? {
-            if let Some(target) = &t.target {
-                crate::download::remove_if_exists(&part_path(target))?;
-                if t.media.is_some() {
-                    let dir = crate::media::work_dir(target);
-                    if dir.exists() {
-                        std::fs::remove_dir_all(&dir)?;
-                    }
+            self.discard_partial(&t)?;
+            if delete_file
+                && t.status == TaskStatus::Completed
+                && let Some(target) = &t.target
+                && target.try_exists()?
+            {
+                if self.inner.db.target_in_use(target, id)?
+                    || self.inner.db.same_file(id, target, true)? != Some(true)
+                {
+                    return Err(Error::State("cannot verify file ownership; remove the history entry without deleting the file".into()));
                 }
-                if delete_file && t.status == TaskStatus::Completed {
-                    crate::download::remove_if_exists(target)?;
-                }
+                crate::download::remove_if_exists(target)?;
             }
         }
-        if let (Ok(Some(a)), Some(store)) = (self.inner.db.task_auth(id), self.secret_store()) {
-            if a.keychain {
-                if let Err(e) = store.delete(&secret_key(id)) {
-                    tracing::warn!(task = %id, error = %e, "failed to delete keychain item");
-                }
-            }
+        if let (Ok(Some(a)), Some(store)) = (self.inner.db.task_auth(id), self.secret_store())
+            && a.keychain
+            && let Err(e) = store.delete(&secret_key(id))
+        {
+            tracing::warn!(task = %id, error = %e, "failed to delete keychain item");
         }
         self.inner.db.delete_task(id)?;
         self.emit(Event::Removed { id });
@@ -644,43 +670,69 @@ impl Manager {
     /// deleted. A finished file is kept: the new download gets a free name
     /// (or replaces it if the task was added with `overwrite`).
     pub async fn restart(&self, id: TaskId) -> Result<()> {
-        self.stop_running(id, StopReason::Pause).await;
-        let Some(t) = self.task(id)? else {
-            return Err(Error::State(format!("no such task {id}")));
-        };
-        if let Some(target) = &t.target {
-            // Keep data that another task (sharing the name) still needs.
-            if t.status != TaskStatus::Completed && !self.inner.db.target_in_use(target, id)? {
-                crate::download::remove_if_exists(&part_path(target))?;
-                let dir = crate::media::work_dir(target);
-                if t.media.is_some() && dir.exists() {
-                    std::fs::remove_dir_all(&dir)?;
-                }
-            }
-        }
-        self.inner.db.reset(id)?;
-        tracing::info!(task = %id, "restarting from scratch");
-        self.emit(Event::Status {
-            id,
-            status: TaskStatus::Queued,
-            error: None,
-        });
-        self.inner.wake.notify_one();
-        Ok(())
+        self.with_stopped(id, StopReason::Pause, || {
+            let Some(t) = self.task(id)? else {
+                return Err(Error::State(format!("no such task {id}")));
+            };
+            self.discard_partial(&t)?;
+            self.inner.db.reset(id)?;
+            tracing::info!(task = %id, "restarting from scratch");
+            self.emit(Event::Status {
+                id,
+                status: TaskStatus::Queued,
+                error: None,
+            });
+            self.inner.wake.notify_one();
+            Ok(())
+        })
+        .await
     }
 
-    /// "Refresh download address": continue an expired download from a new
-    /// URL, keeping the data. The engine checks that the new URL serves the
-    /// same file (size and ETag/Last-Modified); otherwise the task fails
-    /// with "remote file changed".
+    /// Keep saved data until the downloader verifies the replacement resource.
     pub async fn refresh_url(&self, id: TaskId, url: &str) -> Result<()> {
-        reqwest::Url::parse(url).map_err(|e| Error::InvalidUrl(format!("{url}: {e}")))?;
-        self.stop_running(id, StopReason::Pause).await;
-        self.inner.db.set_url(id, url)?;
-        self.inner.db.set_retry(id, None, 0)?;
-        self.set_status(id, TaskStatus::Queued, None)?;
-        self.inner.wake.notify_one();
-        Ok(())
+        self.refresh_with_headers(id, url, None).await
+    }
+
+    /// A browser refresh uses the headers from the newly captured request.
+    /// A manually pasted link inherits credentials only on the same origin.
+    pub async fn refresh_with_headers(
+        &self,
+        id: TaskId,
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Result<()> {
+        let next = crate::download::parse_any_url(url)?;
+        if let Some(h) = &headers {
+            crate::download::header_map(h)?;
+        }
+        self.with_stopped(id, StopReason::Pause, || {
+            let task = self
+                .task(id)?
+                .ok_or_else(|| Error::State(format!("no such task {id}")))?;
+            if task.status == TaskStatus::Completed {
+                return Err(Error::State("download already completed".into()));
+            }
+            let changed = crate::download::parse_any_url(&task.url)?.origin() != next.origin();
+            let clear_auth = changed || headers.is_some();
+            let headers =
+                headers.unwrap_or_else(|| if changed { Vec::new() } else { task.headers });
+            self.inner.db.queue_refresh(id, url, &headers, clear_auth)?;
+            if clear_auth
+                && task.auth_user.is_some()
+                && let Some(store) = self.secret_store()
+                && let Err(error) = store.delete(&secret_key(id))
+            {
+                tracing::warn!(task = %id, %error, "could not clear superseded credentials");
+            }
+            self.emit(Event::Status {
+                id,
+                status: TaskStatus::Queued,
+                error: None,
+            });
+            self.inner.wake.notify_one();
+            Ok(())
+        })
+        .await
     }
 
     /// Change a task's speed limit (0 = none); applies immediately.
@@ -718,19 +770,7 @@ impl Manager {
     /// pending automatic retry count as waiting).
     pub async fn wait_idle(&self) -> Result<()> {
         loop {
-            // `downloading` counts as busy even when nothing is in `running`:
-            // `start` marks a task downloading just before registering it, and
-            // `run` unregisters it just before recording the result. Stale
-            // `downloading` rows from a crash were re-queued by `open`.
-            let busy = !self.running().is_empty()
-                || self.tasks()?.iter().any(|t| {
-                    t.status == TaskStatus::Queued
-                        || t.status == TaskStatus::Downloading
-                        || (t.status == TaskStatus::Failed
-                            && self.inner.db.auto_retries(t.id).unwrap_or(0) > 0
-                            && self.inner.db.auto_retries(t.id).unwrap_or(0)
-                                < self.inner.cfg.max_auto_retries)
-                });
+            let busy = !self.running().is_empty() || self.inner.db.busy()?;
             if !busy {
                 return Ok(());
             }
@@ -742,32 +782,39 @@ impl Manager {
     /// tasks stay queued and continue on the next start.
     pub async fn shutdown(&self) {
         self.inner.shutdown.cancel();
+        let scheduler = self
+            .inner
+            .scheduler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(h) = scheduler {
+            let _ = h.await;
+        }
         let ids: Vec<TaskId> = self.running().keys().copied().collect();
         for id in ids {
-            self.stop_running(id, StopReason::Shutdown).await;
+            self.with_stopped(id, StopReason::Shutdown, || ()).await;
         }
     }
 
     // ---- internals -------------------------------------------------------
 
-    /// Stop a running task for `reason` and wait for it to wind down.
-    /// Returns false if it was not running.
-    async fn stop_running(&self, id: TaskId, reason: StopReason) -> bool {
-        let handle = {
-            let mut running = self.running();
-            let Some(r) = running.get_mut(&id) else {
-                return false;
+    /// Every caller waits for the worker to finish saving, including
+    /// overlapping pause/remove requests. The final edit and start() share
+    /// a lock so the scheduler cannot claim a task between check and edit.
+    async fn with_stopped<T>(&self, id: TaskId, reason: StopReason, edit: impl FnOnce() -> T) -> T {
+        loop {
+            let stopped = {
+                let mut running = self.running();
+                let Some(r) = running.get_mut(&id) else {
+                    return edit();
+                };
+                r.stop.get_or_insert(reason);
+                r.cancel.cancel();
+                r.stopped.clone()
             };
-            if let Ok(mut s) = r.stop.lock() {
-                *s = Some(reason);
-            }
-            r.cancel.cancel();
-            r.handle.take()
-        };
-        if let Some(h) = handle {
-            let _ = h.await;
+            stopped.cancelled().await;
         }
-        true
     }
 
     async fn scheduler(self) {
@@ -787,11 +834,15 @@ impl Manager {
         if self.inner.shutdown.is_cancelled() {
             return Ok(());
         }
-        for id in self.inner.db.due_retries(now())? {
-            self.inner
-                .db
-                .set_retry(id, None, self.inner.db.auto_retries(id)?)?;
-            self.set_status(id, TaskStatus::Queued, None)?;
+        let at = now();
+        for id in self.inner.db.due_retries(at)? {
+            if self.inner.db.queue_retry(id, at)? {
+                self.emit(Event::Status {
+                    id,
+                    status: TaskStatus::Queued,
+                    error: None,
+                });
+            }
         }
         for q in self.inner.db.queues()? {
             let active = self.running().values().filter(|r| r.queue == q.id).count();
@@ -804,16 +855,25 @@ impl Manager {
     }
 
     fn start(&self, id: TaskId) -> Result<()> {
+        let mut running = self.running();
         let Some(task) = self.task(id)? else {
             return Ok(());
         };
-        self.set_status(id, TaskStatus::Downloading, None)?;
+        if running.contains_key(&id)
+            || self.inner.shutdown.is_cancelled()
+            || !self.inner.db.claim_queued(id)?
+        {
+            return Ok(());
+        }
+        self.emit(Event::Status {
+            id,
+            status: TaskStatus::Downloading,
+            error: None,
+        });
         let cancel = CancelToken::new();
         let progress = Progress::new();
         let rate = RateLimiter::new(task.rate_limit);
-        let stop = Arc::new(Mutex::new(None));
         // Register before spawning so the task can remove itself.
-        let mut running = self.running();
         running.insert(
             id,
             Running {
@@ -821,17 +881,14 @@ impl Manager {
                 cancel: cancel.clone(),
                 progress: progress.clone(),
                 rate: rate.clone(),
-                stop: stop.clone(),
-                handle: None,
+                stop: None,
+                stopped: CancelToken::new(),
             },
         );
         let me = self.clone();
-        let handle = tokio::spawn(async move {
-            me.run(task, cancel, progress, rate, stop).await;
+        tokio::spawn(async move {
+            me.run(task, cancel, progress, rate).await;
         });
-        if let Some(r) = running.get_mut(&id) {
-            r.handle = Some(handle);
-        }
         Ok(())
     }
 
@@ -841,7 +898,6 @@ impl Manager {
         cancel: CancelToken,
         progress: Arc<Progress>,
         rate: Arc<RateLimiter>,
-        stop: Arc<Mutex<Option<StopReason>>>,
     ) {
         let id = task.id;
         let result = if task.media.is_some() {
@@ -857,10 +913,12 @@ impl Manager {
                 .map(|(_, v)| v.as_str());
             crate::quarantine::mark(&done.path, &task.url, page).await;
         }
-        let reason = stop.lock().ok().and_then(|s| *s);
-        self.running().remove(&id);
-        if let Err(e) = self.finish(id, result, reason) {
-            tracing::error!(task = %id, error = %e, "failed to record task result");
+        let mut running = self.running();
+        if let Some(r) = running.remove(&id) {
+            if let Err(e) = self.finish(id, result, r.stop) {
+                tracing::error!(task = %id, error = %e, "failed to record task result");
+            }
+            r.stopped.cancel();
         }
         self.inner.wake.notify_one();
     }
@@ -885,7 +943,8 @@ impl Manager {
         let has_state = !self.inner.db.segments(id)?.is_empty();
         let output = match (&task.target, &task.file_name) {
             // Partly downloaded: continue in the same file.
-            (Some(t), _) if has_state => Output::File(t.clone()),
+            (Some(t), _) if has_state && task.overwrite => Output::File(t.clone()),
+            (Some(t), _) if has_state => Output::Resume(t.clone()),
             (_, Some(name)) if task.overwrite => {
                 Output::File(task.dir.join(crate::filename::sanitize(name)))
             }
@@ -966,6 +1025,7 @@ impl Manager {
             }
         };
         let mut req = crate::media::MediaRequest::new(task.url.clone(), spec.kind, target);
+        req.task_id = Some(task.id);
         req.video = spec.video.clone();
         req.audio = spec.audio.clone();
         req.headers = task.headers.clone();
@@ -1071,9 +1131,6 @@ impl Manager {
                     status: TaskStatus::Completed,
                     error: None,
                 });
-                if let Some(StopReason::Remove { delete_file }) = reason {
-                    self.remove_now(id, delete_file)?;
-                }
                 Ok(())
             }
             Err(Error::Cancelled) => match reason {
@@ -1082,12 +1139,8 @@ impl Manager {
                     // Silent: continue on next start.
                     self.inner.db.set_status(id, TaskStatus::Queued, None)
                 }
-                Some(StopReason::Remove { delete_file }) => self.remove_now(id, delete_file),
             },
             Err(e) => {
-                if let Some(StopReason::Remove { delete_file }) = reason {
-                    return self.remove_now(id, delete_file);
-                }
                 let msg = e.to_string();
                 tracing::warn!(task = %id, error = %msg, "task stopped with error");
                 if let Some(401 | 403 | 410) = e.http_status() {
