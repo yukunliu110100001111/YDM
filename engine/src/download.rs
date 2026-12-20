@@ -1271,24 +1271,28 @@ fn write_all_positioned(
     Ok(())
 }
 
-/// Write `buf` at `offset` on a blocking thread.
-pub(crate) async fn write_at(file: &Arc<PartFile>, buf: Vec<u8>, offset: u64) -> Result<()> {
+/// Transfer ownership to the blocking thread until the complete positioned
+/// write succeeds. Reuse this allocation for the next chunk on this connection.
+pub(crate) async fn write_at(file: &Arc<PartFile>, buf: &mut Vec<u8>, offset: u64) -> Result<()> {
     let file = file.clone();
-    tokio::task::spawn_blocking(move || {
+    let data = std::mem::take(buf);
+    *buf = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            file.write_all_at(&buf, offset)
+            file.write_all_at(&data, offset)?;
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::FileExt;
-            write_all_positioned(&buf, offset, |data, pos| file.seek_write(data, pos))
+            write_all_positioned(&data, offset, |bytes, pos| file.seek_write(bytes, pos))?;
         }
+        Ok(data)
     })
     .await
     .map_err(|e| Error::State(format!("write task failed: {e}")))?
     .map_err(|e| io_context(e, Path::new("the download file")))?;
+    buf.clear();
     Ok(())
 }
 
@@ -1403,8 +1407,7 @@ async fn fetch_range(
             buf.truncate(limit);
             if !buf.is_empty() {
                 let n = buf.len() as u64;
-                let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUF));
-                write_at(file, data, write_pos).await?;
+                write_at(file, &mut buf, write_pos).await?;
                 write_pos += n;
                 seg.set_pos(write_pos);
             }
@@ -1552,8 +1555,7 @@ async fn stream_once(ctx: &Ctx, file: &Arc<PartFile>) -> Result<u64> {
         if !buf.is_empty() && (buf.len() >= WRITE_BUF || done || due) {
             last_flush = tokio::time::Instant::now();
             let n = buf.len() as u64;
-            let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUF));
-            write_at(file, data, written).await?;
+            write_at(file, &mut buf, written).await?;
             written += n;
             ctx.progress.set_stream_bytes(written);
         }
@@ -1610,11 +1612,16 @@ mod platform_tests {
             Err(Error::TargetBusy(_))
         ));
         file.set_len(8).unwrap();
+        let mut first = b"abcd".to_vec();
+        let mut second = b"efgh".to_vec();
+        let allocation = first.as_ptr() as usize;
         tokio::try_join!(
-            write_at(&file, b"efgh".to_vec(), 4),
-            write_at(&file, b"abcd".to_vec(), 0),
+            write_at(&file, &mut second, 4),
+            write_at(&file, &mut first, 0),
         )
         .unwrap();
+        assert!(first.is_empty() && second.is_empty());
+        assert_eq!(first.as_ptr() as usize, allocation);
         let stamp = check_part(&file, &part).unwrap().stamp();
         // Checksum verification must be able to read while the writer is held.
         assert_eq!(fs::read(&part).unwrap(), b"abcdefgh");

@@ -97,6 +97,15 @@ impl RateLimiter {
         n: usize,
         cancel: &crate::CancelToken,
     ) -> crate::Result<()> {
+        // Avoid allocating a watch receiver per network chunk on the common
+        // unlimited path. Read the rate every time for live settings changes.
+        if self.rate() == 0 {
+            return if cancel.is_cancelled() {
+                Err(crate::Error::Cancelled)
+            } else {
+                Ok(())
+            };
+        }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(crate::Error::Cancelled),

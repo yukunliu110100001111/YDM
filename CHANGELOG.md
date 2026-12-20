@@ -35,6 +35,8 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Changed
 
+- HTTP and FTP reuse write buffers. Unlimited transfers avoid a cancellation listener per chunk. The [loopback benchmark](docs/benchmarks.md) records timings and SHA-256 checks.
+
 - Only one manager may edit or run a given database at once. Set a temporary proxy with `ydm task run --proxy URL`. Custom proxy settings on `task add` now produce an error.
 - Building the workspace requires Rust 1.94 or later. No-replace publication requires hard-link support.
 

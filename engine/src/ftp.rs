@@ -304,8 +304,7 @@ pub(crate) async fn fetch_range(
             buf.truncate(limit);
             if !buf.is_empty() {
                 let n = buf.len() as u64;
-                let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUF));
-                write_at(file, data, write_pos).await?;
+                write_at(file, &mut buf, write_pos).await?;
                 write_pos += n;
                 seg.set_pos(write_pos);
             }
@@ -379,7 +378,9 @@ pub(crate) async fn stream_once(ctx: &Ctx, t: &FtpTarget, file: &Arc<PartFile>) 
             break;
         }
         throttle(ctx, n).await?;
-        write_at(file, chunk[..n].to_vec(), written).await?;
+        chunk.truncate(n);
+        write_at(file, &mut chunk, written).await?;
+        chunk.resize(64 * 1024, 0);
         written += n as u64;
         ctx.progress.set_stream_bytes(written);
     }
