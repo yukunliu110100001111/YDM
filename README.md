@@ -206,10 +206,10 @@ They are all good tools. Motrix is a cross-platform Electron front end for aria2
 No, and it never will. DRM-protected streams are detected and refused. YDM does not bypass paywalls or access controls either.
 
 **Where are my data and logs?**
-Tasks and settings are in `~/Library/Application Support/YDM/` and logs in `~/Library/Logs/YDM/`. Passwords for sites that need a login are kept in the macOS Keychain.
+Tasks and settings are in `~/Library/Application Support/YDM/` and logs in `~/Library/Logs/YDM/`. Source builds store task passwords, request headers and proxy passwords in Keychain, Windows Credential Manager or Linux Secret Service. Keep the task library and backups private because URLs can contain access tokens. See [migration and recovery](docs/platforms.md).
 
 **Does it work on Windows or Linux?**
-The Linux desktop has been tested on Ubuntu ARM64. The Windows desktop, host and CLI cross-build for x64. Runtime checks and installers are still pending for Windows. See [platform coverage](docs/workspace.md).
+The Linux desktop has been tested on Ubuntu ARM64. The Windows desktop, host and CLI cross-build for x64. Source builds support NSIS and deb packages. Windows runtime testing is pending. See [install and upgrade coverage](docs/platforms.md).
 
 ## Documentation
 

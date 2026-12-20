@@ -129,6 +129,10 @@ export TAURI_SIGNING_PRIVATE_KEY_PASSWORD='…'
 
 App 读取 `https://github.com/yukunliu110100001111/YDM/releases/latest/download/latest.json`，所以**仓库或 Release 必须公开**才能更新；私有仓库可以改 `tauri.conf.json` 里 `plugins.updater.endpoints` 指向别的公开地址。没有设置 `YDM_UPDATER_PUBKEY` 编译的版本不会自动更新（"立即检查"会提示去 Releases 页面下载）。
 
-## 6. 钥匙串
+## 6. 三端安装与凭据迁移
 
-在 macOS 上，任务的登录密码存进钥匙串（服务名 `YDM`，账户 `task-<编号>`），数据库里只留用户名；删除任务时一并删除。钥匙串不可用时会退回存数据库并在日志里警告。Phase 6 期间加的任务仍按原样存在数据库里。
+当前源码提供开发包构建、包内检查和独立目录升级测试，详见[跨平台安装与恢复](platforms.md)。Windows 使用当前用户 NSIS，Linux 使用 deb，macOS 使用 DMG。开发包默认不携带在线更新公钥。
+
+有公钥的构建只接受 HTTPS 下载。检查更新后，安装时会重新检查版本、地址、签名和可选的 `sha256`。发生变化时必须重新检查。用户在系统对话框中确认后再下载。Tauri 校验签名和签名里的版本，并在安装前重新验签。请使用能写入版本信息的 Tauri 签名流程。可在每个平台的条目里提供 64 位十六进制 `sha256`。签名校验后的包、签名和校验值会写入应用缓存下的 `updates` 子目录。
+
+升级前先退出旧版本并备份原任务库和设置。新版不会把新密码回写到 SQLite。老版本可能无法读取新字段，回退应用时请使用升级前的备份。跨目录复制数据库或代理配置后，需要重新提供受保护的凭据。详细边界见[迁移说明](platforms.md)。

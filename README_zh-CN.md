@@ -206,10 +206,10 @@ flowchart LR
 不能，以后也不会。检测到 DRM 会直接拒绝，也不会绕过付费墙或网站的访问控制。
 
 **数据和日志在哪里？**
-任务和设置在 `~/Library/Application Support/YDM/`，日志在 `~/Library/Logs/YDM/`。需要登录的网站的密码存在 macOS 钥匙串里。
+任务和设置在 `~/Library/Application Support/YDM/`，日志在 `~/Library/Logs/YDM/`。源码版将任务密码、请求头和代理密码放在 macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service 中。请保护含有签名链接的任务库和备份。详见[升级和凭据恢复](docs/platforms.md)。
 
 **支持 Windows 或 Linux 吗？**
-Ubuntu ARM64 已实测桌面、引擎和命令行，Windows x64 已交叉构建桌面、宿主和命令行，仍需真机测试。两个平台都还没有安装包，详见[跨平台验证记录](docs/workspace.md)。
+Ubuntu ARM64 已实测桌面、引擎和命令行，Windows x64 已交叉构建桌面、宿主和命令行，仍需真机测试。源码支持构建 NSIS 和 deb 测试包。安装、升级和原生测试范围见[跨平台验证记录](docs/platforms.md)。
 
 ## 文档
 

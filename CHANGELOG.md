@@ -9,6 +9,7 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 ### Added
 
 - OS-backed task logins, request headers and proxy passwords on macOS, Windows and Linux, with verified migration and recovery for missing credentials.
+- NSIS and deb packaging, package content checks, guarded local upgrades and signed update checks.
 
 - A desktop workspace with a Needs action view, compact rows, keyboard selection, transfer details and safe recovery options. A separate download preserves existing files even under the overwrite policy.
 - Queue start and pause controls, per-queue concurrency, task moves, manual ordering, renaming and guarded deletion of empty custom queues.

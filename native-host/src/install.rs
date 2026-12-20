@@ -141,6 +141,14 @@ fn registered(b: &Browser, path: &Path) -> io::Result<bool> {
 
 #[cfg(windows)]
 fn register(b: &Browser, path: &Path) -> io::Result<()> {
+    let existing = crate::windows::system_tool("reg.exe")?
+        .args(["query", &b.registry_key(), "/ve"])
+        .output()?;
+    if existing.status.success() && !registered(b, path)? {
+        return Err(io::Error::other(
+            "another registration already owns this key",
+        ));
+    }
     let output = crate::windows::system_tool("reg.exe")?
         .args(["add", &b.registry_key(), "/ve", "/t", "REG_SZ", "/d"])
         .arg(path)
@@ -322,6 +330,19 @@ fn validate_host(host: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn read_manifest(path: &Path) -> io::Result<Option<serde_json::Value>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() || meta.len() > 64 * 1024 => {
+            return Err(io::Error::other("unexpected manifest path or size"));
+        }
+        Ok(_) => {}
+    }
+    let file = std::fs::File::open(path)?;
+    Ok(Some(serde_json::from_reader(file)?))
+}
+
 fn check_one(b: &Browser, home: &Path, host_path: &Path) -> Status {
     let firefox_on_mac = cfg!(target_os = "macos")
         && b.kind == Kind::Firefox
@@ -333,18 +354,23 @@ fn check_one(b: &Browser, home: &Path, host_path: &Path) -> Status {
         return Status::NeedsRepair(e.to_string());
     }
     let path = b.manifest_path(home);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Status::NeedsRepair("manifest missing".into());
-        }
-        Err(e) => return Status::NeedsRepair(e.to_string()),
-    };
-    let found: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => return Status::NeedsRepair(format!("invalid manifest: {e}")),
+    let found = match read_manifest(&path) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Status::NeedsRepair("manifest missing".into()),
+        Err(e) => return Status::Failed(format!("manifest left unchanged: {e}")),
     };
     if found != manifest_json(b.kind, host_path) {
+        let Some(old) = found["path"].as_str().map(Path::new) else {
+            return Status::Failed("unrecognized manifest left unchanged".into());
+        };
+        // Automatically repair a moved copy only if this is our exact
+        // manifest format and the old executable really is gone.
+        if !old.is_absolute()
+            || found != manifest_json(b.kind, old)
+            || old.try_exists().unwrap_or(true)
+        {
+            return Status::Failed("another installation owns this manifest".into());
+        }
         return Status::NeedsRepair("manifest is out of date".into());
     }
     #[cfg(windows)]
@@ -413,13 +439,21 @@ pub fn install(home: &Path, host_path: &Path) -> Vec<Report> {
         .collect()
 }
 
-/// Remove our manifests from every browser.
+/// An old uninstaller must not remove a side-by-side installation's registration.
 pub fn uninstall(home: &Path) -> io::Result<usize> {
+    uninstall_owned(home, &std::env::current_exe()?)
+}
+
+fn uninstall_owned(home: &Path, host: &Path) -> io::Result<usize> {
     let mut removed = 0;
     for b in BROWSERS {
+        let path = b.manifest_path(home);
+        if !matches!(read_manifest(&path), Ok(Some(m)) if m == manifest_json(b.kind, host)) {
+            continue;
+        }
         #[cfg(windows)]
-        unregister(b, &b.manifest_path(home))?;
-        match std::fs::remove_file(b.manifest_path(home)) {
+        unregister(b, &path)?;
+        match std::fs::remove_file(path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -497,8 +531,7 @@ mod tests {
 
         // Host moved (e.g. app moved to /Applications): detected and repaired.
         let moved = home.join("moved-host");
-        std::fs::write(&moved, b"x").unwrap();
-        std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&host, &moved).unwrap();
         assert!(matches!(
             check(&home, &moved)[0].status,
             Status::NeedsRepair(_)
@@ -506,11 +539,7 @@ mod tests {
         assert_eq!(install(&home, &moved)[0].status, Status::Written);
         assert_eq!(check(&home, &moved)[0].status, Status::Installed);
 
-        // Corrupt manifest: repaired.
-        std::fs::write(chrome.manifest_path(&home), b"{").unwrap();
-        assert_eq!(install(&home, &moved)[0].status, Status::Written);
-
-        assert_eq!(uninstall(&home).unwrap(), 2);
+        assert_eq!(uninstall_owned(&home, &moved).unwrap(), 2);
         assert!(matches!(
             check(&home, &moved)[0].status,
             Status::NeedsRepair(_)
@@ -537,6 +566,46 @@ mod tests {
         ));
         assert_eq!(std::fs::read(b.manifest_path(&home)).unwrap(), before);
         assert_eq!(check(&home, &current)[0].status, Status::Installed);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn foreign_files_are_not_replaced_or_uninstalled() {
+        let home = tmp("foreign");
+        let browser = BROWSERS[0];
+        let path = browser.manifest_path(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let host = std::env::current_exe().unwrap();
+        for data in [r#"{"name":"unrelated.host"}"#, "not a manifest"] {
+            std::fs::write(&path, data).unwrap();
+            assert!(matches!(install(&home, &host)[0].status, Status::Failed(_)));
+            assert_eq!(uninstall(&home).unwrap(), 0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&host, &path).unwrap();
+        assert!(matches!(install(&home, &host)[0].status, Status::Failed(_)));
+        assert_eq!(uninstall(&home).unwrap(), 0);
+        assert!(path.is_symlink());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn older_installation_cannot_remove_the_new_hosts_registration() {
+        let home = tmp("other-install");
+        let browser = BROWSERS[0];
+        std::fs::create_dir_all(home.join(browser.profile_dir)).unwrap();
+        let other = home.join("ydm-native-host");
+        std::fs::write(&other, "newer host").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(install(&home, &other)[0].status, Status::Written);
+        let current = std::env::current_exe().unwrap();
+        assert!(matches!(
+            install(&home, &current)[0].status,
+            Status::Failed(_)
+        ));
+        assert_eq!(uninstall(&home).unwrap(), 0);
+        assert_eq!(check(&home, &other)[0].status, Status::Installed);
         std::fs::remove_dir_all(home).unwrap();
     }
 

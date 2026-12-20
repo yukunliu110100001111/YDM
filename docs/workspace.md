@@ -35,16 +35,16 @@
 | 完成动作 | 退出、睡眠、关机 | 退出 | 退出 |
 | 关闭主窗口 | 有托盘时隐藏 | 有托盘时隐藏 | 保存进度并退出，兼容无托盘的桌面 |
 
-`YDM_DATA_DIR` 可覆盖数据目录。CLI 的 `--db` 和 `YDM_DB` 优先。非 macOS 平台的日志位于数据目录内的 `logs`。Windows 和 Linux 的任务密码可写入本地 SQLite，macOS 钥匙串不可用时也有数据库回退。原始 URL、浏览器请求头和代理配置仍可能含有凭据，请保护任务库、设置和备份。任务列表不再序列化请求头。新诊断隐藏常见敏感请求头及 URL 的账号、密码、查询和片段。未清理旧记录。
+`YDM_DATA_DIR` 可覆盖数据目录。CLI 的 `--db` 和 `YDM_DB` 优先。非 macOS 平台的日志位于数据目录内的 `logs`。当前分支通过系统凭据库保存任务密码、请求头和代理密码，见[升级和凭据恢复](platforms.md)。原始 URL 仍可能包含签名参数，请保护任务库、设置和备份。
 
-Windows 对打开中的部分文件限制写入和删除，拒绝重解析点。当前稳定版 Rust 的实现只能用创建时间和长度辅助判断文件身份，未核验 NTFS 文件 ID 或硬链接数。自动编号的最终文件提交需要硬链接支持。Windows 命名管道和注册需要在实际 Windows 用户环境复测。Linux 浏览器的沙箱发行版也需单独验证。
+Windows 对打开中的部分文件限制写入和删除，拒绝重解析点。Windows 文件身份检查使用卷序列号、文件 ID、长度和链接数，完成后再核对最后写入时间。自动编号的最终文件提交需要硬链接支持。Windows 命名管道和注册需要在实际 Windows 用户环境复测。Linux 浏览器的沙箱发行版也需单独验证。
 
 ## Source builds
 
 Use stable Rust 1.94 or later and Node 22. On Windows use the MSVC Rust toolchain, Visual Studio C++ Build Tools, a Windows SDK and WebView2. On Ubuntu install the native dependencies first.
 
 ```sh
-sudo apt-get install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev ffmpeg
+sudo apt-get install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev ffmpeg gnome-keyring dbus-x11
 ```
 
 From the repository root, build the CLI, browser host and desktop app in the same profile.
@@ -56,7 +56,7 @@ npm ci
 npm run tauri -- build --debug --no-bundle --ci -- --locked
 ```
 
-Keep `ydm-app` and `ydm-native-host` together in `target/debug`. Windows executables have the `.exe` suffix. Keep the WebView2 loader next to the executable if the build emits it. Launching the desktop app normally opens your user database and attempts browser registration. The Windows and Linux overrides disable installer generation. The macOS packaging workflow remains separate.
+Keep `ydm-app` and `ydm-native-host` together in `target/debug`. Windows executables have the `.exe` suffix. Keep the WebView2 loader next to the executable if the build emits it. Launching the desktop app normally opens your user database and attempts browser registration. For a debug installer and checksums run `python3 scripts/package.py --debug` on the target OS. See [package requirements](platforms.md).
 
 ## 复测与边界
 

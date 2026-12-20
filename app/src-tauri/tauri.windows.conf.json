@@ -1,7 +1,16 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "productName": "YDM Desktop",
   "bundle": {
-    "active": false,
-    "targets": []
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "YDM",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "../../scripts/windows-installer.nsh",
+        "languages": ["English", "SimpChinese"]
+      }
+    }
   }
 }

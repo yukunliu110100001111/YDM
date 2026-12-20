@@ -1,7 +1,15 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "active": false,
-    "targets": []
+    "active": true,
+    "targets": ["deb"],
+    "publisher": "YDM",
+    "shortDescription": "YDM download manager",
+    "linux": {
+      "deb": {
+        "section": "net",
+        "recommends": ["ffmpeg"]
+      }
+    }
   }
 }

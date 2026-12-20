@@ -132,7 +132,7 @@ State is saved about once a second (after `sync_data`), not on every chunk. On r
 - A manager holds an OS file lock on `<database>.manager.lock`. Only the owner recovers interrupted downloads and claims queued rows with conditional updates. CLI list commands use read-only snapshots. Workers signal all stop callers after persisting final state.
 - The desktop checks a replacement URL without mutation and repeats the check at confirmation. Commit requires an unchanged task snapshot. Cross-origin changes discard inherited credentials. The worker rechecks saved file identity before writing.
 - Restart cleans up identified partial data. A completed file stays in place unless replacement was requested and verification succeeds.
-- The app uses the macOS Keychain when available. CLI credentials, fallback credentials when Keychain writes fail, and request headers can be stored in SQLite. Protect the database and its backups.
+- The desktop app and persistent CLI use the system credential store before scheduling downloads. Task credentials and headers are bound to a database path, task and origin. Missing credentials block that task. Keep backups private because URLs can contain access tokens. See [migration and recovery](platforms.md).
 - The manager tells the engine which targets belong to paused, queued or failed tasks (`TargetCheck`), so a new download doesn't take a file name that a paused task will need later.
 
 ## Video
@@ -162,7 +162,7 @@ Anything with DRM (SAMPLE-AES, FairPlay, Widevine, PlayReady, DASH `ContentProte
 | `scheduler` | Runs scheduled queues and the sleep, shut down or quit actions (with a 60-second countdown in the window). |
 | `clipboard` | Optional platform reader for macOS, Windows, X11 or Wayland. |
 | `updater` | Checks GitHub Releases with `tauri-plugin-updater`; the public key is compiled in from `YDM_UPDATER_PUBKEY`. |
-| `keychain` | Secret store backed by the macOS Keychain. |
+| `engine::vault` | Shared Keychain, Windows Credential Manager and Linux Secret Service backends. |
 | `logging` | `tracing` logs, rotated daily, in `~/Library/Logs/YDM/`. |
 | `i18n` | Menu bar and notification texts in English and Chinese. |
 
@@ -184,7 +184,7 @@ Safari extension ──SafariWebExtensionHandler.swift──▶ Unix socket ─�
 
 ## Testing
 
-`./scripts/check.sh` checks versions, builds and tests the UI and extensions, runs rustfmt and Clippy, and runs the Rust tests. CI includes macOS, Windows and Ubuntu jobs. Packaging and Safari builds run on macOS.
+`./scripts/check.sh` checks versions, builds and tests the UI and extensions, runs rustfmt and Clippy, and runs the Rust tests. CI includes macOS, Windows and Ubuntu jobs. Native CI jobs check NSIS, deb and DMG packages. Safari builds run on macOS.
 
 - **`testserver`** generates file content deterministically from `(seed, offset)`, so tests can compare any range or whole file by SHA-256 without storing files. Query parameters simulate per-connection throttling, missing range support, missing or wrong `Content-Length`, dropped connections, slow starts, redirect chains, `429`/`503` with `Retry-After`, expiring links, files that change mid-download (new `ETag`), Basic and Digest auth, and HLS and DASH streams. It also acts as an HTTP proxy and ships an FTP server and a SOCKS5 proxy.
 - **Engine integration tests** run every feature against `testserver` and check results by SHA-256. A CLI test kills `ydm` with `SIGKILL` mid-download and checks that the rerun resumes and produces the right file.

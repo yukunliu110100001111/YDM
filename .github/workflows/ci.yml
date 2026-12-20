@@ -70,7 +70,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev ffmpeg
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev gnome-keyring dbus-x11 minisign ffmpeg
           echo "YDM_REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
       - name: Build and test the frontend
         working-directory: app
@@ -80,10 +80,30 @@ jobs:
           npm run build
       - run: cargo check --workspace --all-targets --locked
       - run: cargo test --workspace --locked
-      - run: cargo build --locked -p ydm-cli -p ydm-native-host
-      - name: Build the desktop executable with its embedded frontend
-        working-directory: app
-        run: npm run tauri -- build --debug --no-bundle --ci -- --locked
+      - run: cargo build --locked -p ydm-cli -p ydm-native-host -p testserver
+      - name: Exercise Linux credentials on a disposable Secret Service bus
+        if: runner.os == 'Linux'
+        run: bash scripts/secret-service-smoke.sh
+      - name: Verify signed fixture upgrades and rollback on Linux
+        if: runner.os == 'Linux'
+        run: bash scripts/deb-upgrade-smoke.sh
+      - name: Exercise Windows NTFS paths in a temporary directory
+        if: runner.os == 'Windows'
+        run: pwsh -File scripts/windows-ntfs.ps1
+      - name: Verify Windows Credential Manager across CLI restarts
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        run: python -I scripts/vault-smoke.py target/debug
+      - name: Test local install safeguards and rollback
+        run: python -B scripts/test_packages.py -v
+      - name: Bundle NSIS or deb and verify the embedded host
+        run: python scripts/package.py --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YDM-${{ runner.os }}-unsigned-debug
+          path: |
+            target/debug/bundle/nsis/*.exe*
+            target/debug/bundle/deb/*.deb*
+          if-no-files-found: error
 
   bundle:
     name: bundle (unsigned DMG)
@@ -100,7 +120,8 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
       - uses: Swatinem/rust-cache@v2
-      - run: ./scripts/bundle.sh --universal
+      - run: python3 -B scripts/test_packages.py -v
+      - run: python3 scripts/package.py --universal
       # The bundled native host must sit next to the app executable.
       - run: |
           app=$(find target -maxdepth 5 -path '*/bundle/macos/YDM.app' | head -1)
@@ -110,7 +131,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: YDM-dmg
-          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg*
           if-no-files-found: error
 
   safari:
