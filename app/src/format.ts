@@ -41,7 +41,7 @@ export function parseRate(s: string): number | null {
 }
 
 export function displayName(t: TaskInfo): string {
-  if (t.target) return t.target.split("/").pop() || t.target;
+  if (t.target) return t.target.split(/[\\/]/).pop() || t.target;
   if (t.file_name) return t.file_name;
   try {
     const u = new URL(t.url);
@@ -76,7 +76,7 @@ export class SpeedTracker {
   }
 }
 
-export type SortKey = "name" | "size" | "progress" | "speed" | "eta" | "status" | "added";
+export type SortKey = "position" | "name" | "size" | "progress" | "speed" | "eta" | "status" | "added";
 
 export interface Row {
   task: TaskInfo;
@@ -117,6 +117,8 @@ export function sortRows(rows: Row[], key: SortKey, asc: boolean): Row[] {
   const pct = (r: Row) => (r.total ? r.downloaded / r.total : r.task.status === "completed" ? 1 : 0);
   const val = (r: Row): number | string => {
     switch (key) {
+      case "position":
+        return r.task.position;
       case "name":
         return r.name.toLowerCase();
       case "size":
@@ -145,6 +147,8 @@ export function sortRows(rows: Row[], key: SortKey, asc: boolean): Row[] {
 /** Sidebar view filter. */
 export type View =
   | { kind: "all" }
+  | { kind: "downloading" }
+  | { kind: "attention" }
   | { kind: "unfinished" }
   | { kind: "finished" }
   | { kind: "category"; id: string }
@@ -154,6 +158,10 @@ export function matchesView(t: TaskInfo, v: View): boolean {
   switch (v.kind) {
     case "all":
       return true;
+    case "downloading":
+      return t.status === "downloading";
+    case "attention":
+      return t.status === "needs_refresh" || (t.status === "failed" && t.retry_at == null);
     case "unfinished":
       return t.status !== "completed";
     case "finished":
@@ -330,4 +338,34 @@ export function validChecksum(s: string): boolean {
   const algo = m[1]?.toLowerCase().replace("-", "");
   const len = m[2].length;
   return algo === "md5" ? len === 32 : algo === "sha256" ? len === 64 : len === 32 || len === 64;
+}
+
+export function sourceHost(url: string): string {
+  try {
+    return new URL(url).host || "—";
+  } catch {
+    return "—";
+  }
+}
+
+/** Resolve a visible drop position to a stable neighbour before sending it to the engine. */
+export function queueAnchor(rows: Pick<Row, "task">[], from: number, to: number) {
+  if (!rows[from] || !rows[to] || from === to) return undefined;
+  return rows[from < to ? to + 1 : to]?.task.id ?? null;
+}
+
+export const canPause = (t: TaskInfo) =>
+  t.status === "downloading" || t.status === "queued" || (t.status === "failed" && t.retry_at != null);
+export const canResume = (t: TaskInfo) => t.status === "paused" || t.status === "failed";
+
+export function recoveryHint(task: TaskInfo) {
+  if (task.status === "needs_refresh") return "refreshHint";
+  if (task.status !== "failed") return null;
+  if (task.retry_at != null) return "autoRetry";
+  const reason = task.error ?? "";
+  if (/checksum|hash mismatch|remote (file |resource )?changed/i.test(reason)) return "checkFailed";
+  if (/space left|disk full|os error 112\b/i.test(reason)) return "checkDisk";
+  if (/permission|access is denied|read.only/i.test(reason)) return "checkPermission";
+  if (/already exists|target.*(taken|changed)|partial.*changed/i.test(reason)) return "checkTarget";
+  return "checkNetwork";
 }

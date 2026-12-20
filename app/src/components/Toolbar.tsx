@@ -1,9 +1,12 @@
-import { useT } from "../i18n";
+import { useEffect, useRef, useState } from "react";
+import { isMac, useT } from "../i18n";
 import Icon, { type IconName } from "./Icon";
 
 interface Props {
   /** Name of the current sidebar view. */
   title: string;
+  compact: boolean;
+  onDensity(): void;
   /** Counts and total speed, e.g. "7 downloads · 2 downloading · 36 MB/s". */
   subtitle: string;
   search: string;
@@ -44,33 +47,55 @@ function ToolButton(p: { icon: IconName; label: string; hint?: string; disabled?
  */
 export default function Toolbar(p: Props) {
   const t = useT();
+  const [menu, setMenu] = useState(false);
+  const group = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (e: PointerEvent) => {
+      if (!group.current?.contains(e.target as Node)) setMenu(false);
+    };
+    const close = (e: KeyboardEvent) => { if (e.key === "Escape") setMenu(false); };
+    window.addEventListener("pointerdown", outside);
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("pointerdown", outside);
+      window.removeEventListener("keydown", close);
+    };
+  }, [menu]);
+  const mod = isMac ? "⌘" : "Ctrl+";
   return (
     <header className="toolbar" data-tauri-drag-region="deep">
       <div className="toolbar-title">
         <h1>{p.title}</h1>
         <span>{p.subtitle}</span>
       </div>
-      <span className="spacer" />
-      <div className="tool-group">
-        <ToolButton icon="plus" label={t("add")} hint="⌘N" onClick={p.onAdd} />
-      </div>
       <div className="tool-group">
         <ToolButton icon="play" label={t("resume")} hint="Space" disabled={!p.canResume} onClick={p.onResume} />
         <ToolButton icon="pause" label={t("pause")} hint="Space" disabled={!p.canPause} onClick={p.onPause} />
-        <ToolButton icon="trash" label={t("remove")} hint="⌘⌫" disabled={!p.canRemove} onClick={p.onRemove} />
+        <ToolButton icon="trash" label={t("remove")} hint={isMac ? "⌘⌫" : "Delete"} disabled={!p.canRemove} onClick={p.onRemove} />
       </div>
-      <div className="tool-group">
-        <ToolButton icon="playCircle" label={t("resumeAll")} onClick={p.onResumeAll} />
-        <ToolButton icon="pauseCircle" label={t("pauseAll")} onClick={p.onPauseAll} />
+      <div className="tool-group" ref={group} onBlur={e => {
+        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setMenu(false);
+      }}>
+        <button className="tool" aria-label={t("bulkActions")} title={t("bulkActions")}
+          aria-expanded={menu} onClick={() => setMenu(!menu)}>
+          <Icon name="chevronDown" size={16} />
+        </button>
+        {menu && <div className="all-actions" onClick={() => setMenu(false)}>
+          <button onClick={p.onResumeAll}><Icon name="playCircle" size={16} />{t("resumeAll")}</button>
+          <button onClick={p.onPauseAll}><Icon name="pauseCircle" size={16} />{t("pauseAll")}</button>
+        </div>}
+        <ToolButton icon="list" label={t(p.compact ? "roomy" : "compact")} onClick={p.onDensity} />
       </div>
       <div className="tool-group">
         <ToolButton icon="globe" label={t("grab")} onClick={p.onGrab} />
-        <ToolButton icon="gear" label={t("settings")} hint="⌘," onClick={p.onSettings} />
+        <ToolButton icon="gear" label={t("settings")} hint={mod + ","} onClick={p.onSettings} />
       </div>
       <label className="search">
         <Icon name="search" size={14} />
         <input
           id={SEARCH_ID}
+          aria-label={t("search")}
           type="text"
           spellCheck={false}
           autoComplete="off"
@@ -90,6 +115,9 @@ export default function Toolbar(p: Props) {
           </button>
         )}
       </label>
+      <button className="primary create" onClick={p.onAdd} title={mod + "N"}>
+        <Icon name="plus" size={16} />{t("add")}
+      </button>
     </header>
   );
 }

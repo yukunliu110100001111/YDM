@@ -17,12 +17,14 @@ This guide covers everything you can do in the YDM app. To install YDM, see the 
 
 ## The main window
 
-![Main window](images/main-window.png)
+These instructions cover the current source tree. The 0.1.0 release has an earlier layout. See [platform coverage](workspace.md) for Windows and Linux.
 
-- **Sidebar.** *All*, *Unfinished* and *Finished*, then one entry per category (Compressed, Documents, Music, Programs, Video, Other) and one per queue. The numbers show how many downloads each holds.
+![Main window](images/workspace-en.png)
+
+- **Sidebar.** Select All downloads, Downloading, Needs action, Finished or Unfinished. Queues follow the status views. Collapse Categories to give queues more space.
 - **Toolbar.** New Download, Resume, Pause, Remove, Resume All, Pause All, Site Grabber (globe) and Settings (gear). The title shows the current view, with the number of downloads, how many are running and the total speed. The search box on the right filters by file name and address.
 - **Download list.** File name, size, progress, speed, time left, status and date added. Click a column header to sort by it, and click again to reverse the order. The list stays smooth with thousands of downloads.
-- **Details panel.** Select a download to see its address, folder, progress and connections. The colored bar has one color per connection, so you can watch YDM split the remaining work as connections finish.
+- **Details panel.** Select one row to see the source host, destination, downloaded and remaining bytes, current connections and available actions. Live bars show individual ranges. With no live segment map the bar shows the total saved progress. Select more rows to see the known total size and which actions are available.
 
 Statuses:
 
@@ -32,6 +34,7 @@ Statuses:
 | Downloading | Running. |
 | Paused | Stopped by you. Progress is kept. |
 | Completed | Finished and verified (size, plus the checksum if you gave one). |
+| Retry pending | The details panel gives the next retry time. Pause to cancel the retry or choose Retry now. |
 | Failed | Stopped by an error that retrying won't fix, such as a 404 or a full disk. The error is shown in the details panel. |
 | Link expired | The server refused the address (for example `403` or `410`). Get a fresh link and use **Refresh Address**. |
 
@@ -61,11 +64,12 @@ If the server does not support resuming, the dialog says so. Such downloads use 
 
 ## Managing downloads
 
-- **Pause / resume:** select downloads and press **Space**, or use the toolbar. **Pause All** and **Resume All** act on everything.
+- **Pause / resume:** select downloads and press **Space**, or use the toolbar. Open the down arrow beside the selection tools for **Pause All** and **Resume All** across queues. The list icon toggles compact rows.
 - **Remove** uses **⌘⌫** or **Delete**. The confirmation lists the selected visible tasks. Removing an unfinished download clears its identified progress. If YDM cannot verify ownership of a finished file, remove the history entry with file deletion unchecked.
 - **Open / Show in Finder:** **Return** opens a finished file; **⌘R** shows it in Finder. Both are also buttons in the details panel.
-- **Per-download speed limit:** type a value such as `512K` or `2M` in the details panel (empty means unlimited). It takes effect immediately.
-- **Refresh Address** accepts a replacement link. Browser captures can also supply fresh request headers. Resuming a partial file from a changed URL requires the same origin, path, length and strong ETag, plus range support. An unverified replacement leaves your progress intact. Try another link or choose **Download Again** to start over.
+- **Per-download speed limit:** type a value such as `512K` or `2M` in the details panel and press Enter. Clear the field and press Enter for unlimited speed.
+- **Refresh Address.** In **Needs action**, select the task, get a new link from the source site, paste it and choose **Verify address**. YDM shows the bytes it can reuse. Choose **Use address and resume** to check again and resume. A changed file URL needs the same origin, path, length and strong ETag, plus range support. The media check covers the playlist and selected tracks. Segments are checked during the download.
+- **Save as a separate download** opens a new task after a mismatch. YDM preserves the original progress and numbers conflicting files even when your default policy allows replacement.
 - **Download Again:** if the file on the server changed, or the checksum or size didn't match, resuming can't succeed. **Download Again** starts over from the beginning. YDM keeps a finished copy unless you chose to overwrite it. Verification happens before replacement.
 
 **Resume after anything.** YDM saves the progress of every connection at least once a second. After a crash, a forced quit, a restart or sleep, open YDM and your downloads continue where they were (downloads that were running start again automatically). Before resuming, YDM asks the server whether the file is still the same (`If-Range`). If it changed, the download stops with a clear message instead of producing a corrupt file.
@@ -81,8 +85,12 @@ If the server does not support resuming, the dialog says so. Such downloads use 
 **Queues** decide when downloads run. Every download belongs to one queue (`main` by default).
 
 - The `main` queue runs as many downloads at once as **Settings → General → Simultaneous downloads** allows (3 by default).
-- Create more queues with **New queue…** at the bottom of the sidebar. Each new queue runs up to 3 downloads at a time; this limit can't be changed in the app yet.
-- Select a queue in the sidebar and drag downloads to reorder them. Queued downloads start from the top.
+- Select **New queue…** to create a queue. New tasks created inside a queue default to that queue. Use the queue selector in the details panel to move a task to the end of another queue.
+- Use **Concurrency** to set a limit from 1 to 32. Lowering it affects future starts. **Start queue** resumes paused items. **Pause queue** pauses running, queued and retrying downloads in that queue.
+- Select **Manage queue** to rename a custom queue. Only empty custom queues with no schedule references can be deleted. Disabled schedules also count.
+- Select a queue and use drag or the arrows to change the order of future starts. Clear search and choose **Restore queue order** after sorting by another column to re-enable moving rows.
+
+![Manual queue order with sample tasks](images/queue-en.png)
 
 ## Scheduled downloads
 
@@ -90,7 +98,7 @@ If the server does not support resuming, the dialog says so. Such downloads use 
 
 1. Create a queue (for example `night`) and add downloads to it with **Start immediately** unticked.
 2. In **Settings → Schedule**, click **Add schedule**, pick the queue, and set a **Start at** time, a **Stop at** time, or both (24-hour `HH:MM`). Choose days of the week, or none for every day.
-3. Optionally, pick what happens **when the queue is done**: nothing, sleep, shut down, or quit YDM.
+3. Pick **Quit YDM** on completion or leave the action disabled. On macOS you can also choose sleep or shutdown.
 
 Starting resumes every paused download in the queue. Stopping pauses running and queued downloads, including pending automatic retries. If the Mac was asleep at the scheduled time, YDM catches up within an hour after waking.
 
@@ -162,9 +170,7 @@ Open with **⌘,** or the gear button.
 - **Watch the clipboard for download links** (off by default). When it's on and you copy a link whose extension is in the capture list (or an `.m3u8`/`.mpd` link), YDM opens the New Download dialog. YDM reads the clipboard once a second while this is on.
 - **Browser integration** status for each installed browser, and **Repair browser integration**. See [browser-extension.md](browser-extension.md).
 
-#Automatic numbering and non-overwriting publication require a destination that supports hard links. If publication fails on an external volume, choose a compatible download folder.
-
-## Video
+### Video
 - The **ffmpeg** and **yt-dlp** paths (automatic by default), and whether to use yt-dlp for video sites.
 
 ### Schedule
@@ -176,13 +182,15 @@ Open with **⌘,** or the gear button.
 
 ## Menu bar, notifications and background running
 
-- Closing the window keeps YDM running in the menu bar, so downloads continue. Click the menu bar icon to show the window, **Pause All**, **Resume All** or **Quit**. On macOS the menu bar shows the total download speed.
+- On macOS and Windows, closing the window keeps YDM running if the tray was created. Closing the main window on Linux exits after saving progress. Click the menu bar icon to show the window, **Pause All**, **Resume All** or **Quit**. On macOS the menu bar shows the total download speed.
 - YDM sends a notification when a download finishes, fails, or needs a fresh link (configurable in **Settings → General**).
 - Only one copy of YDM runs at a time. Opening it again brings the existing window to the front.
 - After the Mac wakes from sleep, YDM retries downloads that failed while the network was down.
 - When nothing is downloading, the window refreshes progress less often (every 3 seconds instead of twice a second) to save energy.
 
 ## Keyboard shortcuts
+
+On Windows and Linux, use Ctrl for ⌘ and Delete to remove selected tasks. In the list, use ↑ or ↓ to move and Shift with either arrow to extend the selection. Home and End go to the ends of the list.
 
 | Shortcut | Action |
 |----------|--------|
@@ -201,6 +209,8 @@ Open with **⌘,** or the gear button.
 Click to select, ⌘-click to add or remove a download, and Shift-click to select a range.
 
 ## Where YDM keeps its files
+
+The table below covers macOS. See [Windows and Linux paths and storage](workspace.md) for source builds.
 
 | What | Where |
 |------|-------|

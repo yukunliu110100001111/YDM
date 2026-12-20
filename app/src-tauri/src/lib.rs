@@ -177,7 +177,9 @@ pub fn run() {
                 tracing::warn!(error = %e, "could not install browser integration");
             }
             browser::start_ipc(app.handle());
-            tray::create(app.handle())?;
+            if let Err(e) = tray::create(app.handle()) {
+                tracing::warn!(error = %e, "system tray unavailable");
+            }
             forward_events(app.handle().clone(), manager.clone());
             power::spawn(manager);
             scheduler::spawn(app.handle().clone());
@@ -186,8 +188,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window keeps YDM running in the menu bar.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            // Some Linux desktops silently hide status icons. Keep close usable there.
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && !cfg!(target_os = "linux")
+                && window.app_handle().tray_by_id("ydm").is_some()
+            {
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -200,6 +205,7 @@ pub fn run() {
             commands::pause_task,
             commands::resume_task,
             commands::remove_task,
+            commands::preview_refresh,
             commands::refresh_task_url,
             commands::restart_task,
             commands::set_task_rate_limit,
@@ -207,8 +213,13 @@ pub fn run() {
             commands::move_task,
             commands::pause_all,
             commands::resume_all,
+            commands::move_task_before,
+            commands::start_queue,
+            commands::stop_queue,
             commands::get_queues,
             commands::create_queue,
+            commands::rename_queue,
+            commands::delete_empty_queue,
             commands::set_queue_limit,
             commands::get_settings,
             commands::save_settings,

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type AfterDone, type BrowserStatus, type QueueInfo, type Schedule, type Settings, type ToolStatus } from "../api";
 import { formatBytes, parseRate, validTime } from "../format";
-import { categoryLabel, useT, type Key } from "../i18n";
+import { categoryLabel, isMac, useT, type Key } from "../i18n";
 import Modal from "./Modal";
 
 type Tab =
@@ -491,7 +491,7 @@ function Schedules({
               {t("whenDone")}
               <select value={sc.when_done} onChange={(e) => upd(i, { when_done: e.target.value as AfterDone })}>
                 {(Object.keys(doneKey) as AfterDone[]).map((d) => (
-                  <option key={d} value={d}>
+                  <option key={d} value={d} disabled={!isMac && (d === "sleep" || d === "shutdown")}>
                     {t(doneKey[d])}
                   </option>
                 ))}
@@ -529,7 +529,7 @@ function Schedules({
           {t("addSchedule")}
         </button>
       </div>
-      <p className="muted">{t("powerNote")}</p>
+      <p className="muted">{t(isMac ? "powerNote" : "platformPower")}</p>
     </div>
   );
 }

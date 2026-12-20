@@ -22,7 +22,7 @@ You need:
 - For the desktop app: macOS 13+ with the Xcode Command Line Tools (`xcode-select --install`). The Safari extension needs the full Xcode.
 - Optional: `ffmpeg` (video merge tests), `aria2c` (benchmarks), `yt-dlp`
 
-The engine, CLI, native host, test server and extension can be built and tested on Linux (`cargo test -p ydm-engine` and so on). Building the whole workspace there, including the app crate, needs the WebKitGTK development packages that Tauri requires on Linux. The app's Keychain, updater and Swift code only compile on macOS, so changes there are checked by CI.
+The [platform build notes](docs/workspace.md#source-builds) cover Windows and Ubuntu, including WebKitGTK dependencies. Use [the workspace smoke test](app/README.md) to check the built React app in isolated Chromium. Keep real browser profiles and download libraries out of test runs.
 
 ```sh
 git clone https://github.com/yukunliu110100001111/YDM.git

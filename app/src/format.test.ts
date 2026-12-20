@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  displayName, sourceHost, queueAnchor, canPause, canResume, recoveryHint,
   SpeedTracker,
   extractUrls,
   formatBytes,
@@ -26,7 +27,6 @@ const task = (over: Partial<TaskInfo>): TaskInfo => ({
   position: 1,
   status: "queued",
   connections: 8,
-  headers: [],
   rate_limit: 0,
   size: null,
   downloaded: 0,
@@ -216,5 +216,40 @@ describe("new download suggestions", () => {
     const edits = { name: "notes.pdf", dir: "/manual", category: "own" };
     expect(taskFields(url, capture, { url, probe }, edits)).toMatchObject(edits);
     expect(taskFields(url, capture, { url, media }, edits)).toMatchObject(edits);
+  });
+});
+
+describe("workspace", () => {
+  it("uses the queue's saved position, with stable IDs for either direction", () => {
+    const rows = [90, 12, 31, 4].map((id, i) => ({ task: task({ id, position: 4 - i }) }) as Row);
+    const ordered = sortRows(rows, "position", true);
+    expect(ordered.map(r => r.task.id)).toEqual([4, 31, 12, 90]);
+    expect(queueAnchor(ordered, 0, 1)).toBe(12);
+    expect(queueAnchor(ordered, 2, 0)).toBe(4);
+    expect(queueAnchor(ordered, 1, 3)).toBeNull();
+    expect(queueAnchor(ordered, 1, 1)).toBeUndefined();
+    expect(queueAnchor(ordered, -1, 1)).toBeUndefined();
+  });
+  it("separates active, retrying and actionable downloads", () => {
+    const waiting = task({ status: "failed", retry_at: 90210 });
+    expect(canPause(waiting)).toBe(true);
+    expect(canResume(waiting)).toBe(true);
+    expect(matchesView(waiting, { kind: "attention" })).toBe(false);
+    expect(matchesView(task({ status: "failed" }), { kind: "attention" })).toBe(true);
+    const expired = task({ status: "needs_refresh" });
+    expect(matchesView(expired, { kind: "attention" })).toBe(true);
+    expect(canResume(expired)).toBe(false);
+    expect(matchesView(task({}), { kind: "downloading" })).toBe(false);
+    expect(matchesView(task({ status: "downloading" }), { kind: "downloading" })).toBe(true);
+  });
+  it("displays portable file names and never includes credentials in source labels", () => {
+    expect(displayName(task({ target: "C:\\Users\\a\\video.mp4" }))).toBe("video.mp4");
+    expect(sourceHost("https://user:pass@files.test:443/a?secret=1#data")).toBe("files.test");
+    expect(sourceHost("secret")).toBe("—");
+  });
+  it("recommends specific recovery steps", () => {
+    expect(recoveryHint(task({ status: "failed", error: "checksum mismatch" }))).toBe("checkFailed");
+    expect(recoveryHint(task({ status: "failed", error: "No space left on device" }))).toBe("checkDisk");
+    expect(recoveryHint(task({ status: "needs_refresh" }))).toBe("refreshHint");
   });
 });

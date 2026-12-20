@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Category, QueueInfo, TaskInfo } from "../api";
-import type { View } from "../format";
+import { matchesView, type View } from "../format";
 import { categoryLabel, useT } from "../i18n";
 import Icon, { categoryIcon, type IconName } from "./Icon";
 
@@ -10,7 +10,7 @@ interface Props {
   queues: QueueInfo[];
   view: View;
   onView(v: View): void;
-  onNewQueue(name: string): void;
+  onNewQueue(): void;
 }
 
 const same = (a: View, b: View) => JSON.stringify(a) === JSON.stringify(b);
@@ -22,15 +22,14 @@ const same = (a: View, b: View) => JSON.stringify(a) === JSON.stringify(b);
  */
 export default function Sidebar({ tasks, categories, queues, view, onView, onNewQueue }: Props) {
   const t = useT();
-  const [naming, setNaming] = useState(false);
-  const [name, setName] = useState("");
-  const count = (f: (x: TaskInfo) => boolean) => tasks.filter(f).length;
-  const item = (v: View, icon: IconName, label: string, n: number) => {
+  const [showCategories, setShowCategories] = useState(true);
+  const item = (v: View, icon: IconName, label: string) => {
+    const n = tasks.filter(task => matchesView(task, v)).length;
     const active = same(v, view);
     return (
       <li key={JSON.stringify(v)}>
         <button
-          className={`source ${active ? "active" : ""}`}
+          className={`source ${v.kind} ${active ? "active" : ""}`}
           aria-current={active || undefined}
           onClick={() => onView(v)}
         >
@@ -43,77 +42,35 @@ export default function Sidebar({ tasks, categories, queues, view, onView, onNew
   };
   return (
     <nav className="sidebar">
-      <div className="sidebar-titlebar" data-tauri-drag-region="deep" />
+      <div className="sidebar-titlebar" data-tauri-drag-region="deep">
+        <span className="brand"><Icon name="arrowDown" size={20} /></span>YDM
+      </div>
       <ul>
-        {item({ kind: "all" }, "tray", t("all"), tasks.length)}
-        {item(
-          { kind: "unfinished" },
-          "arrowDownCircle",
-          t("unfinished"),
-          count((x) => x.status !== "completed"),
-        )}
-        {item(
-          { kind: "finished" },
-          "checkCircle",
-          t("finished"),
-          count((x) => x.status === "completed"),
-        )}
-      </ul>
-      <h4>{t("categories")}</h4>
-      <ul>
-        {categories.map((c) =>
-          item(
-            { kind: "category", id: c.id },
-            categoryIcon(c.id),
-            categoryLabel(t, c.id, c.name),
-            count((x) => x.category === c.id),
-          ),
-        )}
-        {item(
-          { kind: "category", id: "other" },
-          "folder",
-          t("other"),
-          count((x) => x.category === "other"),
-        )}
+        {item({ kind: "all" }, "tray", t("all"))}
+        {item({ kind: "downloading" }, "arrowDownCircle", t("downloading"))}
+        {item({ kind: "attention" }, "warning", t("attention"))}
+        {item({ kind: "finished" }, "checkCircle", t("finished"))}
+        {item({ kind: "unfinished" }, "clock", t("unfinished"))}
       </ul>
       <h4>{t("queues")}</h4>
       <ul>
-        {queues.map((q) =>
-          item(
-            { kind: "queue", id: q.id },
-            "list",
-            q.name,
-            count((x) => x.queue === q.id),
-          ),
-        )}
+        {queues.map((q) => item({ kind: "queue", id: q.id }, "list", q.name))}
         <li>
-          {naming ? (
-            <div className="source editing">
-              <Icon name="list" size={16} />
-              <input
-                autoFocus
-                placeholder={t("queueName")}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                onBlur={() => setNaming(false)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && name.trim()) {
-                    onNewQueue(name.trim());
-                    setName("");
-                    setNaming(false);
-                  } else if (e.key === "Escape") {
-                    setNaming(false);
-                  }
-                }}
-              />
-            </div>
-          ) : (
-            <button className="source muted" onClick={() => setNaming(true)}>
-              <Icon name="plusCircle" size={16} />
-              <span className="label">{t("newQueue")}</span>
-            </button>
-          )}
+          <button className="source muted" onClick={onNewQueue}>
+            <Icon name="plusCircle" size={16} />
+            <span className="label">{t("newQueue")}</span>
+          </button>
         </li>
+      </ul>
+      <h4><button className="category-toggle" aria-expanded={showCategories}
+        onClick={() => setShowCategories(!showCategories)}>
+        {t("categories")}<Icon name={showCategories ? "chevronUp" : "chevronDown"} size={14} />
+      </button></h4>
+      <ul hidden={!showCategories}>
+        {categories.map((c) =>
+          item({ kind: "category", id: c.id }, categoryIcon(c.id), categoryLabel(t, c.id, c.name)),
+        )}
+        {!categories.some(c => c.id === "other") && item({ kind: "category", id: "other" }, "folder", t("other"))}
       </ul>
     </nav>
   );

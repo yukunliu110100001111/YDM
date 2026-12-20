@@ -2,28 +2,23 @@
 
 use std::path::PathBuf;
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
+pub use engine::settings::data_dir;
 
-/// `~/Library/Application Support/YDM` on macOS.
-pub fn data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("YDM_DATA_DIR") {
-        return PathBuf::from(p);
-    }
-    if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/YDM")
-    } else {
-        home().join(".local/share/YDM")
-    }
+#[cfg(windows)]
+pub fn powershell() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
 /// `~/Library/Logs/YDM` on macOS (SPEC §2).
 pub fn log_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home().join("Library/Logs/YDM")
+    if cfg!(target_os = "macos") && std::env::var_os("YDM_DATA_DIR").is_none() {
+        std::env::home_dir()
+            .unwrap_or_default()
+            .join("Library/Logs/YDM")
     } else {
         data_dir().join("logs")
     }

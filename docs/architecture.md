@@ -35,7 +35,7 @@ flowchart TB
     files["target file (.part)"]
 
     ext -- "native messaging<br/>(u32 length + JSON)" --> host
-    host -- "Unix socket<br/>(JSON lines)" --> backend
+    host -- "Unix socket or Windows named pipe" --> backend
     sext -- "Unix socket" --> backend
     ui -- "Tauri commands / events" --> backend
     backend --> manager
@@ -127,10 +127,10 @@ State is saved about once a second (after `sync_data`), not on every chunk. On r
 `engine::manager::Manager` turns single downloads into persistent tasks:
 
 - Tasks, queues and per-segment progress live in SQLite (`manager::db`, `rusqlite` with the bundled SQLite), with schema migrations.
-- Each queue has its own concurrency limit. Tasks run in queue order and can be reordered.
+- Each queue has its own concurrency limit. The workspace sends a task ID and destination neighbour ID. SQLite applies both queue orders in one transaction. Deleted task and queue IDs have persistent high-water marks.
 - `Manager` emits events (status changes, progress) that the app forwards to the interface.
 - A manager holds an OS file lock on `<database>.manager.lock`. Only the owner recovers interrupted downloads and claims queued rows with conditional updates. CLI list commands use read-only snapshots. Workers signal all stop callers after persisting final state.
-- A refresh updates the URL, request context and queue state together. Saved segments retain their original URL until the new probe passes the identity checks. Partial files are locked and checked against the open handle before each save and publication.
+- The desktop checks a replacement URL without mutation and repeats the check at confirmation. Commit requires an unchanged task snapshot. Cross-origin changes discard inherited credentials. The worker rechecks saved file identity before writing.
 - Restart cleans up identified partial data. A completed file stays in place unless replacement was requested and verification succeeds.
 - The app uses the macOS Keychain when available. CLI credentials, fallback credentials when Keychain writes fail, and request headers can be stored in SQLite. Protect the database and its backups.
 - The manager tells the engine which targets belong to paused, queued or failed tasks (`TargetCheck`), so a new download doesn't take a file name that a paused task will need later.
@@ -156,11 +156,11 @@ Anything with DRM (SAMPLE-AES, FairPlay, Widevine, PlayReady, DASH `ContentProte
 | `commands` | Tauri commands called by the interface: tasks, queues, settings, probing, batch, site grabber, media inspection, open and reveal files. |
 | `lib` | App setup: one `Manager`, event forwarding, notifications, single instance, closing to the menu bar. |
 | `tray` | Menu bar item with the total speed, Pause All, Resume All and Quit. |
-| `ipc` | The Unix socket server (`~/Library/Application Support/YDM/ydm.sock`, mode 0600) that receives `hello`, `get_rules`, `download` and `download_many` from the browser. |
+| `ipc` | Unix socket (0600) or local Windows named pipe with per-launch credentials. Receives `hello`, `get_rules`, `download` and `download_many`. |
 | `browser` | Writes the native-messaging host manifests at startup and implements "Repair browser integration"; queues captured downloads until the window is ready. |
-| `power` | Detects sleep and wake by watching for wall-clock jumps and retries failed downloads after waking. |
+| `power` | Detects clock jumps and advances only pending automatic retries without resetting the retry budget. |
 | `scheduler` | Runs scheduled queues and the sleep, shut down or quit actions (with a 60-second countdown in the window). |
-| `clipboard` | Optional clipboard watcher (`pbpaste` once a second). |
+| `clipboard` | Optional platform reader for macOS, Windows, X11 or Wayland. |
 | `updater` | Checks GitHub Releases with `tauri-plugin-updater`; the public key is compiled in from `YDM_UPDATER_PUBKEY`. |
 | `keychain` | Secret store backed by the macOS Keychain. |
 | `logging` | `tracing` logs, rotated daily, in `~/Library/Logs/YDM/`. |
@@ -173,18 +173,18 @@ The interface (`app/src`) is React with TypeScript. It polls progress through a 
 ## Browser integration
 
 ```text
-extension ──native messaging──▶ ydm-native-host ──Unix socket──▶ YDM (ipc)
+extension ──native messaging──▶ ydm-native-host ──socket / pipe──▶ YDM (ipc)
 Safari extension ──SafariWebExtensionHandler.swift──▶ Unix socket ──▶ YDM (ipc)
 ```
 
 - **Extension** (`extension/src`): `background.js` captures downloads and runs the context menus and the native-messaging connection; `rules.js` has the pure capture logic (unit tested); `content.js` handles Option-click, collects links and shows the video button; `popup.*` and `links.*` are the popup and the link picker. The Chrome manifest contains a fixed `key`, so the extension ID is stable and matches `CHROME_EXTENSION_ID` in `native-host/src/install.rs` (a test checks this).
-- **Native host** (`native-host`): reads length-prefixed JSON from stdin (`framing`), checks the protocol version (`protocol`), forwards each message to the app's socket, and writes the reply back. If the app isn't running, it launches it with `open -g -b app.ydm.desktop` and waits up to 15 seconds. `install` writes and checks host manifests for Chrome, Chromium, Edge, Brave, Vivaldi and Firefox (only for browsers that are installed).
+- **Native host** handles length-prefixed JSON over standard I/O, checks the protocol version and forwards messages locally. A missing app can be launched from the same directory. See the [platform notes](workspace.md).
 - **Protocol:** every message carries a version `v`. `PROTOCOL_VERSION` is defined in both `native-host` and `extension/src/rules.js` and must change in both places. The messages are documented in [browser-integration.md](browser-integration.md) (in Chinese).
 - **Safari** has no `downloads` API or native messaging hosts, so the content script captures clicks on file links, and `safari/SafariWebExtensionHandler.swift` writes messages straight to the app's socket (with a sandbox exception for that folder).
 
 ## Testing
 
-`./scripts/check.sh` runs formatting, clippy (warnings are errors) and every Rust test; CI runs it on Apple Silicon and Intel macOS runners, then builds an unsigned universal DMG and the Safari app.
+`./scripts/check.sh` checks versions, builds and tests the UI and extensions, runs rustfmt and Clippy, and runs the Rust tests. CI includes macOS, Windows and Ubuntu jobs. Packaging and Safari builds run on macOS.
 
 - **`testserver`** generates file content deterministically from `(seed, offset)`, so tests can compare any range or whole file by SHA-256 without storing files. Query parameters simulate per-connection throttling, missing range support, missing or wrong `Content-Length`, dropped connections, slow starts, redirect chains, `429`/`503` with `Retry-After`, expiring links, files that change mid-download (new `ETag`), Basic and Digest auth, and HLS and DASH streams. It also acts as an HTTP proxy and ships an FTP server and a SOCKS5 proxy.
 - **Engine integration tests** run every feature against `testserver` and check results by SHA-256. A CLI test kills `ydm` with `SIGKILL` mid-download and checks that the rerun resumes and produces the right file.

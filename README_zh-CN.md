@@ -4,7 +4,7 @@
 
 # YDM
 
-**macOS 上的多线程下载管理器，体验对标 Internet Download Manager（IDM）。**
+**面向 macOS、Windows 和 Linux 的多连接下载管理器。**
 
 多连接加速 · 崩溃、睡眠、重启后续传 · 浏览器接管 · HLS/DASH 视频 · 队列与计划任务
 
@@ -20,15 +20,15 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/main-window-zh.png" alt="YDM 主窗口：左边是分类和队列，中间是下载列表，下方是每个连接的分段进度" width="860">
+  <img src="docs/images/workspace-zh.png" alt="YDM 主窗口：任务视图、下载列表和过期链接恢复面板" width="860">
 </p>
 
 > [!WARNING]
-> **YDM 还是早期预览版（0.1.0）。** 下面列出的功能都已实现，并且在 CI 里的 Apple Silicon 和 Intel Mac 上有测试覆盖，但实际使用还很少。发布的版本目前**没有签名和公证**，所以安装要多几步（见[安装](#安装)）。欢迎提 Bug。
+> **当前发布的 0.1.0 是未签名的 macOS 预览版。** 本分支的新版界面、恢复流程和队列管理尚未发布。Linux 已通过 Ubuntu ARM64 源码构建和桌面测试，Windows x64 已交叉构建，仍需真机验证。详见[跨平台构建和验证记录](docs/workspace.md)。
 
 ## 为什么做 YDM
 
-IDM 是 Windows 上最好用的下载工具之一，但它从来没有 Mac 版。YDM 想把同样的体验带到 macOS：
+YDM 将多连接下载、异常恢复和队列管理放在同一个工作区。
 
 - **服务器限速时下得更快。** 一个文件开多个连接，并在下载过程中动态切分剩余部分，效果和 IDM、`aria2c -x16` 相当。服务器单连接限速 1 MB/s 时，8 个连接能跑到约 8 MB/s（见[基准测试](docs/benchmarks.md)）。
 - **进度不会丢。** 每秒保存一次进度，崩溃、强制退出、睡眠、切换网络、重启之后都能接着下；链接过期时可以换一个新链接继续，已下载的部分保留。
@@ -53,8 +53,9 @@ IDM 是 Windows 上最好用的下载工具之一，但它从来没有 Mac 版�
 - 网页视频上浮出"下载此视频"按钮。**不支持也不会支持** DRM 保护的视频（Widevine、FairPlay、PlayReady），见 [docs/video.md](docs/video.md)。
 
 **任务管理**
-- 按文件类型自动分类，每类可设默认文件夹（规则可改）；可建多个队列，队列内拖动排序。
-- 计划任务：按时间和星期开始/停止队列，完成后可睡眠、关机或退出。
+- 按文件类型自动分类，每类可设默认文件夹（规则可改）；可建立、重命名和管理队列，调整并发、移动任务和手动排序。
+- 在「需要处理」查看已下载量和恢复建议。换链时先核验再继续，无法复用时可安全另存为新任务。
+- 计划任务：按时间和星期开始/停止队列，完成后可退出。睡眠和关机仅用于 macOS。
 - 批量下载模板，比如 `https://example.com/img[001-120].jpg`。
 - 站点抓取（抓出网页上所有 `zip`、`pdf` 等文件）、剪贴板监视（可选）、重复下载提示。
 
@@ -70,10 +71,10 @@ IDM 是 Windows 上最好用的下载工具之一，但它从来没有 Mac 版�
 <p align="center">
   <img src="docs/images/new-download-zh.png" alt="新建下载对话框：文件大小、是否支持续传、分类、连接数和队列" width="420">
   &nbsp;
-  <img src="docs/images/main-window-dark.png" alt="深色模式下的 YDM" width="420">
+  <img src="docs/images/queue-zh.png" alt="深色模式下的 YDM" width="420">
 </p>
 
-<sub>截图由应用的真实界面加示例数据渲染，窗口外框是模拟的，在 Mac 上的实际效果可能略有不同。</sub>
+<sub>工作区和队列截图由本分支的前端构建使用示例任务渲染。</sub>
 
 ## 安装
 
@@ -162,7 +163,7 @@ cd app && npx tauri dev       # 以开发模式运行应用
 ./scripts/bundle.sh           # 构建本机架构的 YDM.app 和 DMG（--universal 生成通用版）
 ```
 
-引擎、CLI、原生宿主和测试服务器在 Linux 上也能编译运行（见 [CONTRIBUTING.md](CONTRIBUTING.md)），桌面应用只面向 macOS。签名、公证和发布更新见 [docs/release.md](docs/release.md)。
+Windows 和 Linux 的构建命令见[源码构建](docs/workspace.md#source-builds)。macOS 签名、公证和发布更新见 [docs/release.md](docs/release.md)。
 
 ## 工作原理
 
@@ -208,7 +209,7 @@ flowchart LR
 任务和设置在 `~/Library/Application Support/YDM/`，日志在 `~/Library/Logs/YDM/`。需要登录的网站的密码存在 macOS 钥匙串里。
 
 **支持 Windows 或 Linux 吗？**
-引擎和 `ydm` 命令行在 Linux 上也能用；桌面应用和浏览器集成只支持 macOS，不支持 Windows。
+Ubuntu ARM64 已实测桌面、引擎和命令行，Windows x64 已交叉构建桌面、宿主和命令行，仍需真机测试。两个平台都还没有安装包，详见[跨平台验证记录](docs/workspace.md)。
 
 ## 文档
 

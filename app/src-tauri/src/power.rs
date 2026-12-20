@@ -1,8 +1,8 @@
-//! Resume downloads after the Mac wakes from sleep (SPEC §3.3).
+//! Resume downloads after the system wakes from sleep (SPEC §3.3).
 //!
 //! Detecting sleep without native notifications: a timer ticks every few
 //! seconds; if the wall clock jumped much further than the timer, the
-//! machine was asleep. Then failed tasks are retried right away instead of
+//! machine was asleep. Only pending retries run right away instead of
 //! waiting for the automatic retry delay. Network changes are covered by
 //! the engine's automatic retry of temporary errors.
 
@@ -22,8 +22,8 @@ pub fn spawn(manager: Manager) {
             let gap = now.duration_since(last).unwrap_or_default();
             last = now;
             if gap > JUMP {
-                tracing::info!(?gap, "woke from sleep, retrying failed downloads");
-                if let Err(e) = manager.retry_failed() {
+                tracing::info!(?gap, "woke from sleep, retrying transient failures");
+                if let Err(e) = manager.retry_pending_after_wake() {
                     tracing::warn!(error = %e, "retry after wake failed");
                 }
             }

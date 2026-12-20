@@ -6,7 +6,18 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ## [Unreleased]
 
+### Added
+
+- A desktop workspace with a Needs action view, compact rows, keyboard selection, transfer details and safe recovery options. A separate download preserves existing files even under the overwrite policy.
+- Queue start and pause controls, per-queue concurrency, task moves, manual ordering, renaming and guarded deletion of empty custom queues.
+- Windows x64 and Linux source builds, native paths and browser integration, platform clipboard readers, and Windows and Ubuntu CI jobs. See [platform coverage](docs/workspace.md).
+
 ### Fixed
+
+- A replacement link is verified before confirmation and checked again before committing. Waking advances only pending retries. Task lists omit request headers and diagnostic URLs omit credentials and signed queries.
+- Queue moves are transactional. Removed task and queue identifiers cannot be reused by stale operations.
+- Browser takeover waits for an acknowledgement before cancelling the original download. Failed handoffs resume it. Non-GET and explicitly single-use requests stay in the browser.
+- Filename handling accounts for Windows device names and bounds long extensions without looping.
 
 - Desktop actions only affect visible selections. Removal confirmations identify affected tasks. Stale URL probes cannot override the latest file name or media choice, and browser refreshes use the newly captured headers.
 - A scheduled power action requires successful work in an unchanged queue. YDM rechecks the plan and all pending downloads before the countdown expires.

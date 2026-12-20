@@ -119,6 +119,16 @@ pub struct AddTask {
     /// Replace an existing file with the same name instead of numbering.
     #[serde(default)]
     pub overwrite: bool,
+    /// An independent download after a failed link check must not replace a file.
+    #[serde(default)]
+    pub keep_existing: bool,
+}
+
+impl AddTask {
+    fn allow_overwrite(&self, policy: engine::settings::ConflictPolicy) -> bool {
+        !self.keep_existing
+            && (self.overwrite || policy == engine::settings::ConflictPolicy::Overwrite)
+    }
 }
 
 fn yes() -> bool {
@@ -133,6 +143,7 @@ pub fn add_task(state: State<'_, AppState>, task: AddTask) -> CmdResult<TaskId> 
 /// Shared by the `add_task` command and browser captures.
 pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
     let s = state.settings.read().map_err(err)?.clone();
+    let overwrite = task.allow_overwrite(s.on_conflict);
     let name = task
         .file_name
         .clone()
@@ -153,7 +164,6 @@ pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
         .map(str::parse::<engine::Checksum>)
         .transpose()
         .map_err(err)?;
-    let overwrite = task.overwrite || s.on_conflict == engine::settings::ConflictPolicy::Overwrite;
     let mut file_name = task.file_name.filter(|n| !n.trim().is_empty());
     if overwrite && file_name.is_none() && task.media.is_none() {
         // A fixed name makes the engine write to exactly that path.
@@ -200,6 +210,21 @@ pub async fn restart_task(state: State<'_, AppState>, id: TaskId) -> CmdResult<(
     state.manager.restart(id).await.map_err(err)
 }
 
+/// Read-only check. Never stop the task or replace its credentials here.
+#[tauri::command]
+pub async fn preview_refresh(
+    state: State<'_, AppState>,
+    id: TaskId,
+    url: String,
+    headers: Option<Vec<(String, String)>>,
+) -> CmdResult<engine::manager::RefreshPreview> {
+    state
+        .manager
+        .preview_refresh(id, &url, headers)
+        .await
+        .map_err(err)
+}
+
 #[tauri::command]
 pub async fn refresh_task_url(
     state: State<'_, AppState>,
@@ -209,7 +234,7 @@ pub async fn refresh_task_url(
 ) -> CmdResult<()> {
     state
         .manager
-        .refresh_with_headers(id, &url, headers)
+        .refresh_checked(id, &url, headers)
         .await
         .map_err(err)
 }
@@ -249,6 +274,29 @@ pub fn resume_all(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+pub fn move_task_before(
+    state: State<'_, AppState>,
+    id: TaskId,
+    queue: QueueId,
+    before: Option<TaskId>,
+) -> CmdResult<()> {
+    state
+        .manager
+        .move_task_before(id, queue, before)
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn start_queue(state: State<'_, AppState>, id: QueueId) -> CmdResult<usize> {
+    state.manager.start_queue(id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn stop_queue(state: State<'_, AppState>, id: QueueId) -> CmdResult<usize> {
+    state.manager.stop_queue(id).await.map_err(err)
+}
+
+#[tauri::command]
 pub fn get_queues(state: State<'_, AppState>) -> CmdResult<Vec<QueueInfo>> {
     state.manager.queues().map_err(err)
 }
@@ -259,10 +307,43 @@ pub fn create_queue(
     name: String,
     max_concurrent: usize,
 ) -> CmdResult<QueueId> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err("invalid queue name".into());
+    }
+    if state
+        .manager
+        .queues()
+        .map_err(err)?
+        .iter()
+        .any(|q| q.name.trim() == name)
+    {
+        return Err("queue_name_taken".into());
+    }
     state
         .manager
-        .create_queue(&name, max_concurrent)
+        .create_queue(name, max_concurrent.clamp(1, 32))
         .map_err(err)
+}
+
+#[tauri::command]
+pub fn rename_queue(state: State<'_, AppState>, id: QueueId, name: String) -> CmdResult<()> {
+    state.manager.rename_queue(id, &name).map_err(err)
+}
+
+#[tauri::command]
+pub fn delete_empty_queue(state: State<'_, AppState>, id: QueueId) -> CmdResult<()> {
+    // Even disabled schedules retain the queue ID. Hold the read lock through
+    // deletion so a concurrent settings save cannot attach a new schedule.
+    let settings = state.settings.read().map_err(err)?;
+    if settings
+        .schedules
+        .iter()
+        .any(|schedule| schedule.queue == id)
+    {
+        return Err("queue_scheduled".into());
+    }
+    state.manager.delete_empty_queue(id).map_err(err)
 }
 
 #[tauri::command]
@@ -271,6 +352,15 @@ pub fn set_queue_limit(
     id: QueueId,
     max_concurrent: usize,
 ) -> CmdResult<()> {
+    let max_concurrent = max_concurrent.clamp(1, 32);
+    if id == engine::DEFAULT_QUEUE {
+        // Startup uses settings as the source of truth for the main queue.
+        let mut settings = state.settings.write().map_err(err)?;
+        let mut updated = settings.clone();
+        updated.max_concurrent_downloads = max_concurrent;
+        updated.save(&crate::paths::settings_path()).map_err(err)?;
+        *settings = updated;
+    }
     state
         .manager
         .set_queue_limit(id, max_concurrent)
@@ -291,6 +381,15 @@ pub fn save_settings(
     mut settings: Settings,
 ) -> CmdResult<Settings> {
     settings.normalize();
+    let mut current = state.settings.write().map_err(err)?;
+    let queues = state.manager.queues().map_err(err)?;
+    if settings
+        .schedules
+        .iter()
+        .any(|s| !queues.iter().any(|q| q.id == s.queue))
+    {
+        return Err("A scheduled queue no longer exists".into());
+    }
     settings.save(&crate::paths::settings_path()).map_err(err)?;
     let m = &state.manager;
     m.engine()
@@ -302,8 +401,9 @@ pub fn save_settings(
     m.set_ffmpeg(settings.ffmpeg());
     m.set_ytdlp(settings.ytdlp());
     m.engine().set_proxy(settings.proxy.clone()).map_err(err)?;
+    *current = settings.clone();
+    drop(current);
     crate::apply_theme(&app, &settings.appearance);
-    *state.settings.write().map_err(err)? = settings.clone();
     crate::tray::relabel(&app);
     Ok(settings)
 }
@@ -372,19 +472,27 @@ pub fn find_duplicates(state: State<'_, AppState>, url: String) -> CmdResult<Vec
 }
 
 fn target_of(state: &State<'_, AppState>, id: TaskId) -> CmdResult<PathBuf> {
-    state
+    let path = state
         .manager
         .task(id)
         .map_err(err)?
         .and_then(|t| t.target)
-        .ok_or_else(|| "file not known yet".to_string())
+        .ok_or_else(|| "file not known yet".to_string())?;
+    // Pass absolute paths so a relative name cannot be a command switch.
+    std::path::absolute(path).map_err(err)
 }
 
 fn open_with(args: &[&std::ffi::OsStr]) -> CmdResult<()> {
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
+    let cmd = if cfg!(windows) {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| "missing Windows system directory".to_string())?
+            .join("explorer.exe")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/bin/open")
     } else {
-        "xdg-open"
+        PathBuf::from("xdg-open")
     };
     std::process::Command::new(cmd)
         .args(args)
@@ -399,12 +507,14 @@ pub fn open_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
     open_with(&[p.as_os_str()])
 }
 
-/// Show the file in Finder.
+/// Reveal the file in the platform file manager.
 #[tauri::command]
 pub fn reveal_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
     let p = target_of(&state, id)?;
     if cfg!(target_os = "macos") {
         open_with(&["-R".as_ref(), p.as_os_str()])
+    } else if cfg!(windows) {
+        open_with(&["/select,".as_ref(), p.as_os_str()])
     } else {
         let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or(p);
         open_with(&[dir.as_os_str()])
@@ -465,8 +575,8 @@ pub async fn inspect_media(
             {
                 Ok(info) => return Ok(Some(media_probe(&state, info)?)),
                 Err(e @ engine::Error::Drm(_)) => return Err(err(e)),
-                Err(e) => {
-                    tracing::info!(error = %e, "yt-dlp could not read the page");
+                Err(_) => {
+                    tracing::info!("yt-dlp could not read the page");
                     return Ok(None);
                 }
             }
@@ -502,4 +612,24 @@ pub async fn ffmpeg_status(state: State<'_, AppState>) -> CmdResult<ToolStatus> 
         None => None,
     };
     Ok(ToolStatus { path, version })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::settings::ConflictPolicy;
+
+    #[test]
+    fn separate_download_never_uses_overwrite_policy() {
+        let task = AddTask {
+            overwrite: true,
+            keep_existing: true,
+            ..Default::default()
+        };
+        assert!(!task.allow_overwrite(ConflictPolicy::Overwrite));
+        assert!(!task.allow_overwrite(ConflictPolicy::Ask));
+        let ordinary = AddTask::default();
+        assert!(ordinary.allow_overwrite(ConflictPolicy::Overwrite));
+        assert!(!ordinary.allow_overwrite(ConflictPolicy::Rename));
+    }
 }

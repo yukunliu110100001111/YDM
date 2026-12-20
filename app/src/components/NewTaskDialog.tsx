@@ -12,7 +12,7 @@ import {
   type Inspection,
   type TaskEdits,
 } from "../format";
-import { categoryLabel, useT } from "../i18n";
+import { categoryLabel, isMac, useT } from "../i18n";
 import Modal from "./Modal";
 
 interface Props {
@@ -23,6 +23,8 @@ interface Props {
   tasks?: TaskInfo[];
   settings: Settings;
   queues: QueueInfo[];
+  initialQueue?: number;
+  keepExisting?: boolean;
   onClose(): void;
   onAdded(): void;
   onRefresh?(id: number, url: string, headers: [string, string][]): void;
@@ -34,6 +36,8 @@ export default function NewTaskDialog({
   tasks = [],
   settings,
   queues,
+  initialQueue = 1,
+  keepExisting = false,
   onClose,
   onAdded,
   onRefresh,
@@ -42,7 +46,7 @@ export default function NewTaskDialog({
   const [url, setUrl] = useState(capture ? capture.url : urls.join("\n"));
   const [edits, setEdits] = useState<TaskEdits>({});
   const [connections, setConnections] = useState(settings.connections);
-  const [queue, setQueue] = useState(1);
+  const [queue, setQueue] = useState(initialQueue);
   const [start, setStart] = useState(true);
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [dups, setDups] = useState<TaskInfo[]>([]);
@@ -165,7 +169,7 @@ export default function NewTaskDialog({
     try {
       // Ask before replacing / renaming an existing file.
       const folder = dir || probe?.suggested_dir || settings.download_dir;
-      if (overwrite === undefined && single && name && !media && settings.on_conflict === "ask") {
+      if (!keepExisting && overwrite === undefined && single && name && !media && settings.on_conflict === "ask") {
         const exists = await api.fileExists(folder, name);
         if (version !== targetVersion.current) return;
         if (exists) {
@@ -180,6 +184,7 @@ export default function NewTaskDialog({
           category: category || null,
           connections,
           queue,
+          keep_existing: keepExisting,
           start,
           login,
         });
@@ -194,6 +199,7 @@ export default function NewTaskDialog({
           category: category || null,
           connections,
           queue,
+          keep_existing: keepExisting,
           start,
           headers: u === capture?.url ? capture.headers : [],
           media:
@@ -242,6 +248,7 @@ export default function NewTaskDialog({
           spellCheck={false}
         />
       </label>
+      {keepExisting && <p className="muted">{t("keepOriginal")}</p>}
       {source && (
         <p className="muted">
           {t("captured")}
@@ -362,6 +369,7 @@ export default function NewTaskDialog({
       </div>
       <details open={showLogin} onToggle={(e) => setShowLogin((e.target as HTMLDetailsElement).open)}>
         <summary>{t("login")}</summary>
+        {!isMac && <p className="warn">{t("dbWarning")}</p>}
         <div className="row">
           <label className="grow">
             {t("user")}

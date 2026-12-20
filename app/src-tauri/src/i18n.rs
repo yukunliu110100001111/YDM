@@ -9,6 +9,47 @@ pub enum Lang {
     Zh,
 }
 
+#[cfg(target_os = "macos")]
+fn system_locale() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn system_locale() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(crate::paths::powershell())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-UICulture).Name",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system_locale() -> Option<String> {
+    None
+}
+
+fn locale_is_chinese(locale: &str) -> bool {
+    locale
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|s| !s.is_empty())
+        .is_some_and(|s| s.eq_ignore_ascii_case("zh"))
+}
+
 fn system_is_chinese() -> bool {
     static ZH: OnceLock<bool> = OnceLock::new();
     *ZH.get_or_init(|| {
@@ -16,19 +57,10 @@ fn system_is_chinese() -> bool {
             .iter()
             .filter_map(|k| std::env::var(k).ok())
             .find(|v| !v.is_empty() && v != "C" && v != "POSIX");
-        let locale = from_env.or_else(|| {
-            // GUI apps on macOS usually have no LANG: ask the system.
-            let out = std::process::Command::new("defaults")
-                .args(["read", "-g", "AppleLanguages"])
-                .output()
-                .ok()?;
-            Some(String::from_utf8_lossy(&out.stdout).to_string())
-        });
-        locale.is_some_and(|l| {
-            l.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                .find(|s| !s.is_empty())
-                .is_some_and(|s| s.to_ascii_lowercase().starts_with("zh"))
-        })
+        from_env
+            .or_else(system_locale)
+            .as_deref()
+            .is_some_and(locale_is_chinese)
     })
 }
 
@@ -78,6 +110,15 @@ pub fn tr(lang: Lang, t: Text) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_parses_system_language_list_and_region_tags() {
+        assert!(locale_is_chinese("zh_CN.UTF-8"));
+        assert!(locale_is_chinese("zh-Hans-CN\r\n"));
+        assert!(locale_is_chinese("(\n  \"zh-Hant\", \"en\"\n)"));
+        assert!(!locale_is_chinese("(\n  \"en-GB\", \"zh-Hant\"\n)"));
+        assert!(!locale_is_chinese("C.UTF-8"));
+    }
 
     #[test]
     fn explicit_language_wins() {

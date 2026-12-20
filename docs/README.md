@@ -5,6 +5,7 @@
 - [User guide](user-guide.md): everything in the app, with shortcuts and troubleshooting
 - [Browser extension](browser-extension.md): install, privacy and troubleshooting for Chrome, Edge, Brave, Firefox and Safari
 - [CLI reference](cli.md): the `ydm` command line tool
+- [Desktop workspace and platform tests](workspace.md) · 桌面工作区与跨平台验证
 
 **For contributors**
 

@@ -20,7 +20,7 @@ export interface TaskInfo {
   position: number;
   status: TaskStatus;
   connections: number;
-  headers: [string, string][];
+  retry_at?: number | null;
   rate_limit: number;
   size: number | null;
   downloaded: number;
@@ -81,6 +81,13 @@ export interface TaskProgress {
   active_connections: number;
   parts_done: number;
   parts_total: number;
+}
+
+export interface RefreshPreview {
+  usable: boolean;
+  resumable_bytes: number;
+  reason: string | null;
+  server_size: number | null;
 }
 
 export interface QueueInfo {
@@ -213,6 +220,7 @@ export interface AddTask {
   login?: Login | null;
   checksum?: string | null;
   overwrite?: boolean;
+  keep_existing?: boolean;
 }
 
 /** A download captured from the browser, waiting for the dialog. */
@@ -249,19 +257,25 @@ export const api = {
   resumeTask: (id: number) => invoke<void>("resume_task", { id }),
   removeTask: (id: number, deleteFile: boolean) =>
     invoke<void>("remove_task", { id, deleteFile }),
+  previewRefresh: (id: number, url: string, headers?: [string, string][]) =>
+    invoke<RefreshPreview>("preview_refresh", { id, url, headers: headers ?? null }),
   refreshTaskUrl: (id: number, url: string, headers?: [string, string][]) =>
     invoke<void>("refresh_task_url", { id, url, headers: headers ?? null }),
   restartTask: (id: number) => invoke<void>("restart_task", { id }),
   setTaskRateLimit: (id: number, bps: number) => invoke<void>("set_task_rate_limit", { id, bps }),
   setTaskCategory: (id: number, category: string) =>
     invoke<void>("set_task_category", { id, category }),
-  moveTask: (id: number, queue: number, index: number) =>
-    invoke<void>("move_task", { id, queue, index }),
+  moveBefore: (id: number, queue: number, before: number | null) =>
+    invoke<void>("move_task_before", { id, queue, before }),
+  startQueue: (id: number) => invoke<number>("start_queue", { id }),
+  stopQueue: (id: number) => invoke<number>("stop_queue", { id }),
   pauseAll: () => invoke<void>("pause_all"),
   resumeAll: () => invoke<void>("resume_all"),
   getQueues: () => invoke<QueueInfo[]>("get_queues"),
   createQueue: (name: string, maxConcurrent: number) =>
     invoke<number>("create_queue", { name, maxConcurrent }),
+  renameQueue: (id: number, name: string) => invoke<void>("rename_queue", { id, name }),
+  deleteEmptyQueue: (id: number) => invoke<void>("delete_empty_queue", { id }),
   setQueueLimit: (id: number, maxConcurrent: number) =>
     invoke<void>("set_queue_limit", { id, maxConcurrent }),
   getSettings: () => invoke<Settings>("get_settings"),

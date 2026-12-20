@@ -4,7 +4,7 @@
 
 # YDM
 
-**A fast, native-feeling download manager for macOS, inspired by Internet Download Manager.**
+**A multi-connection download manager for macOS, Windows and Linux.**
 
 Multi-connection downloads · resume after crashes, sleep and reboots · browser takeover · HLS/DASH video · queues and schedules
 
@@ -20,15 +20,15 @@ Multi-connection downloads · resume after crashes, sleep and reboots · browser
 </div>
 
 <p align="center">
-  <img src="docs/images/main-window.png" alt="YDM main window: categories and queues on the left, the download list in the middle, and per-connection progress at the bottom" width="860">
+  <img src="docs/images/workspace-en.png" alt="YDM main window: download list, queues and link recovery" width="860">
 </p>
 
 > [!WARNING]
-> **YDM is an early preview (0.1.0).** Every feature below is implemented and covered by tests that run in CI on Apple Silicon and Intel Macs, but the app has had very little real-world use yet. Releases are **not signed or notarized** yet, so installing takes a few extra steps (see [Install](#install)). Bug reports are very welcome.
+> **The published 0.1.0 preview is an unsigned macOS build.** This branch includes an unreleased workspace and recovery flow. We tested the desktop app on Ubuntu ARM64 and cross-built the Windows x64 binaries. Windows runtime testing is still pending. See [source builds and platform coverage](docs/workspace.md).
 
 ## Why YDM?
 
-Internet Download Manager made Windows downloads fast and reliable for years, but it has never existed for the Mac. YDM brings the same idea to macOS:
+YDM brings transfer progress, recovery and queue controls into one workspace.
 
 - **Faster downloads from throttled servers.** YDM opens several connections to one file and splits the work between them on the fly, like IDM and `aria2c -x16`. With a 1 MB/s per-connection limit, 8 connections reach about 8 MB/s ([benchmarks](docs/benchmarks.md)).
 - **Nothing is lost.** Progress is saved every second. Downloads continue after a crash, a forced quit, sleep, a network change or a reboot, and an expired link can be replaced with a fresh one without starting over.
@@ -53,8 +53,9 @@ Internet Download Manager made Windows downloads fast and reliable for years, bu
 - A "Download this video" button on web video players. DRM-protected video (Widevine, FairPlay, PlayReady) is never downloaded. See [the DRM policy](docs/video.md).
 
 **Organizing**
-- Categories by file type, each with its own folder (editable rules), and several queues with drag-to-reorder.
-- Scheduled queues (start and stop times, days of the week), with sleep, shut down or quit when they finish.
+- Categories by file type, each with its own folder (editable rules), and queues with independent concurrency, manual ordering and task moves.
+- **Needs action** groups expired links and failures without pending retries. Verify a replacement link or save a separate download while keeping the original progress.
+- Scheduled queues (start and stop times, days of the week), with quit on completion. Sleep and shutdown are available on macOS.
 - Batch downloads from templates such as `https://example.com/img[001-120].jpg`.
 - A site grabber that collects every `zip`, `pdf` and so on from a page, an optional clipboard watcher, and duplicate detection.
 
@@ -70,10 +71,10 @@ Internet Download Manager made Windows downloads fast and reliable for years, bu
 <p align="center">
   <img src="docs/images/new-download.png" alt="New Download dialog with file size, resume support, category, connections and queue" width="420">
   &nbsp;
-  <img src="docs/images/main-window-dark.png" alt="YDM in dark mode" width="420">
+  <img src="docs/images/queue-en.png" alt="YDM in dark mode" width="420">
 </p>
 
-<sub>Screenshots are rendered from the app's real interface with sample data. The window chrome is simulated, so the look on an actual Mac may differ slightly.</sub>
+<sub>The workspace and queue screenshots show this branch with sample downloads.</sub>
 
 ## Install
 
@@ -162,7 +163,7 @@ cd app && npx tauri dev       # run the app in development mode
 ./scripts/bundle.sh           # build YDM.app and a DMG for this Mac (--universal for both architectures)
 ```
 
-The engine, CLI, native host and test server also build and run on Linux (see [CONTRIBUTING.md](CONTRIBUTING.md)). The desktop app targets macOS only. Signing, notarization and publishing updates are described in [docs/release.md](docs/release.md) (in Chinese).
+See [Windows and Linux source builds](docs/workspace.md#source-builds) for the other desktop targets. The macOS signing and release process is in [docs/release.md](docs/release.md).
 
 ## How it works
 
@@ -208,7 +209,7 @@ No, and it never will. DRM-protected streams are detected and refused. YDM does 
 Tasks and settings are in `~/Library/Application Support/YDM/` and logs in `~/Library/Logs/YDM/`. Passwords for sites that need a login are kept in the macOS Keychain.
 
 **Does it work on Windows or Linux?**
-The engine and the `ydm` CLI also run on Linux. The app and the browser integration are macOS only, and Windows isn't supported.
+The Linux desktop has been tested on Ubuntu ARM64. The Windows desktop, host and CLI cross-build for x64. Runtime checks and installers are still pending for Windows. See [platform coverage](docs/workspace.md).
 
 ## Documentation
 

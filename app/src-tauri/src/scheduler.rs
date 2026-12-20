@@ -113,11 +113,22 @@ fn still_valid(app: &AppHandle, completed: &mut Completion) -> bool {
         })
 }
 
+fn supports_countdown(action: AfterDone, macos: bool) -> bool {
+    match action {
+        AfterDone::Quit => true,
+        AfterDone::Nothing => false,
+        AfterDone::Sleep | AfterDone::Shutdown => macos,
+    }
+}
+
 fn start_countdown(app: &AppHandle, mut completed: Completion) {
-    if !still_valid(app, &mut completed) || app.get_webview_window("main").is_none() {
+    let action = completed.action();
+    if !supports_countdown(action, cfg!(target_os = "macos"))
+        || !still_valid(app, &mut completed)
+        || app.get_webview_window("main").is_none()
+    {
         return;
     }
-    let action = completed.action();
     let pending = app.state::<Pending>();
     let Some(token) = pending.begin() else {
         return;
@@ -164,6 +175,7 @@ fn start_countdown(app: &AppHandle, mut completed: Completion) {
 
 fn perform(app: &AppHandle, action: AfterDone) -> Result<(), String> {
     tracing::info!(?action, "running when-done action");
+    #[cfg(target_os = "macos")]
     let run = |cmd: &str, args: &[&str]| -> Result<(), String> {
         let st = std::process::Command::new(cmd)
             .args(args)
@@ -175,13 +187,19 @@ fn perform(app: &AppHandle, action: AfterDone) -> Result<(), String> {
     };
     match action {
         AfterDone::Nothing => Ok(()),
-        AfterDone::Sleep => run("pmset", &["sleepnow"]),
+        #[cfg(not(target_os = "macos"))]
+        AfterDone::Sleep | AfterDone::Shutdown => {
+            Err("power action unavailable on this platform".into())
+        }
+        #[cfg(target_os = "macos")]
+        AfterDone::Sleep => run("/usr/bin/pmset", &["sleepnow"]),
+        #[cfg(target_os = "macos")]
         AfterDone::Shutdown => {
             // We already verified that no work is active. RunEvent::Exit
             // shuts the manager down if macOS actually exits. An Automation
             // denial or a cancelled shutdown must not stop future downloads.
             run(
-                "osascript",
+                "/usr/bin/osascript",
                 &["-e", "tell application \"System Events\" to shut down"],
             )
         }
@@ -201,6 +219,18 @@ pub fn cancel_power_action(pending: tauri::State<'_, Pending>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_macos_advertises_power_commands() {
+        for action in [AfterDone::Sleep, AfterDone::Shutdown] {
+            assert!(!supports_countdown(action, false));
+            assert!(supports_countdown(action, true));
+        }
+        for macos in [false, true] {
+            assert!(supports_countdown(AfterDone::Quit, macos));
+            assert!(!supports_countdown(AfterDone::Nothing, macos));
+        }
+    }
 
     #[test]
     fn cancellation_and_replacement_win_over_a_stale_timer() {

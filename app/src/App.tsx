@@ -10,6 +10,8 @@ import {
 } from "./api";
 import {
   SpeedTracker,
+  canPause,
+  canResume,
   displayName,
   emptyKind,
   extractUrls,
@@ -27,25 +29,30 @@ import { I18nContext, resolveLang, translator, viewLabel } from "./i18n";
 import Icon from "./components/Icon";
 import Sidebar from "./components/Sidebar";
 import Toolbar, { SEARCH_ID } from "./components/Toolbar";
+import QueueDialog from "./components/QueueDialog";
+import QueueBar from "./components/QueueBar";
 import TaskTable from "./components/TaskTable";
 import DetailPanel from "./components/DetailPanel";
 import NewTaskDialog from "./components/NewTaskDialog";
 import SettingsDialog from "./components/SettingsDialog";
 import GrabDialog from "./components/GrabDialog";
-import { ConfirmRemoveDialog, RefreshDialog } from "./components/SmallDialogs";
+import { ConfirmRemoveDialog, RefreshDialog, RestartDialog } from "./components/SmallDialogs";
 
 type Dialog =
   | { kind: "none" }
-  | { kind: "new"; urls: string[]; capture?: Capture }
+  | { kind: "new"; urls: string[]; capture?: Capture; separateQueue?: number }
   | { kind: "settings" }
   | { kind: "grab" }
   | { kind: "remove"; tasks: TaskInfo[] }
-  | { kind: "refresh"; id: number };
+  | { kind: "queue"; queue?: QueueInfo }
+  | { kind: "restart"; task: TaskInfo }
+  | { kind: "refresh"; task: TaskInfo; url?: string; headers?: [string, string][] };
 
 export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [tasks, setTasks] = useState<TaskInfo[]>([]);
-  const [queues, setQueues] = useState<QueueInfo[]>([]);
+  const [compact, setCompact] = useState(() => localStorage.getItem("ydm.compact") === "1");
+  const [rawQueues, setQueues] = useState<QueueInfo[]>([]);
   const [progress, setProgress] = useState<Map<number, TaskProgress>>(new Map());
   const [speeds, setSpeeds] = useState<Map<number, number>>(new Map());
   const [view, setView] = useState<View>({ kind: "all" });
@@ -59,20 +66,41 @@ export default function App() {
   const [power, setPower] = useState<{ action: PowerCountdown["action"]; until: number } | null>(null);
   const [now, setNow] = useState(Date.now());
   const [update, setUpdate] = useState<string | null>(null);
+  const [queueBusy, setQueueBusy] = useState(false);
   const tracker = useRef(new SpeedTracker());
 
   const t = useMemo(() => translator(resolveLang(settings?.language ?? "")), [settings?.language]);
 
+  const queues = useMemo(() => rawQueues.map(q =>
+    q.id === 1 && q.name === "main" ? { ...q, name: t("defaultQueue") } : q,
+  ), [rawQueues, t]);
+
   const report = useCallback((e: unknown) => setError(String(e)), []);
-  const reload = useCallback(() => {
-    api.getTasks().then(setTasks).catch(report);
-    api.getQueues().then(setQueues).catch(report);
+  const revision = useRef(0);
+  const reload = useCallback(async () => {
+    const current = ++revision.current;
+    try {
+      const [list, queues] = await Promise.all([api.getTasks(), api.getQueues()]);
+      if (current === revision.current) {
+        setTasks(list);
+        setQueues(queues);
+      }
+    } catch (e) {
+      if (current === revision.current) report(e);
+    }
   }, [report]);
 
   useEffect(() => {
     api.getSettings().then(setSettings).catch(report);
     reload();
-    const un = api.onTaskEvent(() => reload());
+    // Batch event bursts (such as queue stop) without starving new updates.
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    const un = api.onTaskEvent(() => {
+      pending ??= setTimeout(() => {
+        pending = undefined;
+        reload();
+      }, 40);
+    });
     // Browser captures queue up in the app until the window shows them.
     const fetchCaptures = () =>
       api
@@ -86,6 +114,7 @@ export default function App() {
       setPower(c ? { action: c.action, until: Date.now() + c.seconds * 1000 } : null),
     );
     return () => {
+      clearTimeout(pending);
       un.then((f) => f());
       unCap.then((f) => f());
       unPower.then((fs) => fs.forEach((f) => f()));
@@ -149,10 +178,10 @@ export default function App() {
   const rows: Row[] = useMemo(() => {
     const list = viewTasks
       .map((task) => {
-        const p = progress.get(task.id);
+        const p = task.status === "downloading" ? progress.get(task.id) : undefined;
         const downloaded = p?.downloaded ?? task.downloaded;
         const total = p?.total ?? task.size;
-        const speed = speeds.get(task.id) ?? 0;
+        const speed = p ? speeds.get(task.id) ?? 0 : 0;
         const eta = total != null && speed > 0 ? (total - downloaded) / speed : Infinity;
         return { task, name: displayName(task), downloaded, total, speed, eta };
       })
@@ -162,6 +191,11 @@ export default function App() {
 
   const selected = visibleSelection(rows, selection);
   const selectedIds = [...selected];
+  const chosen = rows.filter(r => selected.has(r.task.id)).map(r => r.task);
+  const pausable = chosen.filter(canPause);
+  const resumable = chosen.filter(canResume);
+  const queue = view.kind === "queue" ? queues.find(q => q.id === view.id) : undefined;
+  const manual = !!queue && sort.key === "position" && !search.trim();
   const current = selectedIds.length === 1 ? rows.find((r) => r.task.id === selectedIds[0]) : undefined;
   // A task can leave a filtered list while its removal is being confirmed.
   // Never apply an old confirmation to a changed selection, even for one render.
@@ -182,12 +216,21 @@ export default function App() {
     .filter(Boolean)
     .join(" · ");
 
-  const act = (f: () => Promise<unknown>) => f().then(reload).catch(report);
-  const pauseSel = () => act(() => Promise.all(selectedIds.map(api.pauseTask)));
-  const resumeSel = () => act(() => Promise.all(selectedIds.map(api.resumeTask)));
+  const act = (f: () => Promise<unknown>) => f().catch(report).then(reload);
+  const changeQueue = async (action: () => Promise<unknown>) => {
+    if (queueBusy) return;
+    setQueueBusy(true);
+    try {
+      await act(action);
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+  const pauseSel = () => act(() => Promise.all(pausable.map(x => api.pauseTask(x.id))));
+  const resumeSel = () => act(() => Promise.all(resumable.map(x => api.resumeTask(x.id))));
   const removeSel = () => {
     if (selected.size) {
-      setDialog({ kind: "remove", tasks: rows.filter((r) => selected.has(r.task.id)).map((r) => r.task) });
+      setDialog({ kind: "remove", tasks: chosen });
     }
   };
 
@@ -197,7 +240,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (dialog.kind !== "none") {
-        if (e.key === "Escape") setDialog({ kind: "none" });
+        if (e.key === "Escape" && dialog.kind !== "refresh") setDialog({ kind: "none" });
         return;
       }
       const target = e.target as HTMLElement;
@@ -229,11 +272,8 @@ export default function App() {
         removeSel();
       } else if (e.key === " ") {
         e.preventDefault();
-        const anyRunning = selectedIds.some((id) => {
-          const s = tasks.find((x) => x.id === id)?.status;
-          return s === "downloading" || s === "queued";
-        });
-        if (anyRunning) pauseSel();
+        if (pausable.length) pauseSel();
+        else if (current?.task.status === "needs_refresh") setDialog({ kind: "refresh", task: current.task });
         else resumeSel();
       } else if (e.key === "Enter" && current) {
         if (current.task.status === "completed") act(() => api.openFile(current.task.id));
@@ -255,7 +295,18 @@ export default function App() {
     if (urls.length) openNew(urls);
   };
 
-  if (!settings) return <div className="loading">YDM</div>;
+  if (!settings) return (
+    <div className="loading">
+      {error ? <div role="alert">
+        <p>{error}</p>
+        <button onClick={() => {
+          setError(null);
+          api.getSettings().then(setSettings).catch(report);
+          reload();
+        }}>{t("retryNow")}</button>
+      </div> : "YDM"}
+    </div>
+  );
 
   return (
     <I18nContext.Provider value={t}>
@@ -279,18 +330,25 @@ export default function App() {
           view={view}
           onView={(v) => {
             setView(v);
+            if (v.kind === "queue") setSort({ key: "position", asc: true });
+            else if (sort.key === "position") setSort({ key: "added", asc: false });
             setSearch("");
           }}
-          onNewQueue={(name) => act(() => api.createQueue(name, 3))}
+          onNewQueue={() => setDialog({ kind: "queue" })}
         />
         <div className="main">
           <Toolbar
+            compact={compact}
+            onDensity={() => {
+              localStorage.setItem("ydm.compact", compact ? "0" : "1");
+              setCompact(!compact);
+            }}
             title={viewLabel(t, view, settings.categories, queues)}
             subtitle={subtitle}
             search={search}
             onSearch={setSearch}
-            canPause={selectedIds.length > 0}
-            canResume={selectedIds.length > 0}
+            canPause={pausable.length > 0}
+            canResume={resumable.length > 0}
             canRemove={selectedIds.length > 0}
             onAdd={() => openNew()}
             onPause={pauseSel}
@@ -347,7 +405,23 @@ export default function App() {
             </div>
           )}
           <div className="content">
+            {queue && <QueueBar
+              queue={queue}
+              tasks={viewTasks}
+              filtered={!!search.trim()}
+              manual={manual}
+              busy={queueBusy}
+              onEdit={() => setDialog({ kind: "queue", queue })}
+              onManual={() => setSort({ key: "position", asc: true })}
+              onStart={() => changeQueue(() => api.startQueue(queue.id))}
+              onStop={() => changeQueue(() => api.stopQueue(queue.id))}
+              onLimit={n => changeQueue(async () => {
+                await api.setQueueLimit(queue.id, n);
+                setSettings(await api.getSettings());
+              })}
+            />}
             <TaskTable
+              compact={compact}
               empty={emptyKind(tasks.length, rows.length, search)}
               query={search}
               onAdd={() => openNew()}
@@ -357,24 +431,32 @@ export default function App() {
               onSelect={setSelected}
               sort={sort}
               onSort={setSort}
-              reorderQueue={view.kind === "queue" ? view.id : null}
-              onReorder={(id, index) => view.kind === "queue" && act(() => api.moveTask(id, view.id, index))}
+              reorder={manual}
+              busy={queueBusy}
+              onReorder={(id, before) => queue && changeQueue(() => api.moveBefore(id, queue.id, before))}
               onOpen={(r) =>
                 r.task.status === "completed"
                   ? act(() => api.openFile(r.task.id))
                   : r.task.status === "needs_refresh"
-                    ? setDialog({ kind: "refresh", id: r.task.id })
+                    ? setDialog({ kind: "refresh", task: r.task })
                     : undefined
               }
             />
             {rows.length > 0 && (
               <DetailPanel
+                key={current?.task.id}
                 row={current}
-                progress={current ? progress.get(current.task.id) : undefined}
+                selected={chosen}
+                queues={queues}
+                busy={queueBusy}
+                onMove={(id, q) => changeQueue(() => api.moveBefore(id, q, null))}
+                onResume={resumeSel}
+                onPause={pauseSel}
+                progress={current?.task.status === "downloading" ? progress.get(current.task.id) : undefined}
                 onOpen={(id) => act(() => api.openFile(id))}
                 onReveal={(id) => act(() => api.revealFile(id))}
-                onRefresh={(id) => setDialog({ kind: "refresh", id })}
-                onRestart={(id) => act(() => api.restartTask(id))}
+                onRefresh={task => setDialog({ kind: "refresh", task })}
+                onRestart={task => setDialog({ kind: "restart", task })}
                 onRateLimit={(id, bps) => act(() => api.setTaskRateLimit(id, bps))}
               />
             )}
@@ -386,11 +468,43 @@ export default function App() {
           </div>
         )}
         {dragging && <div className="drop-overlay">{t("dropHint")}</div>}
+        {dialog.kind === "queue" && (
+          <QueueDialog
+            queue={dialog.queue}
+            queues={queues}
+            removable={!!dialog.queue && !tasks.some(x => x.queue === dialog.queue?.id)
+              && !settings.schedules.some(s => s.queue === dialog.queue?.id)}
+            onClose={() => setDialog({ kind: "none" })}
+            onSave={name => {
+              setDialog({ kind: "none" });
+              changeQueue(async () => {
+                if (dialog.queue) return api.renameQueue(dialog.queue.id, name);
+                const id = await api.createQueue(name, 3);
+                setView({ kind: "queue", id });
+                setSort({ key: "position", asc: true });
+                setSearch("");
+              });
+            }}
+            onDelete={() => {
+              const id = dialog.queue?.id;
+              if (!id) return;
+              setDialog({ kind: "none" });
+              changeQueue(async () => {
+                await api.deleteEmptyQueue(id);
+                setView({ kind: "all" });
+                setSort({ key: "added", asc: false });
+                setSearch("");
+              });
+            }}
+          />
+        )}
         {dialog.kind === "new" && (
           <NewTaskDialog
             urls={dialog.urls}
             capture={dialog.capture}
-            tasks={tasks}
+            initialQueue={dialog.separateQueue ?? (dialog.capture ? undefined : queue?.id)}
+            keepExisting={dialog.separateQueue != null}
+            tasks={dialog.separateQueue != null ? [] : tasks}
             settings={settings}
             queues={queues}
             onClose={() => setDialog({ kind: "none" })}
@@ -399,8 +513,8 @@ export default function App() {
               reload();
             }}
             onRefresh={(id, url, headers) => {
-              setDialog({ kind: "none" });
-              act(() => api.refreshTaskUrl(id, url, headers));
+              const task = tasks.find(x => x.id === id);
+              if (task) setDialog({ kind: "refresh", task, url, headers });
             }}
           />
         )}
@@ -411,6 +525,7 @@ export default function App() {
             onClose={() => setDialog({ kind: "none" })}
             onSaved={(s) => {
               setSettings(s);
+              reload();
               setDialog({ kind: "none" });
             }}
           />
@@ -442,11 +557,30 @@ export default function App() {
         )}
         {dialog.kind === "refresh" && (
           <RefreshDialog
+            task={dialog.task}
+            initial={dialog.url}
+            headers={dialog.headers}
+            onSeparate={url => setDialog({
+              kind: "new", urls: [url], separateQueue: dialog.task.queue,
+              capture: url === dialog.url && dialog.headers ? {
+                url, headers: dialog.headers, file_name: null, file_size: null,
+                page_url: null, media: null, mime: null, title: null,
+              } : undefined,
+            })}
             onCancel={() => setDialog({ kind: "none" })}
-            onConfirm={(url) => {
-              const id = dialog.id;
+            onSaved={() => {
               setDialog({ kind: "none" });
-              act(() => api.refreshTaskUrl(id, url));
+              reload();
+            }}
+          />
+        )}
+        {dialog.kind === "restart" && (
+          <RestartDialog
+            task={dialog.task}
+            onCancel={() => setDialog({ kind: "none" })}
+            onConfirm={() => {
+              setDialog({ kind: "none" });
+              act(() => api.restartTask(dialog.task.id));
             }}
           />
         )}
