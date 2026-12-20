@@ -2,15 +2,25 @@
 //! crash or reboot. Phase 2 moves this into SQLite.
 
 use std::{
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    io::{self, Read, Write},
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, progress::SegmentState};
+use crate::{Error, Result, file_identity::Identity, progress::SegmentState};
 
 pub const STATE_VERSION: u32 = 1;
+
+/// A symlink, hard link or reparse point cannot grant access to a partial.
+pub(crate) fn sidecar_identity(path: &Path) -> io::Result<Option<Identity>> {
+    match Identity::at(path, false) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -21,6 +31,9 @@ pub struct SavedState {
     pub size: u64,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Identity of the open writer. Old version-1 sidecars did not carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_stamp: Option<String>,
     pub segments: Vec<SegmentState>,
 }
 
@@ -31,11 +44,17 @@ impl SavedState {
 
     /// Read state from `path`. `Ok(None)` if the file does not exist.
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        let data = match fs::read(path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(id) = sidecar_identity(path)? else {
+            return Ok(None);
         };
+        let mut file = fs::File::open(path)?;
+        if Identity::opened(&file, false)? != id {
+            return Err(Error::State(
+                "resume state replaced while opening it".into(),
+            ));
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
         let s: SavedState = serde_json::from_slice(&data)
             .map_err(|e| Error::State(format!("{}: {e}", path.display())))?;
         if s.version != STATE_VERSION {
@@ -67,17 +86,40 @@ impl SavedState {
     /// half-written state file.
     pub fn save(&self, path: &Path) -> Result<()> {
         let data = serde_json::to_vec(self).map_err(|e| Error::State(e.to_string()))?;
-        let tmp = tmp_path(path);
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        let previous = sidecar_identity(path)?;
+        // Never open a pre-existing temporary path for writing. It may be
+        // an unrelated file, a symlink, or a hard link to someone else's data.
+        for n in 0..10_000 {
+            let tmp = path.with_added_extension(format!("tmp{n}"));
+            let mut opts = fs::File::options();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = match opts.open(&tmp) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let written = file.write_all(&data);
+            if Identity::opened(&file, false)? != Identity::at(&tmp, false)? {
+                return Err(Error::State("temporary resume state was replaced".into()));
+            }
+            let result = written.and_then(|_| {
+                if sidecar_identity(path)? != previous {
+                    return Err(io::Error::other("resume state replaced while saving"));
+                }
+                fs::rename(&tmp, path)
+            });
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            return result.map_err(Into::into);
+        }
+        Err(Error::TargetBusy(path.to_owned()))
     }
-}
-
-fn tmp_path(p: &Path) -> PathBuf {
-    let mut s = p.as_os_str().to_os_string();
-    s.push(".tmp");
-    PathBuf::from(s)
 }
 
 #[cfg(test)]
@@ -91,6 +133,7 @@ mod tests {
             size: 100,
             etag: Some("\"e\"".into()),
             last_modified: None,
+            file_stamp: None,
             segments: vec![
                 SegmentState {
                     start: 0,

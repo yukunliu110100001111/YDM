@@ -130,6 +130,7 @@ export interface Settings {
   use_ytdlp: boolean;
   ytdlp_path: string;
   proxy: ProxySettings;
+  proxy_password_saved?: boolean;
   schedules: Schedule[];
   on_conflict: ConflictPolicy;
   check_updates: boolean;
@@ -279,7 +280,8 @@ export const api = {
   setQueueLimit: (id: number, maxConcurrent: number) =>
     invoke<void>("set_queue_limit", { id, maxConcurrent }),
   getSettings: () => invoke<Settings>("get_settings"),
-  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  saveSettings: (settings: Settings, clearProxyPassword = false) =>
+    invoke<Settings>("save_settings", { settings, clearProxyPassword }),
   defaultCategories: () => invoke<Category[]>("default_categories"),
   findDuplicates: (url: string) => invoke<TaskInfo[]>("find_duplicates", { url }),
   openFile: (id: number) => invoke<void>("open_file", { id }),

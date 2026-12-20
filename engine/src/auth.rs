@@ -8,7 +8,7 @@
 //! parallel segment connections each send a fresh response.
 
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
@@ -56,9 +56,9 @@ impl Credentials {
     }
 }
 
-/// Where a password lives: in the database row (`keychain = false`) or in
-/// the app's [`SecretStore`] (macOS Keychain), with an empty `password` here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Legacy database representation. Protected rows use a distinct shape so
+/// old clients do not resolve credentials using a recycled numeric task ID.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StoredAuth {
     pub user: String,
     #[serde(default)]
@@ -67,12 +67,139 @@ pub struct StoredAuth {
     pub keychain: bool,
 }
 
-/// Secure storage for task passwords (the desktop app uses the macOS
-/// Keychain). Keys look like `task-42`.
+impl std::fmt::Debug for StoredAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredAuth")
+            .field("keychain", &self.keychain)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Secure storage for task credentials. New records have an opaque key.
+/// The legacy `task-42` format is only read during migration.
 pub trait SecretStore: Send + Sync {
     fn set(&self, key: &str, secret: &str) -> crate::Result<()>;
     fn get(&self, key: &str) -> crate::Result<Option<String>>;
     fn delete(&self, key: &str) -> crate::Result<()>;
+}
+
+/// Credentials and all request headers are written and verified together.
+/// No Debug implementation: this type must never be logged.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RequestSecrets {
+    pub origin: String,
+    pub auth: Option<Credentials>,
+    pub headers: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CredentialRecord<T> {
+    owner: String,
+    #[serde(flatten)]
+    data: T,
+}
+
+impl RequestSecrets {
+    pub fn from_request(
+        url: &str,
+        auth: Option<Credentials>,
+        headers: Vec<(String, String)>,
+    ) -> crate::Result<(String, Self)> {
+        let parsed = Url::parse(url).map_err(|e| crate::Error::InvalidUrl(e.to_string()))?;
+        if parsed.username().is_empty() && parsed.password().is_some() {
+            return Err(crate::Error::InvalidUrl(
+                "password requires a user name".into(),
+            ));
+        }
+        let embedded = Credentials::from_url(&parsed);
+        let clean = if embedded.is_some() {
+            strip_credentials(&parsed).to_string()
+        } else {
+            url.into()
+        };
+        Ok((
+            clean,
+            Self {
+                origin: parsed.origin().ascii_serialization(),
+                auth: auth.filter(|c| !c.user.is_empty()).or(embedded),
+                headers,
+            },
+        ))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.auth.is_none() && self.headers.is_empty()
+    }
+}
+
+/// Only compatibility constructors for in-memory databases permit local credentials.
+#[derive(Clone)]
+pub(crate) enum SecretMode {
+    Local,
+    Protected(Option<Arc<dyn SecretStore>>),
+}
+
+pub(crate) fn credential_error() -> crate::Error {
+    crate::Error::State("credential_store_unavailable".into())
+}
+
+impl SecretMode {
+    pub fn require(&self) -> crate::Result<&dyn SecretStore> {
+        match self {
+            Self::Protected(Some(store)) => Ok(store.as_ref()),
+            _ => Err(credential_error()),
+        }
+    }
+
+    pub fn read(&self, key: &str) -> crate::Result<String> {
+        self.require()?
+            .get(key)
+            .map_err(|_| credential_error())?
+            .ok_or_else(credential_error)
+    }
+
+    pub fn load(&self, key: &str, owner: &str, url: &str) -> crate::Result<RequestSecrets> {
+        if !valid_task_key(key) {
+            return Err(credential_error());
+        }
+        let record: CredentialRecord<RequestSecrets> =
+            serde_json::from_str(&self.read(key)?).map_err(|_| credential_error())?;
+        let parsed = Url::parse(url).map_err(|_| credential_error())?;
+        if record.owner != owner
+            || record.data.is_empty()
+            || parsed.origin().ascii_serialization() != record.data.origin
+        {
+            return Err(credential_error());
+        }
+        Ok(record.data)
+    }
+
+    pub fn write_verified(
+        &self,
+        key: &str,
+        owner: String,
+        data: &RequestSecrets,
+    ) -> crate::Result<()> {
+        let store = self.require()?;
+        let payload = serde_json::to_string(&CredentialRecord { owner, data })
+            .map_err(|_| credential_error())?;
+        if store.set(key, &payload).is_err() || self.read(key).as_ref().ok() != Some(&payload) {
+            self.remove(key);
+            return Err(credential_error());
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, key: &str) {
+        if valid_task_key(key) && self.require().and_then(|store| store.delete(key)).is_err() {
+            tracing::warn!("could not remove superseded task credentials");
+        }
+    }
+}
+
+fn valid_task_key(key: &str) -> bool {
+    key.strip_prefix("task-v2-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// `url` without user name and password.

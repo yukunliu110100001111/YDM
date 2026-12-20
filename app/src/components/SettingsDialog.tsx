@@ -39,6 +39,8 @@ export default function SettingsDialog({
 }) {
   const t = useT();
   const [s, setS] = useState<Settings>(structuredClone(settings));
+  const [clearPassword, setClearPassword] = useState(false);
+  const sameProxy = s.proxy.url.trim() === settings.proxy.url && s.proxy.username === settings.proxy.username;
   const [tab, setTab] = useState<Tab>("general");
   const [rate, setRate] = useState(s.global_rate_limit ? formatBytes(s.global_rate_limit) : "0");
   const [error, setError] = useState<string | null>(null);
@@ -58,9 +60,9 @@ export default function SettingsDialog({
       return;
     }
     api
-      .saveSettings({ ...s, global_rate_limit: bps })
+      .saveSettings({ ...s, global_rate_limit: bps }, clearPassword)
       .then(onSaved)
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(String(e).includes("credential_store_unavailable") ? t("unlockStore") : String(e)));
   };
 
   const num = (k: "connections" | "max_concurrent_downloads" | "max_connections_per_host" | "max_retries", max: number) => (
@@ -173,23 +175,35 @@ export default function SettingsDialog({
                     value={s.proxy.url}
                     placeholder="socks5h://127.0.0.1:1080"
                     spellCheck={false}
-                    onChange={(e) => set("proxy", { ...s.proxy, url: e.target.value })}
+                    onChange={(e) => { setClearPassword(false); set("proxy", { ...s.proxy, url: e.target.value }); }}
                   />
                 </label>
                 <div className="row">
                   <label className="grow">
                     {t("user")}
-                    <input value={s.proxy.username} onChange={(e) => set("proxy", { ...s.proxy, username: e.target.value })} />
+                    <input value={s.proxy.username} onChange={(e) => { setClearPassword(false); set("proxy", { ...s.proxy, username: e.target.value }); }} />
                   </label>
                   <label className="grow">
                     {t("password")}
                     <input
                       type="password"
+                      autoComplete="new-password"
+                      disabled={clearPassword}
+                      placeholder={sameProxy && s.proxy_password_saved && !clearPassword ? t("savedPassword") : ""}
                       value={s.proxy.password}
                       onChange={(e) => set("proxy", { ...s.proxy, password: e.target.value })}
                     />
                   </label>
                 </div>
+                {s.proxy_password_saved && (sameProxy ? (
+                  <label>
+                    <input type="checkbox" checked={clearPassword} onChange={(e) => {
+                      setClearPassword(e.target.checked);
+                      if (e.target.checked) set("proxy", { ...s.proxy, password: "" });
+                    }} />
+                    {t("clearPassword")}
+                  </label>
+                ) : <p className="warn">{t("changedProxy")}</p>)}
                 <p className="muted">{t("proxyHint")}</p>
               </>
             )}

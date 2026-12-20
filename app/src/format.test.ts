@@ -250,6 +250,7 @@ describe("workspace", () => {
   it("recommends specific recovery steps", () => {
     expect(recoveryHint(task({ status: "failed", error: "checksum mismatch" }))).toBe("checkFailed");
     expect(recoveryHint(task({ status: "failed", error: "No space left on device" }))).toBe("checkDisk");
+    expect(recoveryHint(task({ status: "failed", error: "credential_store_unavailable" }))).toBe("unlockStore");
     expect(recoveryHint(task({ status: "needs_refresh" }))).toBe("refreshHint");
   });
 });

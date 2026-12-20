@@ -130,6 +130,10 @@ ydm task [--db FILE] <COMMAND>
 Persistent downloads and queues, stored in SQLite, the same way the app manages them. Unlike `ydm download`, tasks survive across runs and can be organized in queues.
 
 > The default database is shared with the app (`~/Library/Application Support/YDM/ydm.db` on macOS, `~/.local/share/YDM/ydm.db` by default on Linux, `%LOCALAPPDATA%\YDM\ydm.db` on Windows). Use `--db` or `YDM_DB` for a separate list. Only one manager may edit or run a database at once. While the app or a runner owns it, `list` and `queues` still work as read-only snapshots. Use the owning app for changes or stop the running CLI with Ctrl-C.
+
+Persistent tasks store logins and all request headers in the OS credential store. On Linux, install the D-Bus development headers to build and use a running Secret Service provider in the same login session. Headless workers without a provider can still run public tasks. When you see `credential_store_unavailable`, unlock the store and retry. Credentials belong to the original database path, task and origin. A copied database needs fresh credentials. Older macOS task-number entries are read only for the default library. See [migration notes](platforms.md).
+
+Direct `ydm download` accepts login details for the current process. The sidecar omits URL user information. Supply the same login again to resume. URLs can contain access tokens in their queries, so protect sidecars and database backups. On Windows, if a legacy partial lacks a verified file ID, preserve both `.part` and `.ydm` and use a different output name.
 >
 > Downloads progress while the desktop app or `ydm task run` is active. The run command waits through scheduled retries. It exits with code 1 if a task in that run failed or needs a new link. Earlier failures outside the batch do not affect its exit code.
 

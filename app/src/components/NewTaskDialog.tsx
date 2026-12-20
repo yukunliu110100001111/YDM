@@ -12,7 +12,7 @@ import {
   type Inspection,
   type TaskEdits,
 } from "../format";
-import { categoryLabel, isMac, useT } from "../i18n";
+import { categoryLabel, useT } from "../i18n";
 import Modal from "./Modal";
 
 interface Props {
@@ -213,7 +213,7 @@ export default function NewTaskDialog({
       }
       if (version === targetVersion.current) onAdded();
     } catch (e) {
-      if (version === targetVersion.current) setError(String(e));
+      if (version === targetVersion.current) setError(String(e).includes("credential_store_unavailable") ? t("unlockStore") : String(e));
     } finally {
       setSubmitting(false);
     }
@@ -369,7 +369,7 @@ export default function NewTaskDialog({
       </div>
       <details open={showLogin} onToggle={(e) => setShowLogin((e.target as HTMLDetailsElement).open)}>
         <summary>{t("login")}</summary>
-        {!isMac && <p className="warn">{t("dbWarning")}</p>}
+        <p className="muted">{t("secureLogin")}</p>
         <div className="row">
           <label className="grow">
             {t("user")}

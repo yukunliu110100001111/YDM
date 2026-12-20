@@ -55,7 +55,7 @@ YDM checks the address right away and shows the size, whether the server support
 - **Category**, which is picked automatically from the file extension.
 - **Connections**: 1 to 32 (8 by default). More connections help when the server limits the speed of each connection. Some servers allow only a few connections, and YDM backs off automatically when they push back.
 - **Queue** and **Start immediately**. Untick it to add the download paused, for example to start it later with a [schedule](#scheduled-downloads).
-- **Login**: a user name and password for HTTP Basic or Digest, or FTP. This section opens by itself when the server answers `401`. The app uses the macOS Keychain when available. If saving there fails, the password can be stored in YDM's database. Protect local data and backups.
+- **Login**: a user name and password for HTTP Basic or Digest, or FTP. This section opens by itself when the server answers `401`. The desktop app and persistent CLI share Keychain, Windows Credential Manager or Linux Secret Service. If your store is locked, unlock it and retry. A missing credential stops the affected task before it contacts the server. To replace a lost login, capture the link again in the browser or explicitly choose to verify a new link without the old headers. Keep backups private because download URLs can contain tokens.
 - **Checksum**: paste `sha256:<hex>`, `md5:<hex>` or just the hex value. YDM verifies the temporary file first. A mismatch fails the download and keeps a copy at a free name for inspection.
 
 If the server does not support resuming, the dialog says so. Such downloads use a single connection and start over if they are interrupted.
@@ -159,7 +159,7 @@ Open with **⌘,** or the gear button.
 - **Global speed limit** for all downloads together, such as `2M` (0 means unlimited). Changes apply immediately.
 
 ### Network
-- **Proxy:** use the system proxy settings (default, including `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`), no proxy, or a manual proxy: `http://`, `https://`, `socks5://` or `socks5h://` (`socks5h` resolves host names through the proxy), with an optional user name and password. New downloads use the new proxy immediately; running connections switch when they reconnect.
+- **Proxy:** use the system proxy settings (default, including `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`), no proxy, or a manual proxy: `http://`, `https://`, `socks5://` or `socks5h://` (`socks5h` resolves host names through the proxy), with an optional user name and password. Leave the password blank to keep it for the same address and username. Use **Remove saved password** to clear it. Changing either the address or the username drops the old password. The saved value is never returned to the settings form. If the app cannot read a configured proxy login, it stops before starting downloads. Unlock the store and reopen YDM. New tasks use the new proxy immediately.
 
 ### Categories
 - The extensions and folder of each category. See [Categories and queues](#categories-and-queues).
@@ -219,7 +219,7 @@ The table below covers macOS. See [Windows and Linux paths and storage](workspac
 | Socket the browser extension talks to | `~/Library/Application Support/YDM/ydm.sock` |
 | Logs (one file per day) | `~/Library/Logs/YDM/` |
 | Unfinished downloads | next to the final file, as `name.ext.part` (video: a `name.mp4.ydm-media/` folder) |
-| Passwords | macOS Keychain, service `YDM`, with local database fallback |
+| Passwords and request headers | System credential store, service `YDM`. See [migration notes](platforms.md). |
 
 `YDM_DATA_DIR` moves the data folder (useful for testing).
 

@@ -14,7 +14,9 @@ function fixtures(lang) {
   const categories = ["compressed", "documents", "video", "music", "programs"].map(id =>
     ({ id, name: id, dir: folder, extensions: [] }));
   const settings = { language: lang, appearance: "light", connections: 8, max_concurrent_downloads: 3,
-    download_dir: folder, categories, schedules: [], use_ytdlp: false, on_conflict: "overwrite" };
+    download_dir: folder, categories, schedules: [], use_ytdlp: false, on_conflict: "overwrite",
+    proxy_password_saved: true, global_rate_limit: 0, max_connections_per_host: 16, max_retries: 8,
+    proxy: { mode: "manual", url: "http://127.0.0.1:8000", username: "test", password: "" } };
   const tasks = names.map((name, i) => {
     const host = ["archive", "research", "video", "audio", "apps", "assets", "files", "media"][i];
     const status = ["downloading", "downloading", "needs_refresh", "paused", "queued", "completed", "failed", "completed"][i];
@@ -38,6 +40,9 @@ function fixtures(lang) {
       switch (key) {
         case "plugin:event|listen": return args.handler;
         case "get_settings": return settings;
+        case "save_settings":
+          window.actions.push({ key, args });
+          return { ...args.settings, proxy_password_saved: !args.clearProxyPassword };
         case "get_tasks": return [...tasks].reverse();
         case "get_queues": return [
           { id: 1, name: "main", max_concurrent: 3 },
@@ -53,7 +58,9 @@ function fixtures(lang) {
                 ({ start: j * chunk, end: (j + 1) * chunk, pos: j * chunk + downloaded / 8 })) };
           });
         case "preview_refresh": {
-          const usable = args.url === "https://video.example.test/file?version=2";
+          const locked = args.url.endsWith("version=locked");
+          if (locked && args.headers == null) throw new Error("credential_store_unavailable");
+          const usable = locked || args.url === "https://video.example.test/file?version=2";
           return { usable, server_size: primary.size, resumable_bytes: usable ? primary.downloaded : 0,
             reason: usable ? null : "remote_changed" };
         }
@@ -126,7 +133,15 @@ async function run(browser, lang) {
   await find(".modal input").fill("https://video.example.test/file?version=3");
   assert.equal(await find(".modal .verified").count(), 0);
   assert.ok(!(await actions()).some(a => a.key === "refresh_task_url"));
-  await page.keyboard.press("Escape");
+  await find(".modal input").fill("https://video.example.test/file?version=locked");
+  await find(".modal .primary").click();
+  await find(".modal .warn").waitFor();
+  await find('.modal input[type="checkbox"]').check();
+  await find(".modal .primary").click();
+  await find(".modal .verified").waitFor();
+  await find(".modal .primary").click();
+  await page.waitForFunction(() => window.actions.some(a => a.key === "refresh_task_url"));
+  assert.deepEqual((await actions()).at(-1).args.headers, []);
   await find(".source.queue").first().click();
   const buttons = find(".tr").first().locator(".order-buttons button");
   await buttons.last().click();
@@ -145,6 +160,23 @@ async function run(browser, lang) {
   assert.ok(await find(".tbody").evaluate(el => el.scrollWidth <= el.clientWidth));
   await page.getByRole("button", { name: lang === "zh" ? "紧凑列表" : "Compact rows" }).click();
   assert.equal(await find(".tr").first().evaluate(el => el.offsetHeight), 32);
+  await page.getByRole("button", { name: lang === "zh" ? "设置" : "Settings", exact: true }).click();
+  await page.getByRole("button", { name: lang === "zh" ? "网络" : "Network", exact: true }).click();
+  const password = find('.modal input[type="password"]');
+  assert.equal(await password.inputValue(), "");
+  assert.ok(await password.getAttribute("placeholder"));
+  const endpoint = find('.modal input[placeholder^="socks5h"]');
+  await endpoint.fill("http://127.0.0.1:8001");
+  await find(".modal .warn").waitFor();
+  assert.equal(await password.getAttribute("placeholder"), "");
+  await endpoint.fill("http://127.0.0.1:8000");
+  await page.getByRole("checkbox", { name: lang === "zh" ? "清除已保存的密码" : "Remove saved password" }).check();
+  assert.ok(await password.isDisabled());
+  await find(".modal .primary").click();
+  await page.waitForFunction(() => window.actions.some(a => a.key === "save_settings"));
+  const saved = (await actions()).find(a => a.key === "save_settings").args;
+  assert.equal(saved.clearProxyPassword, true);
+  assert.equal(saved.settings.proxy.password, "");
   assert.deepEqual(errors, []);
   await context.close();
   console.log("Workspace passed", lang);

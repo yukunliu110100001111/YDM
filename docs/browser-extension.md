@@ -106,7 +106,7 @@ Messages carry a protocol version. If YDM and the extension don't speak the same
 
 Everything stays on your Mac. The extension talks only to YDM through the browser's native messaging (or, in Safari, through YDM's local socket, which only your user account can open). It has no analytics and sends nothing to any server.
 
-For each captured download, the extension sends YDM the address, file name, size and type if known, the page address and referrer, the browser's user agent, and **the cookies the browser has for that download address**. YDM needs the cookies to download files that require you to be logged in, and it keeps them with the download.
+For each captured download, the extension sends YDM the address, file name, size and type if known, the page address and referrer, the browser's user agent, and **the cookies the browser has for that download address**. YDM needs the cookies for authenticated downloads. In current source builds, saved request headers and cookies go to the operating system credential store. If it is unavailable, adding the task fails. Unlock the store or start a Linux Secret Service provider, then capture the link again. The database still contains the original path and query string. Keep signed URLs and backups private.
 
 Why the extension asks for each permission:
 

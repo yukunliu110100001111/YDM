@@ -338,7 +338,11 @@ async fn cancel_then_resume_produces_correct_file() {
     let dir = tempdir("pause");
     let size = 2 * 1024 * 1024;
     // 4 connections at 256 KiB/s each → ~2 s total.
-    let url = format!("{}/file?size={size}&seed=14&rate=256K&name=p.bin", s.url());
+    let clean = format!(
+        "{}/file?size={size}&seed=14&rate=256K&name=p.bin&auth=basic",
+        s.url()
+    );
+    let url = clean.replacen("://", "://ydm:secret@", 1);
     let mut req = request(url.clone(), &dir);
     req.connections = 4;
     let progress = Progress::new();
@@ -355,6 +359,12 @@ async fn cancel_then_resume_produces_correct_file() {
     assert!(matches!(err, Error::Cancelled), "{err}");
 
     let saved = SavedState::load(&dir.join("p.bin.ydm")).unwrap().unwrap();
+    assert_eq!(saved.url, clean);
+    assert!(
+        !std::fs::read_to_string(dir.join("p.bin.ydm"))
+            .unwrap()
+            .contains("secret")
+    );
     let before = saved.downloaded();
     assert!(before > 0 && before < size, "downloaded {before}");
     assert_eq!(saved.segments.len(), 4);

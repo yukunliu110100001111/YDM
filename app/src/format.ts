@@ -363,6 +363,7 @@ export function recoveryHint(task: TaskInfo) {
   if (task.status !== "failed") return null;
   if (task.retry_at != null) return "autoRetry";
   const reason = task.error ?? "";
+  if (reason.includes("credential_store_unavailable")) return "unlockStore";
   if (/checksum|hash mismatch|remote (file |resource )?changed/i.test(reason)) return "checkFailed";
   if (/space left|disk full|os error 112\b/i.test(reason)) return "checkDisk";
   if (/permission|access is denied|read.only/i.test(reason)) return "checkPermission";

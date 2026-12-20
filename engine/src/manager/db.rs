@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     category      TEXT NOT NULL DEFAULT 'other',
     media         TEXT,
     auth          TEXT,
+    credential_ref TEXT,
     checksum      TEXT,
     file_stamp    TEXT,
     overwrite     INTEGER NOT NULL DEFAULT 0
@@ -77,7 +78,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    for col in ["media", "auth", "checksum", "file_stamp"] {
+    for col in ["media", "auth", "checksum", "file_stamp", "credential_ref"] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} TEXT"), [])?;
         }
@@ -88,7 +89,36 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // Older versions replaced the URL or headers without rotating the
+    // reference, making the new manager replay a stale request on upgrade.
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS protect_task_request
+         BEFORE UPDATE OF url, headers, auth ON tasks
+         WHEN OLD.credential_ref IS NOT NULL AND NEW.credential_ref IS OLD.credential_ref
+         BEGIN SELECT RAISE(ABORT, 'protected request requires a new credential reference'); END;",
+    )?;
     Ok(())
+}
+
+// Old clients deserialize StoredAuth and interpret keychain=true as
+// permission to fetch task-N. Never publish that shape for a protected row.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProtectedLogin {
+    protected_user: String,
+}
+
+fn encode_auth(auth: Option<&crate::auth::StoredAuth>) -> Result<Option<String>> {
+    auth.map(|auth| {
+        if auth.keychain {
+            serde_json::to_string(&ProtectedLogin {
+                protected_user: auth.user.clone(),
+            })
+        } else {
+            serde_json::to_string(auth)
+        }
+    })
+    .transpose()
+    .map_err(|_| crate::auth::credential_error())
 }
 
 pub(crate) fn now() -> i64 {
@@ -120,6 +150,7 @@ pub(crate) struct NewRow<'a> {
     pub category: &'a str,
     pub media: Option<&'a super::MediaSpec>,
     pub auth: Option<&'a crate::auth::StoredAuth>,
+    pub secret_ref: Option<&'a str>,
     pub checksum: Option<&'a crate::Checksum>,
     pub overwrite: bool,
 }
@@ -129,48 +160,30 @@ pub(super) enum Placement {
     Before(Option<TaskId>),
 }
 
+/// Read old request fields exactly, including invalid data. Migration must
+/// never replace a parse error with an empty password or header list.
+pub(super) struct LegacyRequest {
+    pub id: TaskId,
+    pub url: String,
+    pub state_url: Option<String>,
+    pub auth: Option<String>,
+    pub headers: String,
+}
+
 /// A path is not a permanent file identity. For a live partial only the
 /// file identity and preallocated length are stable across crash recovery.
 /// For completed files, also protect in-place edits since completion.
 fn file_stamp(path: &Path, finished: bool) -> Option<String> {
-    let m = path.symlink_metadata().ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
-        }
-    }
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        if m.nlink() != 1 {
-            return None;
-        }
-        format!("{}:{}", m.dev(), m.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = format!("{:?}", m.created().ok()?);
-    let modified = if finished {
-        m.modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_nanos()
-    } else {
-        0
-    };
-    Some(format!("{identity}:{}:{modified}", m.len()))
+    use crate::file_identity::Identity;
+    Identity::at(path, finished).ok().map(Identity::stamp)
 }
 
 /// Thread-safe handle to the database.
 #[derive(Debug)]
 pub struct Db {
     conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+    scope: String,
 }
 
 impl Db {
@@ -179,7 +192,7 @@ impl Db {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        Self::init(conn, Some(path.canonicalize()?))
     }
 
     /// Inspect an existing database without running migrations or crash recovery.
@@ -189,23 +202,35 @@ impl Db {
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Self::wrap(conn, Some(path.canonicalize()?))
+    }
+
+    fn wrap(conn: Connection, path: Option<PathBuf>) -> Result<Arc<Self>> {
+        use sha2::{Digest, Sha256};
+        // A scope read from an imported database would let the copy access
+        // or delete credentials owned by the original installation.
+        let scope = match &path {
+            Some(p) => crate::auth::hex(&Sha256::digest(p.as_os_str().as_encoded_bytes())),
+            None => conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
+        };
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
+            path,
+            scope,
         }))
+    }
+
+    pub(super) fn credential_owner(&self, id: TaskId) -> String {
+        format!("{}:{}", self.scope, id.0)
     }
 
     /// Keep a separate advisory lock file. SQLite owns its own locking
     /// protocol. The OS releases this lock even when a downloader is killed.
     pub(super) fn claim_manager(&self) -> Result<Option<std::fs::File>> {
-        let Some(path) = self
-            .lock()
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-        else {
+        let Some(path) = &self.path else {
             return Ok(None);
         };
-        let mut name = path.canonicalize()?.into_os_string();
+        let mut name = path.as_os_str().to_owned();
         name.push(".manager.lock");
         let file = std::fs::File::options()
             .create(true)
@@ -223,13 +248,14 @@ impl Db {
     }
 
     pub fn open_in_memory() -> Result<Arc<Self>> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Arc<Self>> {
+    fn init(conn: Connection, path: Option<PathBuf>) -> Result<Arc<Self>> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
@@ -237,9 +263,7 @@ impl Db {
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')",
             [],
         )?;
-        Ok(Arc::new(Self {
-            conn: Mutex::new(conn),
-        }))
+        Self::wrap(conn, path)
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -363,18 +387,96 @@ impl Db {
 
     // ---- tasks -----------------------------------------------------------
 
-    pub(crate) fn insert_task(&self, t: &NewRow<'_>) -> Result<TaskId> {
+    pub(super) fn fresh_secret_key(&self) -> Result<String> {
+        Ok(self.lock().query_row(
+            "SELECT 'task-v2-' || lower(hex(randomblob(16)))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn legacy_requests(&self, id: Option<TaskId>) -> Result<Vec<LegacyRequest>> {
+        let c = self.lock();
+        let mut stmt = c.prepare(
+            "SELECT id, url, state_url, auth, headers FROM tasks
+             WHERE credential_ref IS NULL AND (?1 IS NULL OR id=?1)
+               AND (auth IS NOT NULL OR headers<>'[]' OR instr(url,'@')>0 OR instr(state_url,'@')>0)",
+        )?;
+        let rows = stmt.query_map([id.map(|id| id.0)], |r| {
+            Ok(LegacyRequest {
+                id: TaskId(r.get(0)?),
+                url: r.get(1)?,
+                state_url: r.get(2)?,
+                auth: r.get(3)?,
+                headers: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Atomically replace only the row whose original values were verified.
+    pub(super) fn protect_legacy_request(
+        &self,
+        old: &LegacyRequest,
+        url: &str,
+        state_url: Option<&str>,
+        auth: Option<&crate::auth::StoredAuth>,
+        key: Option<&str>,
+    ) -> Result<()> {
+        let auth = encode_auth(auth)?;
+        let changed = self.lock().execute(
+            "UPDATE tasks SET url=?6, state_url=?7, auth=?8, headers='[]', credential_ref=?9
+             WHERE id=?1 AND url=?2 AND state_url IS ?3 AND auth IS ?4 AND headers=?5 AND credential_ref IS NULL",
+            params![old.id.0, old.url, old.state_url, old.auth, old.headers, url, state_url, auth, key],
+        )?;
+        if changed != 1 {
+            return Err(Error::State("task_changed".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_legacy_request(&self, id: TaskId) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tasks SET status='failed', retry_at=NULL, error=?2
+             WHERE id=?1 AND credential_ref IS NULL
+               AND (status='queued' OR (status='failed' AND retry_at IS NOT NULL))",
+            params![id.0, crate::auth::credential_error().to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_credentials(&self) {
+        // A separate read-only snapshot may temporarily prevent truncation.
+        let result = self
+            .lock()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+        if !matches!(result, Ok(0)) {
+            tracing::warn!("could not truncate SQLite WAL after credential migration");
+        }
+    }
+
+    /// Called while holding the manager's add lock. No placeholder row is
+    /// visible to the scheduler while the credential provider is in use.
+    pub(super) fn next_task_id(&self) -> Result<TaskId> {
+        Ok(self.lock().query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(id) FROM tasks), 0),
+                        COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                  WHERE key='highest_deleted_task'), 0)) + 1",
+            [],
+            |r| Ok(TaskId(r.get(0)?)),
+        )?)
+    }
+
+    pub(crate) fn insert_task(&self, id: TaskId, t: &NewRow<'_>) -> Result<TaskId> {
         let headers = serde_json::to_string(t.headers).map_err(|e| Error::State(e.to_string()))?;
         let media = t
             .media
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| Error::State(e.to_string()))?;
-        let auth = t
-            .auth
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| Error::State(e.to_string()))?;
+        let auth = encode_auth(t.auth)?;
         let checksum = t.checksum.map(ToString::to_string);
         let c = self.lock();
         let pos: f64 = c.query_row(
@@ -385,13 +487,10 @@ impl Db {
         // SQLite normally recycles the highest deleted rowid. A delayed
         // command (including a move relative to an anchor) must never be
         // applied to a different task. This also covers pre-existing tables.
-        c.execute(
+        let changed = c.execute(
             "INSERT INTO tasks (id, url, dir, file_name, queue_id, position, status, connections,
-                                headers, created_at, category, media, auth, checksum, overwrite)
-             VALUES (MAX(COALESCE((SELECT MAX(id) FROM tasks), 0),
-                         COALESCE((SELECT CAST(value AS INTEGER) FROM meta
-                                   WHERE key='highest_deleted_task'), 0)) + 1,
-                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                headers, created_at, category, media, auth, checksum, overwrite, credential_ref)
+             VALUES (?16, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 t.url,
                 t.dir.to_string_lossy(),
@@ -406,9 +505,14 @@ impl Db {
                 media,
                 auth,
                 checksum,
-                t.overwrite
+                t.overwrite,
+                t.secret_ref,
+                id.0
             ],
         )?;
+        if changed != 1 {
+            return Err(Error::State("could not save task".into()));
+        }
         Ok(TaskId(c.last_insert_rowid()))
     }
 
@@ -426,6 +530,18 @@ impl Db {
             }
         }
         let status: String = r.get("status")?;
+        let secret_ref: Option<String> = migrated(r, "credential_ref", None)?;
+        let auth_user = migrated::<Option<String>>(r, "auth", None)?.and_then(|value| {
+            if secret_ref.is_some() {
+                serde_json::from_str::<ProtectedLogin>(&value)
+                    .ok()
+                    .map(|a| a.protected_user)
+            } else {
+                serde_json::from_str::<crate::auth::StoredAuth>(&value)
+                    .ok()
+                    .map(|a| a.user)
+            }
+        });
         Ok(TaskInfo {
             id: TaskId(r.get("id")?),
             url: r.get("url")?,
@@ -437,6 +553,7 @@ impl Db {
             status: TaskStatus::parse(&status).unwrap_or(TaskStatus::Failed),
             connections: r.get::<_, i64>("connections")? as usize,
             headers: serde_json::from_str(&headers).unwrap_or_default(),
+            secret_ref,
             rate_limit: r.get::<_, i64>("rate_limit")? as u64,
             size: r.get::<_, Option<i64>>("size")?.map(|v| v as u64),
             downloaded: r.get::<_, i64>("downloaded")? as u64,
@@ -448,9 +565,7 @@ impl Db {
             category: migrated(r, "category", "other".to_string())?,
             media: migrated::<Option<String>>(r, "media", None)?
                 .and_then(|m| serde_json::from_str(&m).ok()),
-            auth_user: migrated::<Option<String>>(r, "auth", None)?
-                .and_then(|a| serde_json::from_str::<crate::auth::StoredAuth>(&a).ok())
-                .map(|c| c.user),
+            auth_user,
             checksum: migrated::<Option<String>>(r, "checksum", None)?.and_then(|c| c.parse().ok()),
             overwrite: migrated(r, "overwrite", false)?,
         })
@@ -463,16 +578,9 @@ impl Db {
             .lock()
             .query_row("SELECT auth FROM tasks WHERE id = ?1", [id.0], |r| r.get(0))
             .optional()?;
-        Ok(a.flatten().and_then(|a| serde_json::from_str(&a).ok()))
-    }
-
-    pub(crate) fn set_auth(&self, id: TaskId, auth: &crate::auth::StoredAuth) -> Result<()> {
-        let json = serde_json::to_string(auth).map_err(|e| Error::State(e.to_string()))?;
-        self.lock().execute(
-            "UPDATE tasks SET auth = ?2 WHERE id = ?1",
-            params![id.0, json],
-        )?;
-        Ok(())
+        a.flatten()
+            .map(|value| serde_json::from_str(&value).map_err(|_| crate::auth::credential_error()))
+            .transpose()
     }
 
     pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {
@@ -715,8 +823,10 @@ impl Db {
         task: &TaskInfo,
         url: &str,
         headers: &[(String, String)],
-        clear_auth: bool,
+        auth: Option<&crate::auth::StoredAuth>,
+        secret_ref: Option<&str>,
     ) -> Result<()> {
+        let auth = encode_auth(auth)?;
         let json = serde_json::to_string(headers).map_err(|e| Error::State(e.to_string()))?;
         // A probe may span a pause, retry, edit or removal. Compare the
         // snapshot in the same transaction that replaces the request.
@@ -733,9 +843,9 @@ impl Db {
             return Err(Error::State("task_changed".into()));
         }
         let changed = tx.execute(
-            "UPDATE tasks SET url=?2, headers=?3, auth=CASE WHEN ?4 THEN NULL ELSE auth END,
+            "UPDATE tasks SET url=?2, headers=?3, auth=?4, credential_ref=?5,
                 status='queued', error=NULL, retry_at=NULL, auto_retries=0 WHERE id=?1",
-            params![task.id.0, url, json, clear_auth],
+            params![task.id.0, url, json, auth, secret_ref],
         )?;
         if changed != 1 {
             return Err(Error::State("task_changed".into()));
@@ -831,6 +941,11 @@ impl Db {
         let tx = c.transaction()?;
         if tx.execute("DELETE FROM tasks WHERE id = ?1", [id.0])? == 1 {
             Self::remember_deleted(&tx, "highest_deleted_task", id.0)?;
+        } else if tx
+            .prepare("SELECT 1 FROM tasks WHERE id=?1")?
+            .exists([id.0])?
+        {
+            return Err(Error::State("could not delete task".into()));
         }
         tx.commit()?;
         Ok(())
@@ -847,11 +962,11 @@ impl Db {
 
     // ---- resume state ----------------------------------------------------
 
-    fn load_state(&self, id: TaskId) -> Result<Option<SavedState>> {
+    pub(super) fn load_state(&self, id: TaskId) -> Result<Option<SavedState>> {
         let c = self.lock();
         let head = c
             .query_row(
-                "SELECT state_url, size, etag, last_modified FROM tasks WHERE id = ?1",
+                "SELECT state_url, size, etag, last_modified, file_stamp FROM tasks WHERE id = ?1",
                 [id.0],
                 |r| {
                     Ok((
@@ -859,11 +974,12 @@ impl Db {
                         r.get::<_, Option<i64>>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((Some(url), Some(size), etag, last_modified)) = head else {
+        let Some((Some(url), Some(size), etag, last_modified, file_stamp)) = head else {
             return Ok(None);
         };
         let mut st =
@@ -886,6 +1002,7 @@ impl Db {
             size: size as u64,
             etag,
             last_modified,
+            file_stamp,
             segments,
         }))
     }
@@ -906,7 +1023,7 @@ impl Db {
                 s.etag,
                 s.last_modified,
                 s.downloaded() as i64,
-                file_stamp(&crate::filename::part_path(target), false)
+                s.file_stamp
             ],
         )?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;

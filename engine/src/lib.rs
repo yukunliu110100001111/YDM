@@ -24,6 +24,7 @@ pub mod checksum;
 pub mod clipboard;
 pub mod download;
 pub mod error;
+pub(crate) mod file_identity;
 pub mod filename;
 pub mod ftp;
 pub mod grabber;
@@ -40,6 +41,7 @@ pub mod settings;
 pub mod state;
 pub mod store;
 pub mod targets;
+pub mod vault;
 
 pub use auth::Credentials;
 pub use cancel::CancelToken;

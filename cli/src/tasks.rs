@@ -145,7 +145,11 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
                         .or(t.file_name.clone())
-                        .unwrap_or_else(|| t.url.clone());
+                        .unwrap_or_else(|| {
+                            engine::Url::parse(&t.url)
+                                .map(|url| engine::error::diagnostic_url(&url))
+                                .unwrap_or_else(|_| "[URL]".into())
+                        });
                     let size = t.size.map(bytes).unwrap_or_else(|| "?".into());
                     let pct = t
                         .size
@@ -180,6 +184,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
         }
         _ => engine::ProxySettings::default(),
     };
+    let secrets = engine::vault::system_store(&db);
     let db = engine::manager::Db::open(&db)?;
     let mut batch = std::collections::HashSet::new();
     if matches!(args.cmd, TaskCmd::Run { .. }) {
@@ -200,7 +205,7 @@ async fn run_inner(args: TaskArgs) -> engine::Result<ExitCode> {
         autostart: matches!(args.cmd, TaskCmd::Run { .. }),
         ..ManagerConfig::default()
     };
-    let m = Manager::with_db(db, engine, cfg)?;
+    let m = Manager::with_db_and_store(db, engine, cfg, secrets)?;
     match args.cmd {
         TaskCmd::Add {
             url,

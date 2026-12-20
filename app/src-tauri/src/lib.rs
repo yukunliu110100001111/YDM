@@ -5,7 +5,6 @@ mod clipboard;
 mod commands;
 mod i18n;
 mod ipc;
-mod keychain;
 mod logging;
 mod paths;
 mod power;
@@ -13,7 +12,7 @@ mod scheduler;
 mod tray;
 mod updater;
 
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use engine::{
     DEFAULT_QUEUE, Engine, EngineConfig, Event, Manager, ManagerConfig, RetryPolicy, TaskStatus,
@@ -26,25 +25,21 @@ use tauri_plugin_notification::NotificationExt;
 pub struct AppState {
     pub manager: Manager,
     pub settings: RwLock<Settings>,
+    pub secrets: Option<Arc<dyn engine::auth::SecretStore>>,
     /// Browser captures waiting for the "new download" dialog.
     pub captures: Mutex<Vec<browser::Capture>>,
 }
 
-fn build_manager(settings: &Settings) -> engine::Result<Manager> {
+fn build_manager(
+    settings: &Settings,
+    proxy: engine::ProxySettings,
+    secrets: Option<Arc<dyn engine::auth::SecretStore>>,
+) -> engine::Result<Manager> {
     let engine = Engine::new(EngineConfig {
         max_connections_per_host: settings.max_connections_per_host,
         global_rate_limit: settings.global_rate_limit,
-        proxy: settings.proxy.clone(),
+        proxy,
         ..EngineConfig::default()
-    })
-    .or_else(|e| {
-        // A bad manual proxy must not keep the app from starting.
-        tracing::warn!(error = %e, "invalid proxy settings, using the system proxy");
-        Engine::new(EngineConfig {
-            max_connections_per_host: settings.max_connections_per_host,
-            global_rate_limit: settings.global_rate_limit,
-            ..EngineConfig::default()
-        })
     })?;
     let cfg = ManagerConfig {
         retry: RetryPolicy {
@@ -53,11 +48,10 @@ fn build_manager(settings: &Settings) -> engine::Result<Manager> {
         },
         ..ManagerConfig::default()
     };
-    let m = Manager::open(&paths::db_path(), engine, cfg)?;
+    let m = Manager::open_with_store(&paths::db_path(), engine, cfg, secrets)?;
     m.set_categories(settings.categories.clone());
     m.set_ffmpeg(settings.ffmpeg());
     m.set_ytdlp(settings.ytdlp());
-    m.set_secret_store(keychain::store());
     m.set_queue_limit(DEFAULT_QUEUE, settings.max_concurrent_downloads)?;
     Ok(m)
 }
@@ -160,15 +154,28 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(updater::plugin())
         .setup(|app| {
-            let settings = Settings::load(&paths::settings_path()).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "bad settings file, using defaults");
-                Settings::default()
-            });
-            // Manager::open spawns tasks: run it inside the async runtime.
-            let manager = tauri::async_runtime::block_on(async { build_manager(&settings) })?;
+            let secrets = engine::vault::system_store(&paths::db_path());
+            let (settings, proxy) = match Settings::load_protected(&paths::settings_path(), secrets.as_deref()) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // A broken proxy must not silently route queued requests directly.
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    let handle = app.handle().clone();
+                    app.dialog().message(format!(
+                        "YDM 无法安全读取设置。请解锁系统密钥库并检查代理设置后重试。没有启动下载。\n\nUnlock the system credential store and check proxy settings, then reopen YDM. Downloads have not started.\n{}",
+                        paths::settings_path().display()
+                    )).kind(MessageDialogKind::Error).show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+            };
+            let manager = tauri::async_runtime::block_on(async { build_manager(&settings, proxy, secrets.clone()) })?;
             apply_theme(app.handle(), &settings.appearance);
             app.manage(AppState {
                 manager: manager.clone(),
+                secrets,
                 settings: RwLock::new(settings),
                 captures: Mutex::new(Vec::new()),
             });
@@ -255,8 +262,9 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main_window(handle),
         RunEvent::Exit => {
-            let m = handle.state::<AppState>().manager.clone();
-            tauri::async_runtime::block_on(m.shutdown());
+            if let Some(state) = handle.try_state::<AppState>() {
+                tauri::async_runtime::block_on(state.manager.shutdown());
+            }
             tracing::info!("YDM stopped");
         }
         _ => {}

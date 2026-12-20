@@ -77,10 +77,12 @@ export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, 
   const [url, setUrl] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<RefreshPreview>();
+  const [linkOnly, setLinkOnly] = useState(false);
   const address = url.trim();
   const valid = /^https?:\/\/\S+$/i.test(address) && sourceHost(address) !== "—";
   const reason = result?.reason ?? "";
-  const problem = reason === "partial_changed" ? "badPartial" :
+  const problem = reason === "credential_store_unavailable" ? "unlockStore" :
+    reason === "partial_changed" ? "badPartial" :
     reason === "task_changed" ? "retryChanged" :
     ["remote_changed", "unverifiable"].includes(reason) ? "noMatch" : "badLink";
 
@@ -96,7 +98,7 @@ export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, 
     if (busy || !valid) return;
     setBusy(true);
     // Browser credentials belong only to the exact captured address.
-    const requestHeaders = headers && address !== initial ? [] : headers;
+    const requestHeaders = linkOnly || (headers && address !== initial) ? [] : headers;
     try {
       if (result?.usable) {
         await api.refreshTaskUrl(task.id, address, requestHeaders);
@@ -106,7 +108,7 @@ export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, 
       }
     } catch (e) {
       // A transport failure or failed second check requires another preview.
-      setResult({ usable: false, reason: String(e).match(/remote_changed|partial_changed|task_changed|unverifiable|http_\d+/)?.[0] ?? null, server_size: null, resumable_bytes: 0 });
+      setResult({ usable: false, reason: String(e).match(/credential_store_unavailable|remote_changed|partial_changed|task_changed|unverifiable|http_\d+/)?.[0] ?? null, server_size: null, resumable_bytes: 0 });
     } finally {
       setBusy(false);
     }
@@ -125,7 +127,16 @@ export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, 
       <div className="muted">{sourceHost(task.url)} · {t("saved")} {formatBytes(task.downloaded)} / {formatBytes(task.size)}</div>
       <p>{t("refreshHint")}</p>
       <input autoFocus aria-label={t("url")} type="url" disabled={busy} autoComplete="off" spellCheck={false}
-        value={url} onChange={e => { setUrl(e.target.value); setResult(undefined); }} placeholder="https://" />
+        value={url} onChange={e => { setUrl(e.target.value); setResult(undefined); setLinkOnly(false); }} placeholder="https://" />
+      {!headers && (linkOnly || reason === "credential_store_unavailable") && (
+        <label>
+          <input type="checkbox" checked={linkOnly} disabled={busy} onChange={e => {
+            setLinkOnly(e.target.checked);
+            setResult(undefined);
+          }} />
+          {t("linkOnly")}
+        </label>
+      )}
       {result && <div role="status" className={result.usable ? "verified" : "warn"}>
         <p>{sourceHost(address)}{result.server_size != null && " · " + formatBytes(result.server_size)}</p>
         {result.usable

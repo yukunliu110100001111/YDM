@@ -29,7 +29,11 @@ impl StateStore for FileStore {
     }
 
     fn clear(&self, target: &Path) -> Result<()> {
-        match std::fs::remove_file(state_path(target)) {
+        let path = state_path(target);
+        if crate::state::sidecar_identity(&path)?.is_none() {
+            return Ok(());
+        }
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),

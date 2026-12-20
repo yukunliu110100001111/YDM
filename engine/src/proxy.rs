@@ -18,7 +18,7 @@ pub enum ProxyMode {
     Manual,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProxySettings {
     pub mode: ProxyMode,
@@ -28,6 +28,14 @@ pub struct ProxySettings {
     pub url: String,
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for ProxySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySettings")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxySettings {
@@ -51,13 +59,13 @@ impl ProxySettings {
             format!("http://{u}")
         };
         let parsed = reqwest::Url::parse(&full)
-            .map_err(|e| Error::State(format!("invalid proxy address {u}: {e}")))?;
+            .map_err(|e| Error::State(format!("invalid proxy address: {e}")))?;
         match parsed.scheme() {
             "http" | "https" | "socks5" | "socks5h" => {}
-            s => return Err(Error::State(format!("unsupported proxy type {s}"))),
+            _ => return Err(Error::State("unsupported proxy type".into())),
         }
         if parsed.host_str().is_none_or(str::is_empty) {
-            return Err(Error::State(format!("invalid proxy address {u}")));
+            return Err(Error::State("invalid proxy address".into()));
         }
         Ok(full)
     }

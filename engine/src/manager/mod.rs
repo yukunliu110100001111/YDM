@@ -21,6 +21,7 @@ use tokio::{
 
 pub use self::db::Db;
 use self::db::{NewRow, Placement, TaskStore, now};
+use crate::auth::{RequestSecrets, SecretMode, StoredAuth, credential_error};
 use crate::{
     CancelToken, DownloadRequest, Engine, Error, Output, Progress, ProgressSnapshot, RateLimiter,
     Result, RetryPolicy, SegmentState, StateStore, filename::part_path,
@@ -96,6 +97,7 @@ impl fmt::Display for TaskStatus {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskInfo {
     pub id: TaskId,
+    #[serde(serialize_with = "serialize_task_url")]
     pub url: String,
     /// Directory to save into.
     pub dir: PathBuf,
@@ -110,6 +112,8 @@ pub struct TaskInfo {
     /// Request cookies and authorization are only needed by the worker.
     #[serde(skip_serializing, default)]
     pub headers: Vec<(String, String)>,
+    #[serde(skip)]
+    secret_ref: Option<String>,
     /// Per-task speed limit in bytes/s (0 = none).
     pub rate_limit: u64,
     pub size: Option<u64>,
@@ -126,8 +130,7 @@ pub struct TaskInfo {
     pub category: String,
     /// Set for HLS/DASH video tasks.
     pub media: Option<MediaSpec>,
-    /// User name for HTTP/FTP authentication (the password stays in the
-    /// database).
+    /// User name for HTTP/FTP authentication. The password stays in the store.
     #[serde(default)]
     pub auth_user: Option<String>,
     /// Expected MD5 / SHA-256 of the finished file.
@@ -137,6 +140,23 @@ pub struct TaskInfo {
     /// numbered name.
     #[serde(default)]
     pub overwrite: bool,
+}
+
+// If migration is temporarily blocked, do not expose old embedded
+// passwords to the frontend while retaining them for a later retry.
+fn serialize_task_url<S: serde::Serializer>(
+    url: &str,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if url.contains('@') {
+        let Ok(parsed) = crate::Url::parse(url) else {
+            return serializer.serialize_str("[invalid URL]");
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return serializer.serialize_str(crate::auth::strip_credentials(&parsed).as_str());
+        }
+    }
+    serializer.serialize_str(url)
 }
 
 impl fmt::Debug for TaskInfo {
@@ -198,33 +218,6 @@ impl RefreshPreview {
             _ => "probe_failed".into(),
         };
         Self::rejected(reason, None)
-    }
-}
-
-struct RefreshHeaders {
-    headers: Vec<(String, String)>,
-    clear_auth: bool,
-}
-
-impl RefreshHeaders {
-    fn resolve(
-        task: &TaskInfo,
-        next: &crate::Url,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self> {
-        let changed = crate::download::parse_any_url(&task.url)?.origin() != next.origin();
-        let clear_auth = changed || headers.is_some();
-        let headers = headers.unwrap_or_else(|| {
-            if changed {
-                Vec::new()
-            } else {
-                task.headers.clone()
-            }
-        });
-        Ok(Self {
-            headers,
-            clear_auth,
-        })
     }
 }
 
@@ -353,6 +346,7 @@ struct Inner {
     db: Arc<Db>,
     engine: Engine,
     cfg: ManagerConfig,
+    adding: Mutex<()>,
     running: Mutex<HashMap<TaskId, Running>>,
     events: broadcast::Sender<Event>,
     wake: Notify,
@@ -360,7 +354,7 @@ struct Inner {
     categories: Mutex<Vec<crate::category::Category>>,
     ffmpeg: Mutex<Option<PathBuf>>,
     ytdlp: Mutex<Option<PathBuf>>,
-    secrets: Mutex<Option<Arc<dyn crate::auth::SecretStore>>>,
+    secrets: Mutex<SecretMode>,
 }
 
 /// Destinations of the manager's other unfinished tasks (paused, failed,
@@ -380,10 +374,6 @@ impl crate::TargetCheck for OtherTasks {
     }
 }
 
-fn secret_key(id: TaskId) -> String {
-    format!("task-{id}")
-}
-
 /// The download manager. Cheap to clone.
 #[derive(Clone)]
 pub struct Manager {
@@ -398,7 +388,35 @@ impl Manager {
     }
 
     pub fn with_db(db: Arc<Db>, engine: Engine, cfg: ManagerConfig) -> Result<Self> {
+        Self::build(db, engine, cfg, SecretMode::Local)
+    }
+
+    /// Production constructor. An unavailable store still permits public
+    /// downloads, but never authorizes saving credentials in plaintext.
+    pub fn open_with_store(
+        path: &Path,
+        engine: Engine,
+        cfg: ManagerConfig,
+        store: Option<Arc<dyn crate::auth::SecretStore>>,
+    ) -> Result<Self> {
+        Self::with_db_and_store(Db::open(path)?, engine, cfg, store)
+    }
+
+    pub fn with_db_and_store(
+        db: Arc<Db>,
+        engine: Engine,
+        cfg: ManagerConfig,
+        store: Option<Arc<dyn crate::auth::SecretStore>>,
+    ) -> Result<Self> {
+        Self::build(db, engine, cfg, SecretMode::Protected(store))
+    }
+
+    fn build(db: Arc<Db>, engine: Engine, cfg: ManagerConfig, mode: SecretMode) -> Result<Self> {
         let manager_lock = db.claim_manager()?;
+        let mode = match mode {
+            SecretMode::Local if manager_lock.is_some() => SecretMode::Protected(None),
+            other => other,
+        };
         let recovered = db.recover()?;
         if recovered > 0 {
             tracing::info!(recovered, "re-queued tasks interrupted by a crash");
@@ -410,6 +428,7 @@ impl Manager {
             db,
             engine,
             cfg,
+            adding: Mutex::new(()),
             running: Mutex::new(HashMap::new()),
             events,
             wake: Notify::new(),
@@ -417,10 +436,11 @@ impl Manager {
             categories: Mutex::new(crate::category::defaults()),
             ffmpeg: Mutex::new(None),
             ytdlp: Mutex::new(None),
-            secrets: Mutex::new(None),
+            secrets: Mutex::new(mode),
         });
         let autostart = inner.cfg.autostart;
         let m = Self { inner };
+        m.migrate_credentials(None)?;
         if autostart {
             let sched = m.clone();
             let handle = tokio::spawn(async move { sched.scheduler().await });
@@ -468,7 +488,7 @@ impl Manager {
         if !self.inner.db.queue_exists(t.queue)? {
             return Err(Error::State(format!("no such queue {}", t.queue)));
         }
-        reqwest::Url::parse(&t.url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
+        let (url, request) = RequestSecrets::from_request(&t.url, t.auth, t.headers)?;
         let status = if t.paused {
             TaskStatus::Paused
         } else {
@@ -485,49 +505,32 @@ impl Manager {
                 .unwrap_or_default();
             crate::category::classify(&self.categories(), &name).to_string()
         });
-        let secrets = self.secret_store();
-        let auth =
-            t.auth
-                .as_ref()
-                .filter(|c| !c.user.is_empty())
-                .map(|c| crate::auth::StoredAuth {
-                    user: c.user.clone(),
-                    password: if secrets.is_some() {
-                        String::new()
-                    } else {
-                        c.password.clone()
-                    },
-                    keychain: secrets.is_some(),
-                });
-        let id = self.inner.db.insert_task(&NewRow {
-            url: &t.url,
-            dir: &t.dir,
-            file_name: t.file_name.as_deref(),
-            queue: t.queue,
-            status,
-            connections: t.connections.clamp(1, crate::MAX_CONNECTIONS),
-            headers: &t.headers,
-            category: &category,
-            media: t.media.as_ref(),
-            auth: auth.as_ref(),
-            checksum: t.checksum.as_ref(),
-            overwrite: t.overwrite,
-        })?;
-        if let (Some(store), Some(c)) = (&secrets, &t.auth)
-            && auth.is_some()
-            && let Err(e) = store.set(&secret_key(id), &c.password)
-        {
-            // Keep the download usable: fall back to the database.
-            tracing::warn!(task = %id, error = %e, "keychain unavailable, storing password locally");
-            self.inner.db.set_auth(
+        let _adding = self
+            .inner
+            .adding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = self.inner.db.next_task_id()?;
+        let id = self.save_request(id, &request, |auth, headers, secret_ref| {
+            self.inner.db.insert_task(
                 id,
-                &crate::auth::StoredAuth {
-                    user: c.user.clone(),
-                    password: c.password.clone(),
-                    keychain: false,
+                &NewRow {
+                    url: &url,
+                    dir: &t.dir,
+                    file_name: t.file_name.as_deref(),
+                    queue: t.queue,
+                    status,
+                    connections: t.connections.clamp(1, crate::MAX_CONNECTIONS),
+                    headers,
+                    category: &category,
+                    media: t.media.as_ref(),
+                    auth,
+                    secret_ref,
+                    checksum: t.checksum.as_ref(),
+                    overwrite: t.overwrite,
                 },
-            )?;
-        }
+            )
+        })?;
         self.emit(Event::Added { id });
         self.inner.wake.notify_one();
         Ok(id)
@@ -690,6 +693,7 @@ impl Manager {
         let _running = self.running();
         match self.task(id)?.map(|t| t.status) {
             Some(TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
+                self.migrate_credentials(Some(id))?;
                 self.inner.db.set_retry(id, None, 0)?;
                 self.set_status(id, TaskStatus::Queued, None)?;
                 self.inner.wake.notify_one();
@@ -754,18 +758,19 @@ impl Manager {
         }
         if task.media.is_some() {
             crate::media::cleanup_work_dir(target, task.id)?;
-        } else if !self.inner.db.segments(task.id)?.is_empty() {
+        } else if let Some(saved) = self.inner.db.load_state(task.id)? {
             let part = part_path(target);
             if self.inner.db.same_file(task.id, &part, false)? == Some(true) {
-                crate::download::discard_part(&part)?;
+                crate::download::discard_part(&part, saved.file_stamp.as_deref())?;
             }
         }
         Ok(())
     }
 
     fn remove_now(&self, id: TaskId, delete_file: bool) -> Result<()> {
-        if let Some(t) = self.task(id)? {
-            self.discard_partial(&t)?;
+        let task = self.task(id)?;
+        if let Some(t) = &task {
+            self.discard_partial(t)?;
             if delete_file
                 && t.status == TaskStatus::Completed
                 && let Some(target) = &t.target
@@ -779,13 +784,10 @@ impl Manager {
                 crate::download::remove_if_exists(target)?;
             }
         }
-        if let (Ok(Some(a)), Some(store)) = (self.inner.db.task_auth(id), self.secret_store())
-            && a.keychain
-            && let Err(e) = store.delete(&secret_key(id))
-        {
-            tracing::warn!(task = %id, error = %e, "failed to delete keychain item");
-        }
         self.inner.db.delete_task(id)?;
+        if let Some(t) = task {
+            self.remove_request(&t);
+        }
         self.emit(Event::Removed { id });
         Ok(())
     }
@@ -796,9 +798,12 @@ impl Manager {
     /// (or replaces it if the task was added with `overwrite`).
     pub async fn restart(&self, id: TaskId) -> Result<()> {
         self.with_stopped(id, StopReason::Pause, || {
+            self.migrate_credentials(Some(id))?;
             let Some(t) = self.task(id)? else {
                 return Err(Error::State(format!("no such task {id}")));
             };
+            // A locked vault must not cost the user their saved partial.
+            self.load_request(&t)?;
             self.discard_partial(&t)?;
             self.inner.db.reset(id)?;
             tracing::info!(task = %id, "restarting from scratch");
@@ -837,8 +842,8 @@ impl Manager {
             if task.status == TaskStatus::Completed {
                 return Err(Error::State("download already completed".into()));
             }
-            let request = RefreshHeaders::resolve(&task, &next, headers)?;
-            self.queue_refresh(&task, url, &request)
+            let (clean, request) = self.refresh_request(&task, url, &next, headers)?;
+            self.queue_refresh(&task, &clean, &request)
         })
         .await
     }
@@ -883,12 +888,12 @@ impl Manager {
             TaskStatus::Completed => return Ok(RefreshPreview::rejected("task_completed", None)),
             _ => {}
         }
-        let request = match crate::download::parse_any_url(url)
-            .and_then(|next| RefreshHeaders::resolve(&task, &next, headers))
-        {
-            Ok(r) => r,
+        let next = match crate::download::parse_any_url(url) {
+            Ok(next) => next,
             Err(e) => return Ok(RefreshPreview::probe_error(e)),
         };
+        let (clean, request) = self.refresh_request(&task, url, &next, headers)?;
+        let url = clean.as_str();
         if let Err(e) = crate::download::header_map(&request.headers) {
             return Ok(RefreshPreview::probe_error(e));
         }
@@ -921,11 +926,7 @@ impl Manager {
             // Media cache ownership and segment digests are checked at download.
             RefreshPreview::accepted(0, None)
         } else {
-            let auth = if request.clear_auth {
-                None
-            } else {
-                self.credentials(id)
-            };
+            let auth = request.auth.clone();
             let info = match self.engine().probe_auth(url, &request.headers, auth).await {
                 Ok(info) => info,
                 Err(e) => return Ok(RefreshPreview::probe_error(e)),
@@ -979,18 +980,27 @@ impl Manager {
         }
     }
 
-    fn queue_refresh(&self, task: &TaskInfo, url: &str, request: &RefreshHeaders) -> Result<()> {
-        let id = task.id;
-        self.inner
-            .db
-            .queue_refresh(task, url, &request.headers, request.clear_auth)?;
-        if request.clear_auth
-            && task.auth_user.is_some()
-            && let Some(store) = self.secret_store()
-            && let Err(error) = store.delete(&secret_key(id))
+    fn refresh_request(
+        &self,
+        task: &TaskInfo,
+        url: &str,
+        next: &crate::Url,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Result<(String, RequestSecrets)> {
+        let changed = crate::download::parse_any_url(&task.url)?.origin() != next.origin();
+        if changed || headers.is_some() || !next.username().is_empty() || next.password().is_some()
         {
-            tracing::warn!(task = %id, %error, "could not clear superseded credentials");
+            return RequestSecrets::from_request(url, None, headers.unwrap_or_default());
         }
+        Ok((url.to_owned(), self.load_request(task)?))
+    }
+
+    fn queue_refresh(&self, task: &TaskInfo, url: &str, request: &RequestSecrets) -> Result<()> {
+        let id = task.id;
+        self.save_request(id, request, |auth, headers, key| {
+            self.inner.db.queue_refresh(task, url, headers, auth, key)
+        })?;
+        self.remove_request(task);
         self.emit(Event::Status {
             id,
             status: TaskStatus::Queued,
@@ -1156,16 +1166,23 @@ impl Manager {
 
     async fn run(
         &self,
-        task: TaskInfo,
+        mut task: TaskInfo,
         cancel: CancelToken,
         progress: Arc<Progress>,
         rate: Arc<RateLimiter>,
     ) {
         let id = task.id;
-        let result = if task.media.is_some() {
-            self.run_media(&task, cancel, progress, rate).await
-        } else {
-            self.run_file(&task, cancel, progress, rate).await
+        let result = match self.load_request(&task) {
+            Err(error) => Err(error),
+            Ok(request) => {
+                task.headers = request.headers;
+                if task.media.is_some() {
+                    self.run_media(&task, cancel, progress, rate).await
+                } else {
+                    self.run_file(&task, request.auth, cancel, progress, rate)
+                        .await
+                }
+            }
         };
         if let Ok(done) = &result {
             let page = task
@@ -1197,6 +1214,7 @@ impl Manager {
     async fn run_file(
         &self,
         task: &TaskInfo,
+        auth: Option<crate::Credentials>,
         cancel: CancelToken,
         progress: Arc<Progress>,
         rate: Arc<RateLimiter>,
@@ -1228,7 +1246,7 @@ impl Manager {
         req.min_split = self.inner.cfg.min_split;
         req.rate_limit = Some(rate);
         req.checksum = task.checksum.clone();
-        req.auth = self.credentials(id);
+        req.auth = auth;
 
         let store = Arc::new(TaskStore {
             db: self.inner.db.clone(),
@@ -1307,42 +1325,165 @@ impl Manager {
         })
     }
 
-    /// Explicit ffmpeg path (settings); `None` = search at runtime.
-    /// Keep task passwords in `store` (e.g. the macOS Keychain) instead of
-    /// the database. Applies to tasks added afterwards.
+    /// Compatibility setter. Production callers install the store before
+    /// recovery with `open_with_store` or `with_db_and_store`.
     pub fn set_secret_store(&self, store: Option<Arc<dyn crate::auth::SecretStore>>) {
-        if let Ok(mut s) = self.inner.secrets.lock() {
-            *s = store;
+        let _adding = self
+            .inner
+            .adding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self
+            .inner
+            .secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SecretMode::Protected(store);
+        let running = self.running();
+        if running.is_empty() && self.migrate_credentials(None).is_err() {
+            tracing::warn!("could not migrate task credentials");
         }
     }
 
-    fn secret_store(&self) -> Option<Arc<dyn crate::auth::SecretStore>> {
-        self.inner.secrets.lock().ok().and_then(|s| s.clone())
+    fn secret_mode(&self) -> SecretMode {
+        self.inner
+            .secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    /// A task's user name and password (from the database or the store).
-    fn credentials(&self, id: TaskId) -> Option<crate::Credentials> {
-        let a = match self.inner.db.task_auth(id) {
-            Ok(a) => a?,
-            Err(e) => {
-                tracing::warn!(task = %id, error = %e, "failed to read credentials");
-                return None;
+    /// A fresh key is staged and verified before the first database write.
+    /// A failed transaction invalidates only this attempt, never the old key.
+    fn save_request<T>(
+        &self,
+        id: TaskId,
+        data: &RequestSecrets,
+        commit: impl FnOnce(Option<&StoredAuth>, &[(String, String)], Option<&str>) -> Result<T>,
+    ) -> Result<T> {
+        let mode = self.secret_mode();
+        let protect = !matches!(mode, SecretMode::Local) && !data.is_empty();
+        let auth = data.auth.as_ref().map(|credentials| StoredAuth {
+            user: credentials.user.clone(),
+            password: if protect {
+                String::new()
+            } else {
+                credentials.password.clone()
+            },
+            keychain: protect,
+        });
+        if !protect {
+            return commit(auth.as_ref(), &data.headers, None);
+        }
+        let key = self.inner.db.fresh_secret_key()?;
+        mode.write_verified(&key, self.inner.db.credential_owner(id), data)?;
+        let result = commit(auth.as_ref(), &[], Some(&key));
+        if result.is_err() {
+            mode.remove(&key);
+        }
+        result
+    }
+
+    fn remove_request(&self, task: &TaskInfo) {
+        if let Some(key) = &task.secret_ref {
+            let mode = self.secret_mode();
+            let owner = self.inner.db.credential_owner(task.id);
+            if mode.load(key, &owner, &task.url).is_ok() {
+                mode.remove(key);
+            } else {
+                tracing::warn!(task = %task.id, "could not confirm credential ownership; kept stored credentials");
             }
-        };
-        let password = if a.keychain {
-            match self.secret_store().map(|s| s.get(&secret_key(id))) {
-                Some(Ok(Some(p))) => p,
-                _ => {
-                    tracing::warn!(task = %id, "password not found in keychain");
-                    String::new()
+        }
+    }
+
+    fn load_request(&self, task: &TaskInfo) -> Result<RequestSecrets> {
+        let mode = self.secret_mode();
+        if let Some(key) = &task.secret_ref {
+            let data = mode.load(key, &self.inner.db.credential_owner(task.id), &task.url)?;
+            if data.auth.as_ref().map(|a| &a.user) != task.auth_user.as_ref() {
+                return Err(credential_error());
+            }
+            return Ok(data);
+        }
+        let auth = self.inner.db.task_auth(task.id)?;
+        if auth.as_ref().is_some_and(|a| a.keychain) {
+            return Err(credential_error());
+        }
+        let credentials = auth.map(|a| crate::Credentials::new(a.user, a.password));
+        let (_, data) = RequestSecrets::from_request(&task.url, credentials, task.headers.clone())?;
+        if !data.is_empty() && !matches!(mode, SecretMode::Local) {
+            return Err(credential_error());
+        }
+        Ok(data)
+    }
+
+    fn migrate_credentials(&self, id: Option<TaskId>) -> Result<()> {
+        let mode = self.secret_mode();
+        if matches!(mode, SecretMode::Local) {
+            return Ok(());
+        }
+        let mut migrated = false;
+        for old in self.inner.db.legacy_requests(id)? {
+            match self.migrate_request(&old, &mode) {
+                Ok(changed) => migrated |= changed,
+                Err(error) if id.is_some() => return Err(error),
+                Err(_) => {
+                    // A locked vault must not prevent unrelated public tasks
+                    // from starting. Keep the old fields available for retry.
+                    self.inner.db.stop_legacy_request(old.id)?;
+                    tracing::warn!(task = %old.id, "could not migrate task credentials");
                 }
             }
-        } else {
-            a.password
-        };
-        Some(crate::Credentials::new(a.user, password))
+        }
+        if migrated {
+            self.inner.db.checkpoint_credentials();
+        }
+        Ok(())
     }
 
+    fn migrate_request(&self, old: &db::LegacyRequest, mode: &SecretMode) -> Result<bool> {
+        let stored: Option<StoredAuth> = old
+            .auth
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| credential_error())?;
+        let auth = match stored {
+            Some(a) => {
+                if a.user.is_empty() {
+                    return Err(credential_error());
+                }
+                // Numeric keys were shared by all old databases. Read only:
+                // deleting one could invalidate a different legacy database.
+                let password = if a.keychain {
+                    mode.read(&format!("task-{}", old.id))?
+                } else {
+                    a.password
+                };
+                Some(crate::Credentials::new(a.user, password))
+            }
+            None => None,
+        };
+        let headers = serde_json::from_str(&old.headers).map_err(|_| credential_error())?;
+        let (url, data) = RequestSecrets::from_request(&old.url, auth, headers)?;
+        let state_url = old
+            .state_url
+            .as_deref()
+            .map(|value| {
+                RequestSecrets::from_request(value, None, Vec::new()).map(|(clean, _)| clean)
+            })
+            .transpose()?;
+        if data.is_empty() && old.state_url == state_url {
+            return Ok(false);
+        }
+        self.save_request(old.id, &data, |auth, _, key| {
+            self.inner
+                .db
+                .protect_legacy_request(old, &url, state_url.as_deref(), auth, key)
+        })?;
+        Ok(true)
+    }
+
+    /// Explicit ffmpeg path (settings); `None` = search at runtime.
     pub fn set_ffmpeg(&self, path: Option<PathBuf>) {
         if let Ok(mut f) = self.inner.ffmpeg.lock() {
             *f = path;
@@ -1446,20 +1587,24 @@ mod tests {
         assert_eq!(db.queues().unwrap()[0].name, "main");
         let q = db.create_queue("night", 1).unwrap();
         let id = db
-            .insert_task(&NewRow {
-                url: "http://x/a",
-                dir: Path::new("/tmp"),
-                file_name: None,
-                queue: q,
-                status: TaskStatus::Queued,
-                connections: 4,
-                headers: &[("Cookie".into(), "a=b".into())],
-                category: "other",
-                media: None,
-                auth: None,
-                checksum: None,
-                overwrite: false,
-            })
+            .insert_task(
+                TaskId(1),
+                &NewRow {
+                    url: "http://x/a",
+                    dir: Path::new("/tmp"),
+                    file_name: None,
+                    queue: q,
+                    status: TaskStatus::Queued,
+                    connections: 4,
+                    headers: &[("Cookie".into(), "a=b".into())],
+                    category: "other",
+                    media: None,
+                    auth: None,
+                    secret_ref: None,
+                    checksum: None,
+                    overwrite: false,
+                },
+            )
             .unwrap();
         let t = db.task(id).unwrap().unwrap();
         assert_eq!(t.queue, q);
@@ -1476,20 +1621,24 @@ mod tests {
         use crate::store::StateStore;
         let db = Db::open_in_memory().unwrap();
         let id = db
-            .insert_task(&NewRow {
-                url: "http://x/a",
-                dir: Path::new("/tmp"),
-                file_name: None,
-                queue: DEFAULT_QUEUE,
-                status: TaskStatus::Queued,
-                connections: 4,
-                headers: &[],
-                category: "other",
-                media: None,
-                auth: None,
-                checksum: None,
-                overwrite: false,
-            })
+            .insert_task(
+                TaskId(1),
+                &NewRow {
+                    url: "http://x/a",
+                    dir: Path::new("/tmp"),
+                    file_name: None,
+                    queue: DEFAULT_QUEUE,
+                    status: TaskStatus::Queued,
+                    connections: 4,
+                    headers: &[],
+                    category: "other",
+                    media: None,
+                    auth: None,
+                    secret_ref: None,
+                    checksum: None,
+                    overwrite: false,
+                },
+            )
             .unwrap();
         let store = TaskStore { db: db.clone(), id };
         assert_eq!(store.load(Path::new("/tmp/a")).unwrap(), None);
@@ -1499,6 +1648,7 @@ mod tests {
             size: 100,
             etag: Some("\"e\"".into()),
             last_modified: None,
+            file_stamp: None,
             segments: vec![
                 SegmentState {
                     start: 0,

@@ -23,6 +23,7 @@ use crate::{
     CancelToken, Error, Result,
     auth::{self, Authorizer, Credentials},
     checksum::Checksum,
+    file_identity::Identity,
     filename::{self, part_path},
     limit::{HostLimiter, HostSlot, RateLimiter},
     probe::{self, RemoteInfo, parse_content_range},
@@ -376,13 +377,21 @@ impl Engine {
     /// optional callback once the target file is known.
     pub async fn download_with(
         &self,
-        req: DownloadRequest,
+        mut req: DownloadRequest,
         progress: Arc<Progress>,
         cancel: CancelToken,
         store: Arc<dyn StateStore>,
         on_started: Option<OnStarted>,
     ) -> Result<Completed> {
         let url = parse_any_url(&req.url)?;
+        // Keep inline HTTP/FTP login details in the in-memory request only.
+        // Transfer also uses req.url as the persisted sidecar identity.
+        if !url.username().is_empty() || url.password().is_some() {
+            if url.username().is_empty() {
+                return Err(Error::InvalidUrl("password requires a user name".into()));
+            }
+            req.url = auth::strip_credentials(&url).to_string();
+        }
         if url.scheme() == "ftp" {
             crate::ftp::download(self, &req, url, progress, cancel, store, on_started).await
         } else {
@@ -542,8 +551,10 @@ fn resolve_target(
         }
         let guard = targets.claim(path, check)?;
         let saved = store.load(path)?;
-        if req.restart && saved.is_some() {
-            discard_part(&part_path(path))?;
+        if req.restart
+            && let Some(s) = &saved
+        {
+            discard_part(&part_path(path), s.file_stamp.as_deref())?;
             store.clear(path)?;
             return Ok((path.clone(), None, guard));
         }
@@ -557,7 +568,7 @@ fn resolve_target(
             && s.url == req.url
         {
             if req.restart {
-                discard_part(&part_path(cand))?;
+                discard_part(&part_path(cand), s.file_stamp.as_deref())?;
                 store.clear(cand)?;
                 return Ok(Some(None));
             }
@@ -623,52 +634,71 @@ pub(crate) fn check_resume(
             return Err(Error::State("cannot verify refreshed link; partial download kept, restart explicitly to download from scratch".into()));
         }
     }
-    match fs::symlink_metadata(part) {
-        Ok(m) if regular_part(&m) && m.len() == saved.size => Ok(true),
-        Ok(_) => Err(Error::State("partial file was replaced or resized".into())),
+    match Identity::at(part, false) {
+        Ok(id) if id.size == saved.size => {
+            check_stamp(id, saved.file_stamp.as_deref())?;
+            Ok(true)
+        }
+        Ok(_) => Err(unverified_part()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(unverified_part()),
         Err(e) => Err(e.into()),
     }
 }
 
-fn regular_part(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+fn unverified_part() -> Error {
+    Error::State("cannot verify partial file identity; files kept. Choose a new output name or move the old .part and .ydm files aside before retrying".into())
+}
+
+fn check_stamp(id: Identity, expected: Option<&str>) -> Result<()> {
+    match expected {
+        Some(stamp) if id.stamp() == stamp => Ok(()),
+        // Keep v1 Unix sidecars resumable after a size and single-link check.
+        // Windows previously recorded only creation time or no stamp at all.
+        #[cfg(unix)]
+        None => Ok(()),
+        _ => Err(unverified_part()),
     }
-    meta.is_file()
 }
 
 /// A live worker writes through a handle. Never assume that the path still
 /// names that handle after a pause, network wait or checksum calculation.
-fn check_part(file: &File, part: &Path) -> Result<()> {
-    let open = file.metadata()?;
-    let named = fs::symlink_metadata(part)?;
-    #[cfg(unix)]
-    let same_file = {
-        use std::os::unix::fs::MetadataExt;
-        named.nlink() == 1 && open.dev() == named.dev() && open.ino() == named.ino()
-    };
-    #[cfg(windows)]
-    let same_file = {
-        // Stable Rust has no Windows file ID API. The sharing mode below
-        // prevents replacement while the writer is alive.
-        use std::os::windows::fs::MetadataExt;
-        open.creation_time() == named.creation_time() && open.len() == named.len()
-    };
-    if !regular_part(&named) || !same_file {
-        return Err(Error::State(
-            "partial file replaced while downloading".into(),
-        ));
+fn check_part(file: &File, part: &Path) -> Result<Identity> {
+    let open = Identity::opened(file, false).map_err(|_| unverified_part())?;
+    check_path(part, open)?;
+    Ok(open)
+}
+
+fn check_path(part: &Path, expected: Identity) -> Result<()> {
+    if Identity::at(part, false).ok() != Some(expected) {
+        return Err(unverified_part());
     }
     Ok(())
 }
 
-fn open_locked_part(part: &Path, create: bool) -> Result<File> {
+/// All writers, including blocking writes, share this lock through an Arc.
+pub(crate) struct PartFile(File);
+
+impl std::ops::Deref for PartFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        // A concurrent process launch can inherit the descriptor until exec.
+        // close alone would leave the lock held after the last writer stopped.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "could not explicitly unlock partial file");
+        }
+    }
+}
+
+fn open_locked_part(part: &Path, create: bool) -> Result<PartFile> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(create);
     #[cfg(windows)]
@@ -677,9 +707,8 @@ fn open_locked_part(part: &Path, create: bool) -> Result<File> {
         // Deny other writers and deletes/renames. File::try_lock on Windows
         // would also block the independent read handle used for checksums.
         const FILE_SHARE_READ: u32 = 1;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            .custom_flags(crate::file_identity::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = match opts.open(part) {
         Ok(file) => file,
@@ -693,22 +722,28 @@ fn open_locked_part(part: &Path, create: bool) -> Result<File> {
         Err(fs::TryLockError::WouldBlock) => return Err(Error::TargetBusy(part.to_owned())),
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
+    let file = PartFile(file);
     check_part(&file, part)?;
     Ok(file)
 }
 
-pub(crate) fn discard_part(part: &Path) -> Result<()> {
-    let _file = match open_locked_part(part, false) {
+pub(crate) fn discard_part(part: &Path, expected: Option<&str>) -> Result<()> {
+    let file = match open_locked_part(part, false) {
         Ok(f) => f,
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let id = check_part(&file, part)?;
+    check_stamp(id, expected)?;
     #[cfg(windows)]
-    drop(_file);
+    {
+        drop(file);
+        check_path(part, id)?;
+    }
     remove_if_exists(part)
 }
 
-fn open_part(target: &Path, resume: bool, resumable: bool) -> Result<(PathBuf, Arc<File>)> {
+fn open_part(target: &Path, resume: bool, resumable: bool) -> Result<(PathBuf, Arc<PartFile>)> {
     let mut part = part_path(target);
     for n in 0..10_000 {
         match open_locked_part(&part, !resume) {
@@ -727,7 +762,7 @@ fn open_part(target: &Path, resume: bool, resumable: bool) -> Result<(PathBuf, A
 
 /// Keep the target guard from the first state check through checksum and publication.
 pub(crate) async fn transfer(
-    ctx: Ctx,
+    mut ctx: Ctx,
     req: &DownloadRequest,
     on_started: Option<OnStarted>,
 ) -> Result<Completed> {
@@ -745,6 +780,15 @@ pub(crate) async fn transfer(
         saved.is_some(),
         info.resumable() && info.size != Some(0),
     )?;
+    // A replacement may have occurred after the path check but before open.
+    // Compare the actual locked writer before the first callback or write.
+    if let Some(s) = &saved {
+        let id = check_part(&file, &part)?;
+        if id.size != s.size {
+            return Err(unverified_part());
+        }
+        check_stamp(id, s.file_stamp.as_deref())?;
+    }
     let resumed_from = saved.as_ref().map_or(0, SavedState::downloaded);
     tracing::info!(target = %target.display(), resumed_from, "target");
     if let Some(cb) = on_started {
@@ -754,6 +798,13 @@ pub(crate) async fn transfer(
             resumed_from,
         });
     }
+    // A worker failure must stop its sibling connections without cancelling
+    // other downloads that may share the caller's token.
+    let caller = if info.resumable() {
+        std::mem::take(&mut ctx.cancel)
+    } else {
+        ctx.cancel.clone()
+    };
     let ctx = Arc::new(ctx);
     let (size, connections) = match info.size {
         Some(0) => {
@@ -761,21 +812,30 @@ pub(crate) async fn transfer(
             (0, 0)
         }
         Some(size) if info.accepts_ranges => {
-            let used = segmented(ctx.clone(), req, size, &target, saved, file.clone()).await?;
+            let workers = segmented(ctx.clone(), req, size, &target, saved, file.clone());
+            tokio::pin!(workers);
+            let used = tokio::select! {
+                result = &mut workers => result?,
+                _ = caller.cancelled() => {
+                    ctx.cancel.cancel();
+                    workers.await?
+                }
+            };
             (size, used)
         }
         _ => match single_stream(&ctx, file.clone()).await {
             Ok(bytes) => (bytes, 1),
             Err(e) => {
-                check_part(&file, &part)?;
+                let id = check_part(&file, &part)?;
                 #[cfg(windows)]
                 drop(file);
+                check_path(&part, id)?;
                 remove_if_exists(&part)?;
                 return Err(e);
             }
         },
     };
-    if ctx.cancel.is_cancelled() && info.resumable() && size > 0 {
+    if caller.is_cancelled() && info.resumable() && size > 0 {
         return Err(Error::Cancelled);
     }
     check_part(&file, &part)?;
@@ -789,10 +849,18 @@ pub(crate) async fn transfer(
         Err(e @ Error::Checksum { .. }) => Some(e),
         Err(e) => return Err(e),
     };
-    check_part(&file, &part)?;
+    let id = check_part(&file, &part)?;
     #[cfg(windows)]
     drop(file); // Allow the final rename/unlink while our target guard is held.
-    let path = finalize(&ctx, &part, &target, &req.output, &info, mismatch.is_none())?;
+    let path = finalize(
+        &ctx,
+        &part,
+        id,
+        &target,
+        &req.output,
+        &info,
+        mismatch.is_none(),
+    )?;
     ctx.store.clear(&target)?;
     if let Some(e) = mismatch {
         tracing::warn!(path = %path.display(), "kept failed checksum file for inspection");
@@ -828,7 +896,7 @@ async fn segmented(
     size: u64,
     target: &Path,
     saved: Option<SavedState>,
-    file: Arc<File>,
+    file: Arc<PartFile>,
 ) -> Result<usize> {
     let part = part_path(target);
     let connections = req.connections.clamp(1, MAX_CONNECTIONS);
@@ -862,6 +930,7 @@ async fn segmented(
         size,
         etag,
         last_modified,
+        file_stamp: Some(check_part(&file, &part)?.stamp()),
         segments: Vec::new(),
     };
     let snapshot_state = {
@@ -872,7 +941,6 @@ async fn segmented(
             ..base.clone()
         }
     };
-    check_part(&file, &part)?;
     ctx.store.save(target, &snapshot_state())?;
     let mut set = JoinSet::new();
     for _ in 0..connections {
@@ -944,7 +1012,9 @@ async fn segmented(
             }
             first_err = Some(err);
         }
-        set.abort_all();
+        // Aborting a future would detach any outstanding blocking write,
+        // allowing it to outlive the checkpoint and the target guard.
+        ctx.cancel.cancel();
     }
     let _ = stop_saver.send(());
     let _ = saver.await;
@@ -1056,12 +1126,14 @@ pub(crate) fn publish_new(part: &Path, target: &Path) -> io::Result<()> {
 fn finalize(
     ctx: &Ctx,
     part: &Path,
+    id: Identity,
     target: &Path,
     output: &Output,
     info: &RemoteInfo,
     verified: bool,
 ) -> Result<PathBuf> {
     if verified && matches!(output, Output::File(_)) {
+        check_path(part, id)?;
         fs::rename(part, target)?;
         return Ok(target.to_path_buf());
     }
@@ -1091,6 +1163,7 @@ fn finalize(
         {
             continue;
         }
+        check_path(part, id)?;
         match publish_new(part, &dest) {
             Ok(()) => return Ok(dest),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1105,7 +1178,7 @@ fn finalize(
 
 /// One connection: keep taking work (own segment, then splits of others)
 /// until nothing is left. Returns whether it downloaded anything.
-async fn worker(ctx: &Ctx, file: &Arc<File>, validator: Option<&str>) -> Result<bool> {
+async fn worker(ctx: &Ctx, file: &Arc<PartFile>, validator: Option<&str>) -> Result<bool> {
     let mut worked = false;
     while let Some(seg) = ctx.progress.claim_work(ctx.min_split) {
         worked = true;
@@ -1120,7 +1193,7 @@ async fn worker(ctx: &Ctx, file: &Arc<File>, validator: Option<&str>) -> Result<
 async fn run_segment(
     ctx: &Ctx,
     seg: &Segment,
-    file: &Arc<File>,
+    file: &Arc<PartFile>,
     validator: Option<&str>,
 ) -> Result<()> {
     let mut attempt = 0u32;
@@ -1199,7 +1272,7 @@ fn write_all_positioned(
 }
 
 /// Write `buf` at `offset` on a blocking thread.
-pub(crate) async fn write_at(file: &Arc<File>, buf: Vec<u8>, offset: u64) -> Result<()> {
+pub(crate) async fn write_at(file: &Arc<PartFile>, buf: Vec<u8>, offset: u64) -> Result<()> {
     let file = file.clone();
     tokio::task::spawn_blocking(move || {
         #[cfg(unix)]
@@ -1244,7 +1317,7 @@ pub(crate) async fn throttle(ctx: &Ctx, n: usize) -> Result<()> {
 async fn fetch_range(
     ctx: &Ctx,
     seg: &Segment,
-    file: &Arc<File>,
+    file: &Arc<PartFile>,
     validator: Option<&str>,
 ) -> Result<()> {
     let _permit = tokio::select! {
@@ -1341,15 +1414,19 @@ async fn fetch_range(
 
     loop {
         let next = tokio::select! {
-            n = stream.next() => n,
+            biased;
             _ = ctx.cancel.cancelled() => {
                 flush!();
                 return Err(Error::Cancelled);
             }
+            n = stream.next() => n,
         };
         match next {
             Some(Ok(chunk)) => {
-                throttle(ctx, chunk.len()).await?;
+                if let Err(e) = throttle(ctx, chunk.len()).await {
+                    flush!();
+                    return Err(e);
+                }
                 buf.extend_from_slice(&chunk);
                 let reached_end = write_pos + buf.len() as u64 >= seg.end();
                 if buf.len() >= WRITE_BUF || reached_end || last_flush.elapsed() >= FLUSH_INTERVAL {
@@ -1387,7 +1464,7 @@ async fn fetch_range(
 
 /// Plain single-connection download for servers without range support or
 /// without a known size. Cannot resume; a retry starts from byte 0.
-async fn single_stream(ctx: &Ctx, file: Arc<File>) -> Result<u64> {
+async fn single_stream(ctx: &Ctx, file: Arc<PartFile>) -> Result<u64> {
     let mut attempt = 0u32;
 
     let written = loop {
@@ -1427,7 +1504,7 @@ async fn single_stream(ctx: &Ctx, file: Arc<File>) -> Result<u64> {
     Ok(written)
 }
 
-async fn stream_once(ctx: &Ctx, file: &Arc<File>) -> Result<u64> {
+async fn stream_once(ctx: &Ctx, file: &Arc<PartFile>) -> Result<u64> {
     let _permit = tokio::select! {
         p = ctx.host.acquire() => p,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
@@ -1528,20 +1605,47 @@ mod platform_tests {
             open_part(&target, true, true),
             Err(Error::TargetBusy(_))
         ));
-        assert!(matches!(discard_part(&part), Err(Error::TargetBusy(_))));
+        assert!(matches!(
+            discard_part(&part, None),
+            Err(Error::TargetBusy(_))
+        ));
         file.set_len(8).unwrap();
         tokio::try_join!(
             write_at(&file, b"efgh".to_vec(), 4),
             write_at(&file, b"abcd".to_vec(), 0),
         )
         .unwrap();
-        check_part(&file, &part).unwrap();
+        let stamp = check_part(&file, &part).unwrap().stamp();
         // Checksum verification must be able to read while the writer is held.
         assert_eq!(fs::read(&part).unwrap(), b"abcdefgh");
         #[cfg(windows)]
         assert!(fs::remove_file(&part).is_err());
         drop(file);
-        discard_part(&part).unwrap();
+        discard_part(&part, Some(&stamp)).unwrap();
+        assert!(!part.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_writer_releases_lock_even_with_inherited_descriptor() {
+        let target = std::env::temp_dir().join(format!("ydm-inherited-{}.bin", std::process::id()));
+        let (part, file) = open_part(&target, false, true).unwrap();
+        let stamp = check_part(&file, &part).unwrap().stamp();
+        // A concurrent process launch can briefly inherit a duplicate until exec.
+        let inherited = file.try_clone().unwrap();
+        let worker = file.clone();
+        drop(file);
+        assert!(matches!(
+            discard_part(&part, Some(&stamp)),
+            Err(Error::TargetBusy(_))
+        ));
+        drop(worker);
+        let result = discard_part(&part, Some(&stamp));
+        drop(inherited);
+        if result.is_err() {
+            fs::remove_file(&part).unwrap();
+        }
+        result.unwrap();
         assert!(!part.exists());
     }
 }

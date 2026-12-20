@@ -367,9 +367,25 @@ pub fn set_queue_limit(
         .map_err(err)
 }
 
+#[derive(Serialize)]
+pub struct SettingsView {
+    #[serde(flatten)]
+    settings: Settings,
+    proxy_password_saved: bool,
+}
+
+impl From<&Settings> for SettingsView {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            settings: settings.for_display(),
+            proxy_password_saved: settings.has_proxy_password(),
+        }
+    }
+}
+
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
-    Ok(state.settings.read().map_err(err)?.clone())
+pub fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsView> {
+    Ok(SettingsView::from(&*state.settings.read().map_err(err)?))
 }
 
 /// Save and apply settings. Global speed limit, categories and the main
@@ -379,7 +395,8 @@ pub fn save_settings(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     mut settings: Settings,
-) -> CmdResult<Settings> {
+    clear_proxy_password: Option<bool>,
+) -> CmdResult<SettingsView> {
     settings.normalize();
     let mut current = state.settings.write().map_err(err)?;
     let queues = state.manager.queues().map_err(err)?;
@@ -390,8 +407,17 @@ pub fn save_settings(
     {
         return Err("A scheduled queue no longer exists".into());
     }
-    settings.save(&crate::paths::settings_path()).map_err(err)?;
+    let (settings, proxy) = settings
+        .save_protected(
+            &current,
+            clear_proxy_password.unwrap_or(false),
+            &crate::paths::settings_path(),
+            state.secrets.as_deref(),
+        )
+        .map_err(err)?;
+    *current = settings.clone();
     let m = &state.manager;
+    m.engine().set_proxy(proxy).map_err(err)?;
     m.engine()
         .global_limit()
         .set_rate(settings.global_rate_limit);
@@ -400,12 +426,10 @@ pub fn save_settings(
         .map_err(err)?;
     m.set_ffmpeg(settings.ffmpeg());
     m.set_ytdlp(settings.ytdlp());
-    m.engine().set_proxy(settings.proxy.clone()).map_err(err)?;
-    *current = settings.clone();
     drop(current);
     crate::apply_theme(&app, &settings.appearance);
     crate::tray::relabel(&app);
-    Ok(settings)
+    Ok(SettingsView::from(&settings))
 }
 
 /// Expand a batch template (`https://x/img[001-120].jpg`).

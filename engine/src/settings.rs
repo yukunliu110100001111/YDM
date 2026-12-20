@@ -1,6 +1,8 @@
 //! User settings shared by the desktop app and the CLI (SPEC §7 settings).
 //! Stored as JSON in the app's data directory.
 
+mod credentials;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -153,6 +155,8 @@ pub struct Settings {
     /// Path to yt-dlp ("" = find it at runtime).
     pub ytdlp_path: String,
     pub proxy: crate::ProxySettings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_secret: Option<String>,
     pub schedules: Vec<crate::schedule::Schedule>,
     pub on_conflict: ConflictPolicy,
     /// Look for a new YDM version at startup.
@@ -179,6 +183,7 @@ impl Default for Settings {
             use_ytdlp: true,
             ytdlp_path: String::new(),
             proxy: crate::ProxySettings::default(),
+            proxy_secret: None,
             schedules: Vec::new(),
             on_conflict: ConflictPolicy::Rename,
             check_updates: true,
@@ -204,14 +209,25 @@ impl Settings {
 
     /// Save atomically.
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        if !self.proxy.password.is_empty() || self.proxy.url.contains('@') {
+            return Err(Error::State(
+                "Use the system credential store for proxy authentication".into(),
+            ));
+        }
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         let data = serde_json::to_vec_pretty(self).map_err(|e| Error::State(e.to_string()))?;
         let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, path)?;
+        tmp.push(format!(".{}.tmp", credentials::random_id()?));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = file.write_all(&data).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -286,6 +302,18 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"$(ignored)\"", &home),
             None
         );
+    }
+
+    #[test]
+    fn plain_settings_writer_refuses_secrets_even_when_proxy_is_disabled() {
+        let path = std::env::temp_dir().join(format!("ydm-no-secret-{}.json", std::process::id()));
+        let mut settings = Settings::default();
+        settings.proxy.password = "never-write-this".into();
+        assert!(settings.save(&path).is_err());
+        settings.proxy.password.clear();
+        settings.proxy.url = "me:never-write-this@localhost:3128".into();
+        assert!(settings.save(&path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

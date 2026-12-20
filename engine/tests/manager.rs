@@ -633,10 +633,12 @@ async fn passwords_go_to_the_secret_store() {
     m.wait_idle().await.unwrap();
     let info = m.task(id).unwrap().unwrap();
     assert_eq!(info.status, TaskStatus::Completed, "{:?}", info.error);
-    assert_eq!(
-        store.get(&format!("task-{id}")).unwrap().as_deref(),
-        Some("secret")
-    );
+    let key = store.0.lock().unwrap().keys().next().unwrap().clone();
+    assert!(key.starts_with("task-v2-"));
+    let payload: serde_json::Value =
+        serde_json::from_str(&store.get(&key).unwrap().unwrap()).unwrap();
+    assert_eq!(payload["auth"]["password"], "secret");
+    assert!(store.get(&format!("task-{id}")).unwrap().is_none());
     // The database file does not contain the password.
     m.shutdown().await;
     let raw = std::fs::read(&db_path).unwrap();

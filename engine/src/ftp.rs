@@ -7,7 +7,7 @@
 //! speed limits and per-host connection limits all work as for HTTP.
 //! Without `SIZE`, the file is streamed over one connection.
 
-use std::{fs::File, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use reqwest::Url;
 use suppaftp::{
@@ -21,8 +21,8 @@ use crate::{
     CancelToken, Error, Result,
     auth::{Credentials, strip_credentials},
     download::{
-        ActiveGuard, Completed, Ctx, DownloadRequest, Engine, FLUSH_INTERVAL, OnStarted, WRITE_BUF,
-        throttle, transfer, write_at,
+        ActiveGuard, Completed, Ctx, DownloadRequest, Engine, FLUSH_INTERVAL, OnStarted, PartFile,
+        WRITE_BUF, throttle, transfer, write_at,
     },
     filename::{self, sanitize},
     probe::RemoteInfo,
@@ -268,7 +268,7 @@ pub(crate) async fn fetch_range(
     ctx: &Ctx,
     t: &FtpTarget,
     seg: &Segment,
-    file: &Arc<File>,
+    file: &Arc<PartFile>,
 ) -> Result<()> {
     let _permit = tokio::select! {
         p = ctx.host.acquire() => p,
@@ -283,7 +283,10 @@ pub(crate) async fn fetch_range(
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
     let offset = usize::try_from(pos).map_err(|_| Error::State("offset too large".into()))?;
-    ftp.resume_transfer(offset).await.map_err(map_err)?;
+    tokio::select! {
+        r = ftp.resume_transfer(offset) => r.map_err(map_err)?,
+        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+    };
     let mut stream = tokio::select! {
         r = ftp.retr_as_stream(t.path.as_str()) => r.map_err(map_err)?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
@@ -318,7 +321,10 @@ pub(crate) async fn fetch_range(
         if n == 0 {
             flush!();
             if write_pos >= seg.end() {
-                let _ = stream.finish().await;
+                tokio::select! {
+                    _ = stream.finish() => {}
+                    _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                }
                 return Ok(());
             }
             return Err(Error::Ftp {
@@ -329,7 +335,10 @@ pub(crate) async fn fetch_range(
                 retryable: true,
             });
         }
-        throttle(ctx, n).await?;
+        if let Err(e) = throttle(ctx, n).await {
+            flush!();
+            return Err(e);
+        }
         buf.extend_from_slice(&chunk[..n]);
         let reached_end = write_pos + buf.len() as u64 >= seg.end();
         if buf.len() >= WRITE_BUF || reached_end || last_flush.elapsed() >= FLUSH_INTERVAL {
@@ -349,7 +358,7 @@ pub(crate) async fn fetch_range(
 }
 
 /// Stream the whole file over one connection (size unknown).
-pub(crate) async fn stream_once(ctx: &Ctx, t: &FtpTarget, file: &Arc<File>) -> Result<u64> {
+pub(crate) async fn stream_once(ctx: &Ctx, t: &FtpTarget, file: &Arc<PartFile>) -> Result<u64> {
     let _permit = tokio::select! {
         p = ctx.host.acquire() => p,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),

@@ -8,11 +8,16 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Added
 
+- OS-backed task logins, request headers and proxy passwords on macOS, Windows and Linux, with verified migration and recovery for missing credentials.
+
 - A desktop workspace with a Needs action view, compact rows, keyboard selection, transfer details and safe recovery options. A separate download preserves existing files even under the overwrite policy.
 - Queue start and pause controls, per-queue concurrency, task moves, manual ordering, renaming and guarded deletion of empty custom queues.
 - Windows x64 and Linux source builds, native paths and browser integration, platform clipboard readers, and Windows and Ubuntu CI jobs. See [platform coverage](docs/workspace.md).
 
 ### Fixed
+
+- Resume and removal now check file identity, reject multi-linked files and preserve unverifiable Windows partials. Stopping waits for pending writes from every segment.
+- Direct HTTP and FTP resume files omit URL login details. Replacing a proxy endpoint cannot transfer a saved password to it.
 
 - A replacement link is verified before confirmation and checked again before committing. Waking advances only pending retries. Task lists omit request headers and diagnostic URLs omit credentials and signed queries.
 - Queue moves are transactional. Removed task and queue identifiers cannot be reused by stale operations.
