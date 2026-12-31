@@ -350,3 +350,21 @@ async fn reliability_proxy_applies_to_task_run() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_reports_range_support_separately_and_omits_signed_queries() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let url = format!(
+        "{}/file?size=777&etag=0&lastmod=0&sig=private-test",
+        server.url()
+    );
+    let out = ydm(&["probe", &url, "--proxy", "none"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ranges:        yes"));
+    assert!(text.contains("resumable:     no"));
+    assert!(!text.contains("private-test"));
+    let out = ydm(&["probe", &url, "-H", "synthetic-secret"]);
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-secret"));
+}

@@ -66,7 +66,7 @@ ydm download [OPTIONS] <URL>
 | `--checksum SUM` | | Verify the finished file: `sha256:<hex>`, `md5:<hex>` or bare hex. |
 | `-q, --quiet` | | Don't print progress. |
 
-While downloading, `ydm` shows the progress, speed and a map of the segments. **Press Ctrl-C to pause.** Progress is kept in a small state file next to the download (`file.ext.ydm`, next to `file.ext.part`). Run the same command again to resume; if the file changed on the server in the meantime, `ydm` stops instead of mixing two versions. Use `--restart` to start over.
+While downloading, `ydm` shows the progress, speed and a map of the segments. **Press Ctrl-C to pause.** Progress is kept in a small state file next to the download (`file.ext.ydm`, next to `file.ext.part`). Run the command again to resume an HTTP download with range support, a known size and a matching strong ETag or Last-Modified date. Without a validator, YDM uses one response. If that range request is interrupted after writing data, YDM keeps the partial file and refuses to append. Use `--restart` to discard the partial download, or choose a new output name to preserve it. FTP requires both SIZE and REST to resume.
 
 ```sh
 # 16 connections into ~/Downloads
@@ -99,7 +99,7 @@ Replace the example URL and adapter names. Both routing options require explicit
 ydm probe [-H HEADER]… [--proxy …] [--user …] [--password …] <URL>
 ```
 
-Prints what the server reports: final URL after redirects, size, whether it supports ranges (resume and multiple connections), ETag, Last-Modified and the file name. Nothing is downloaded.
+Reports the final URL without credentials, query or fragment, plus size, range support, resume eligibility, ETag, Last-Modified and the file name. A server can support ranges without providing enough information to resume. No file is saved.
 
 ```sh
 ydm probe 'https://example.com/redirect/latest.zip'
@@ -238,7 +238,7 @@ while read -r u; do ydm task add "$u" -d ~/Papers; done < papers.txt
 | 0 | Success. |
 | 1 | The download or command failed (the reason is printed on stderr). |
 | 2 | Invalid arguments, such as a malformed header or template. |
-| 130 | Interrupted with Ctrl-C. Progress is saved, so run the same command again to resume. |
+| 130 | Interrupted with Ctrl-C. Run the command again to resume if supported. |
 
 ## Trying it out locally
 

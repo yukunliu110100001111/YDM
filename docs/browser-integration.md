@@ -19,9 +19,10 @@
 
 ## 功能
 
-- 接管下载时，Chrome 和 Firefox 扩展核对请求方法与规则，暂停可接管的 GET 下载。宿主确认任务或弹窗入队后再取消原下载。POST、方法不明确和明确标为仅一次的链接留给浏览器。
+- 接管下载时，Chrome 和 Firefox 扩展核对请求方法与规则，暂停可接管的 GET 下载。只有 YDM 确认已保存新任务或更新原任务，扩展才会取消原下载。取消弹窗或两分钟内未提交时，扩展会尝试恢复浏览器原任务。如果用户已提交，扩展会等待保存结果，即使换链核验或凭据确认超过两分钟。POST、方法不明确和明确标为仅一次的链接留给浏览器。
   - Chrome 在下载创建时先按 URL/类型判断，拿到真实文件名（Content-Disposition）后再判断一次。
-  - YDM 无法响应或回复异常时尝试恢复浏览器原任务，保留原下载 ID。确认丢失可能造成重复，排查时请同时看两边的任务列表。
+  - YDM 无法响应或回复异常时，扩展会尝试按请求编号复核，再决定是否恢复原下载。任务保存后、确认前应用退出仍可能造成重复，请同时检查两边的任务列表。
+  - 扩展和应用都会移除来源页地址中的用户名、密码、查询和片段。跨来源只保留协议、主机和端口，HTTPS 页面转到 HTTP 下载时省略来源。
 - 按住 Option 点链接：不接管（Chrome 里 Option+点击本来就是"下载链接"）。
 - 右键菜单："用 YDM 下载此链接"、"用 YDM 下载此媒体"（视频/音频元素）、"用 YDM 下载页面上的所有链接…"（打开勾选页，可按类型筛选、全选）。
 - 工具栏弹窗：连接状态（YDM 版本）、接管开关、重新连接。版本不一致时图标上显示红色"!"并提示更新。
@@ -37,9 +38,19 @@
 {"v":1,"type":"get_rules"}
 {"v":1,"type":"download","item":{"url":"…","filename":"a.zip","referrer":"…","user_agent":"…","cookies":"k=v","file_size":123,"mime":"…","page_url":"…"},"show_dialog":true}
 {"v":1,"type":"download_many","items":[{"url":"…"}]}
+{"v":1,"type":"take_over","request_id":"…","expires_at":0,"item":{"url":"…"}}
+{"v":1,"type":"capture_status","request_id":"…","cancel":false}
 ```
 
 回复：`{"ok":true,"v":1,"app_version":"0.1.0","rules":{…},"task_ids":[1]}`；出错时 `ok:false` 加 `code`：`version_mismatch`、`bad_request`、`app_unavailable`（宿主连不上主程序）、`failed`。
+
+手动弹窗使用 `download` 和显式的 `show_dialog:true`。自动接管使用 `take_over`，其中 `request_id` 为每次新生成的 UUID，`expires_at` 填入当前 Unix 毫秒时间加 120000。请同时更新应用和扩展。
+
+- 收到 `code:pending` 后用 `capture_status` 查询，单次最多等待 8 秒。每次查询为弹窗续期 20 秒，最迟到 `expires_at`。
+- 即使首次收到 `app_unavailable`，也可能是宿主转交成功后未能读到回复。扩展只用原编号发送 `capture_status` 和 `cancel:true`，不重发下载请求。尚未提交的弹窗将撤销，迟到的同编号请求也会被拒绝。
+- 收到 `code:saving` 表示应用已经开始处理用户提交。此时无法撤销，扩展会继续查询同一编号。只有请求编号一致且带单个有效任务 ID 的成功回复允许取消浏览器原任务。保存失败则恢复浏览器下载。成功结果在应用进程内至少保留一分钟。
+
+批量选择按序列化后的 UTF-8 字节数拆分，每批至多 960 KiB 和 100 项。若仅部分成功，`failed_indices` 列出该批中从零开始的失败序号。确认失败的行保持勾选，无法确认状态的行单独标明，供用户核对后决定是否重试。
 
 Socket 路径：`~/Library/Application Support/YDM/ydm.sock`（`YDM_SOCKET` 或 `YDM_DATA_DIR` 可覆盖），权限 0600。
 

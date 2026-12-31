@@ -142,6 +142,8 @@ pub fn spawn(app: AppHandle) {
             last = Some(url.clone());
             tracing::info!("download link copied");
             let capture = Capture {
+                request_id: None,
+                expires_at: None,
                 file_name: engine::category::guess_name(&url),
                 media: engine::media::MediaKind::detect(&url, None),
                 url,

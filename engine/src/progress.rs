@@ -2,7 +2,7 @@
 //! (CLI, UI). Readers take cheap snapshots; nothing here blocks the workers.
 
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 pub struct Segment {
     pub start: u64,
     pos: AtomicU64,
+    /// End of a positioned write that may still be on the blocking pool.
+    /// Splits must respect it, but checkpoints must only use committed pos.
+    reserved: Mutex<u64>,
     end: AtomicU64,
     /// A connection is working on this segment.
     claimed: AtomicBool,
@@ -30,6 +33,7 @@ impl Segment {
         Self {
             start,
             pos: AtomicU64::new(pos),
+            reserved: Mutex::new(pos),
             end: AtomicU64::new(end),
             claimed: AtomicBool::new(false),
             restart: AtomicBool::new(false),
@@ -43,6 +47,16 @@ impl Segment {
 
     pub fn end(&self) -> u64 {
         self.end.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reserve_write(&self, pos: u64, len: usize) -> usize {
+        let mut reserved = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let end = self.end().min(pos.saturating_add(len as u64));
+        *reserved = end;
+        end.saturating_sub(pos) as usize
     }
 
     pub(crate) fn set_pos(&self, pos: u64) {
@@ -230,15 +244,16 @@ impl Progress {
             .enumerate()
             .filter(|(_, s)| s.is_claimed())
             .max_by_key(|(_, s)| s.remaining())?;
-        let remaining = victim.remaining();
+        let reserved = victim.reserved.lock().ok()?;
+        let old_end = victim.end();
+        let pos = victim.pos().max(*reserved);
+        let remaining = old_end.saturating_sub(pos);
         if remaining <= min_split.max(1) {
             return None;
         }
-        let old_end = victim.end();
-        let mid = victim.pos() + remaining / 2;
-        // Shrink the victim first; its connection re-reads `end` before
-        // every write and stops at `mid`.
-        victim.end.fetch_min(mid, Ordering::AcqRel);
+        let mid = pos + remaining / 2;
+        victim.end.store(mid, Ordering::Release);
+        drop(reserved);
         let new = Arc::new(Segment::new(mid, mid, old_end));
         new.claimed.store(true, Ordering::Release);
         segs.insert(idx + 1, new.clone());
@@ -324,6 +339,20 @@ mod tests {
         assert_eq!(snap.segments[1].end, snap.segments[2].start);
         // Nothing worth splitting below the threshold.
         assert!(p.claim_work(10_000).is_none());
+    }
+
+    #[test]
+    fn in_flight_writes_are_excluded_from_splits_and_checkpoints() {
+        let p = Progress::new();
+        p.set_segments(vec![Arc::new(Segment::new(0, 0, 100))]);
+        let worker = p.claim_work(1).unwrap();
+        assert_eq!(worker.reserve_write(0, 80), 80);
+        let next = p.claim_work(1).unwrap();
+        assert_eq!(next.start, 90);
+        assert_eq!(p.snapshot().downloaded, 0);
+        worker.set_pos(80);
+        assert_eq!(p.claim_work(1).unwrap().start, 95);
+        assert_eq!(worker.reserve_write(80, 20), 10);
     }
 
     #[test]

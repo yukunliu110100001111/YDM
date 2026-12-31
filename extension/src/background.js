@@ -18,6 +18,7 @@ import {
   pickVideoSource,
   replyStatus,
   shouldCapture,
+  sourceUrl,
   uniqueLinks,
 } from "./rules.js";
 
@@ -41,7 +42,7 @@ let altClick = null;
 
 // ---- native host ----
 
-async function send(msg) {
+async function send(msg, timeoutMs = 50_000) {
   let timeout;
   try {
     // The host normally gives up after 15s for launch + 30s for IPC. Guard
@@ -49,7 +50,7 @@ async function send(msg) {
     const reply = await Promise.race([
       ext.runtime.sendNativeMessage(HOST_NAME, envelope(msg)),
       new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("YDM host timeout")), 50_000);
+        timeout = setTimeout(() => reject(new Error("YDM host timeout")), timeoutMs);
       }),
     ]);
     if (reply?.ok === false) return reply;
@@ -121,12 +122,12 @@ async function buildItem(url, extra = {}) {
   return {
     url,
     filename: extra.filename || null,
-    referrer: extra.referrer || null,
+    referrer: sourceUrl(extra.referrer, url),
     user_agent: navigator.userAgent,
     cookies: cookies || null,
     file_size: extra.fileSize > 0 ? extra.fileSize : null,
     mime: extra.mime || null,
-    page_url: extra.pageUrl || null,
+    page_url: sourceUrl(extra.pageUrl, url),
     title: extra.title || null,
   };
 }
@@ -216,6 +217,48 @@ async function tryCapture(item) {
   return d.reason === "extension";
 }
 
+// The app only confirms a takeover once add/refresh has committed. A dialog
+// alone is not an acknowledgement. The app long-polls in a blocking pool.
+async function handoff(item) {
+  const request_id = crypto.randomUUID();
+  const expires_at = Date.now() + 120_000;
+  const committed = r => r.ok && r.request_id === request_id && !r.code &&
+    Array.isArray(r.task_ids) && r.task_ids.length === 1 &&
+    Number.isSafeInteger(r.task_ids[0]) && r.task_ids[0] > 0;
+  const inState = (r, code) => r.ok && r.request_id === request_id &&
+    r.code === code && !r.task_ids?.length;
+  const check = (cancel, timeoutMs) =>
+    send({ type: "capture_status", request_id, cancel }, timeoutMs);
+  let reply = await send({ type: "take_over", item, request_id, expires_at });
+  let polls = 0;
+  while (inState(reply, "pending") && Date.now() < expires_at && polls < 30) {
+    polls++;
+    reply = await check(false, Math.max(1, Math.min(50_000, expires_at - Date.now())));
+  }
+  if (committed(reply)) return reply;
+  if (!reply.ok && (reply.code === "cancelled" ||
+      (!polls && ["version_mismatch", "bad_request"].includes(reply.code)))) return reply;
+  // Even the initial app_unavailable can mean that the host wrote the
+  // request and then lost the reply. Reconcile that ID, never resend item.
+  let last = inState(reply, "saving") ? reply : await check(true, polls ? 50_000 : 10_000);
+  // The deadline only applies to claiming the dialog. Once the user has
+  // submitted, a credential prompt or link verification can outlast it.
+  // A live server long-polls for 8 s and cannot cancel an in-flight save.
+  // Keep the original intact until we know which side owns the download.
+  while (inState(last, "saving")) {
+    last = await check(true);
+    if (!last.ok && last.code !== "cancelled") last = await check(true, 10_000);
+  }
+  if (committed(last)) return last;
+  // An unreachable app could still have the dialog open. Let its 20-second
+  // lease (browser/handoff.rs) lapse before restoring the original.
+  if ((polls || reply.code !== "host_unavailable") &&
+      last.code !== "cancelled" && Date.now() < expires_at) {
+    await new Promise(resolve => setTimeout(resolve, Math.min(21_000, expires_at - Date.now())));
+  }
+  return reply.ok ? { ok: false, code: "cancelled" } : reply;
+}
+
 async function takeOver(item) {
   const url = item.finalUrl || item.url;
   if (!ext.downloads.pause || !ext.downloads.resume) return;
@@ -231,7 +274,7 @@ async function takeOver(item) {
   } catch {
     return; // finished, gone, or cannot be paused safely
   }
-  const reply = await send({ type: "download", item: dl });
+  const reply = await handoff(dl).catch(() => ({ ok: false, code: "host_unavailable" }));
   if (!reply.ok) {
     // Keep the original request, cookies, file location and browser history.
     try {
@@ -239,6 +282,7 @@ async function takeOver(item) {
     } catch (e) {
       console.warn("YDM: browser resume failed", e);
     }
+    if (reply.code === "cancelled") return;
     await setStatus(
       reply.code === "host_unavailable" ? { state: "host_unavailable", error: reply.error } : replyStatus(reply),
     );
@@ -416,6 +460,59 @@ ext.contextMenus.onClicked.addListener((info, tab) => {
   else if (info.menuItemId === "ydm-all" && tab) openLinkPicker(tab);
 });
 
+// Stay below the 1 MiB native framing limit, allowing headroom for browser
+// serializers. Build and release one batch at a time, preserving input indices.
+async function downloadMany(urls, pageUrl) {
+  const encoder = new TextEncoder();
+  const bytes = value => encoder.encode(JSON.stringify(value)).byteLength;
+  const limit = 960 * 1024;
+  const base = bytes(envelope({ type: "download_many", items: [] }));
+  const failed = [];
+  const uncertain = [];
+  const added = [];
+  let batch = [];
+  let size = base;
+  async function flush() {
+    if (!batch.length) return;
+    const reply = await send({ type: "download_many", items: batch.map(row => row.item) });
+    const ids = Array.isArray(reply.task_ids) ? reply.task_ids : [];
+    const indices = Array.isArray(reply.failed_indices) ? reply.failed_indices : [];
+    const valid = ids.every(id => Number.isSafeInteger(id) && id > 0) &&
+      ids.length + indices.length === batch.length && new Set(indices).size === indices.length &&
+      indices.every(i => Number.isInteger(i) && i >= 0 && i < batch.length);
+    if (valid && (reply.ok || ids.length === 0)) {
+      added.push(...ids);
+      failed.push(...indices.map(i => batch[i].index));
+    } else {
+      // Lost reply or an old app reporting only a partial task count.
+      // Do not silently retry items that may already have been queued.
+      uncertain.push(...batch.map(row => row.index));
+    }
+    batch = [];
+    size = base;
+  }
+  for (const [index, url] of urls.entries()) {
+    if (!isHttp(url)) {
+      failed.push(index);
+      continue;
+    }
+    const item = await buildItem(url, { referrer: pageUrl, pageUrl });
+    const length = bytes(item);
+    if (length + base > limit) {
+      failed.push(index);
+      continue;
+    }
+    if (batch.length >= 100 || size + length + 1 > limit) await flush();
+    size += length + (batch.length ? 1 : 0);
+    batch.push({ item, index });
+  }
+  await flush();
+  return {
+    ok: !failed.length && !uncertain.length,
+    task_ids: added, failed_indices: failed, uncertain_indices: uncertain,
+  };
+}
+
 // ---- messages from the content script, popup and link picker ----
 
 ext.runtime.onMessage.addListener((msg, sender, respond) => {
@@ -434,8 +531,8 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           return respond({ taken: false });
         }
         const item = await buildItem(msg.url, { referrer: msg.pageUrl, pageUrl: msg.pageUrl });
-        const reply = await send({ type: "download", item });
-        if (!reply.ok) {
+        const reply = await handoff(item);
+        if (!reply.ok && reply.code !== "cancelled") {
           await setStatus(
             reply.code === "host_unavailable" ? { state: "host_unavailable", error: reply.error } : replyStatus(reply),
           );
@@ -476,13 +573,7 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
       return true;
     }
     case "downloadMany":
-      (async () => {
-        const items = [];
-        for (const url of msg.urls || []) {
-          if (isHttp(url)) items.push(await buildItem(url, { referrer: msg.pageUrl, pageUrl: msg.pageUrl }));
-        }
-        respond(await send({ type: "download_many", items }));
-      })();
+      downloadMany(msg.urls || [], msg.pageUrl).then(respond).catch(() => respond({ ok: false }));
       return true;
     default:
       return false;

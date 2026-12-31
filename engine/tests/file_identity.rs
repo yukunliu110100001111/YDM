@@ -196,3 +196,27 @@ async fn cancellation_returns_only_after_all_writers_release_the_part() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[tokio::test]
+async fn unrelated_sidecar_replacement_is_not_overwritten_or_removed() {
+    use engine::{FileStore, StateStore};
+    let s = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("swapped-checkpoint");
+    pause(&s, &dir).await;
+    let store = FileStore::default();
+    let target = dir.join("payload.bin");
+    let path = dir.join("payload.bin.ydm");
+    let state = store.load(&target).unwrap().unwrap();
+    std::fs::rename(&path, dir.join("prior")).unwrap();
+    std::fs::write(&path, b"unrelated").unwrap();
+    assert!(store.save(&target, &state).is_err());
+    store.clear(&target).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"unrelated");
+    let stream = dir.join("stream");
+    assert!(store.load(&stream).unwrap().is_none());
+    let another = dir.join("stream.ydm");
+    std::fs::write(&another, b"unrelated").unwrap();
+    assert!(store.save(&stream, &state).is_err());
+    store.clear(&stream).unwrap();
+    assert_eq!(std::fs::read(&another).unwrap(), b"unrelated");
+}

@@ -348,6 +348,7 @@ struct Inner {
     cfg: ManagerConfig,
     adding: Mutex<()>,
     running: Mutex<HashMap<TaskId, Running>>,
+    scheduled_actions: Mutex<HashMap<QueueId, CancelToken>>,
     events: broadcast::Sender<Event>,
     wake: Notify,
     shutdown: CancelToken,
@@ -430,6 +431,7 @@ impl Manager {
             cfg,
             adding: Mutex::new(()),
             running: Mutex::new(HashMap::new()),
+            scheduled_actions: Mutex::new(HashMap::new()),
             events,
             wake: Notify::new(),
             shutdown: CancelToken::new(),
@@ -462,6 +464,31 @@ impl Manager {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
+    }
+
+    /// One pending completion action per queue, including its countdown.
+    /// An edit between scheduler polls must invalidate the old run even
+    /// when a second edit restores the previous queue contents.
+    pub(crate) fn watch_schedule(&self, queue: QueueId) -> CancelToken {
+        let token = CancelToken::new();
+        if let Some(old) = self.scheduled_actions().insert(queue, token.clone()) {
+            old.cancel();
+        }
+        token
+    }
+
+    fn scheduled_actions(&self) -> MutexGuard<'_, HashMap<QueueId, CancelToken>> {
+        self.inner
+            .scheduled_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Revoke any pending after-done action for this queue.
+    pub fn cancel_scheduled_action(&self, queue: QueueId) {
+        if let Some(token) = self.scheduled_actions().remove(&queue) {
+            token.cancel();
+        }
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<TaskId, Running>> {
@@ -531,6 +558,7 @@ impl Manager {
                 },
             )
         })?;
+        self.cancel_scheduled_action(t.queue);
         self.emit(Event::Added { id });
         self.inner.wake.notify_one();
         Ok(id)
@@ -571,13 +599,10 @@ impl Manager {
 
     /// Pause everything that is queued or running.
     pub async fn pause_all(&self) -> Result<()> {
-        for t in self.tasks()? {
-            if matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
-                || self.inner.db.retry_pending(t.id)?
-            {
-                self.pause(t.id).await?;
-            }
+        for (_, token) in self.scheduled_actions().drain() {
+            token.cancel();
         }
+        self.pause_work(None).await?;
         Ok(())
     }
 
@@ -593,10 +618,13 @@ impl Manager {
 
     /// Start a queue: resume its paused tasks (used by schedules).
     pub fn start_queue(&self, queue: QueueId) -> Result<usize> {
+        // Claim and count only work resumed by this call. A manual resume
+        // or move must not get counted as a scheduled start.
+        let _running = self.running();
         let mut n = 0;
         for t in self.tasks()? {
             if t.queue == queue && t.status == TaskStatus::Paused {
-                self.resume(t.id)?;
+                self.resume_task(t.id)?;
                 n += 1;
             }
         }
@@ -606,18 +634,40 @@ impl Manager {
 
     /// Stop a queue: pause its queued and running tasks (progress is kept).
     pub async fn stop_queue(&self, queue: QueueId) -> Result<usize> {
-        let mut n = 0;
-        for t in self.tasks()? {
-            if t.queue == queue
-                && (matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
-                    || self.inner.db.retry_pending(t.id)?)
-            {
-                self.pause(t.id).await?;
-                n += 1;
-            }
-        }
+        self.cancel_scheduled_action(queue);
+        let n = self.pause_work(Some(queue)).await?;
         tracing::info!(queue = %queue, paused = n, "queue stopped");
         Ok(n)
+    }
+
+    /// Signal all workers and pause queued work before waiting for any
+    /// worker to flush. Otherwise a free slot can start another download
+    /// while the first one is stopping, or a due retry can escape the stop.
+    async fn pause_work(&self, queue: Option<QueueId>) -> Result<usize> {
+        let mut waiting = Vec::new();
+        let count = {
+            let mut running = self.running();
+            let paused = self.inner.db.pause_pending(queue)?;
+            for id in &paused {
+                self.emit(Event::Status {
+                    id: *id,
+                    status: TaskStatus::Paused,
+                    error: None,
+                });
+            }
+            for r in running.values_mut() {
+                if queue.is_none_or(|q| q == r.queue) {
+                    r.stop.get_or_insert(StopReason::Pause);
+                    r.cancel.cancel();
+                    waiting.push(r.stopped.clone());
+                }
+            }
+            paused.len() + waiting.len()
+        };
+        for worker in waiting {
+            worker.cancelled().await;
+        }
+        Ok(count)
     }
 
     /// Whether failed tasks in `queue` are waiting for an automatic retry.
@@ -632,6 +682,23 @@ impl Manager {
 
     pub fn task(&self, id: TaskId) -> Result<Option<TaskInfo>> {
         self.inner.db.task(id)
+    }
+
+    /// Return a path for opening only while it still denotes the completed
+    /// download. A stored path alone (including legacy history) is not proof.
+    pub fn verified_target(&self, id: TaskId) -> Result<PathBuf> {
+        let _running = self.running();
+        let path = self
+            .task(id)?
+            .filter(|t| t.status == TaskStatus::Completed)
+            .and_then(|t| t.target)
+            .ok_or_else(|| Error::State("download not completed".into()))?;
+        if self.inner.db.same_file(id, &path, true)? != Some(true) {
+            return Err(Error::State(
+                "cannot verify the downloaded file; check the destination folder".into(),
+            ));
+        }
+        Ok(path)
     }
 
     pub fn tasks(&self) -> Result<Vec<TaskInfo>> {
@@ -654,7 +721,9 @@ impl Manager {
     /// Delete a custom queue only when no task (including history) uses
     /// it. Callers with external schedules must also check those references.
     pub fn delete_empty_queue(&self, id: QueueId) -> Result<()> {
-        self.inner.db.delete_empty_queue(id)
+        self.inner.db.delete_empty_queue(id)?;
+        self.cancel_scheduled_action(id);
+        Ok(())
     }
 
     pub fn set_queue_limit(&self, id: QueueId, max_concurrent: usize) -> Result<()> {
@@ -691,17 +760,26 @@ impl Manager {
     /// Put a paused/failed task back into its queue.
     pub fn resume(&self, id: TaskId) -> Result<()> {
         let _running = self.running();
-        match self.task(id)?.map(|t| t.status) {
-            Some(TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NeedsRefresh) => {
-                self.migrate_credentials(Some(id))?;
-                self.inner.db.set_retry(id, None, 0)?;
-                self.set_status(id, TaskStatus::Queued, None)?;
-                self.inner.wake.notify_one();
-                Ok(())
-            }
-            Some(_) => Ok(()),
-            None => Err(Error::State(format!("no such task {id}"))),
+        let task = self
+            .task(id)?
+            .ok_or_else(|| Error::State(format!("no such task {id}")))?;
+        if matches!(
+            task.status,
+            TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NeedsRefresh
+        ) {
+            self.cancel_scheduled_action(task.queue);
+            self.resume_task(id)?;
         }
+        Ok(())
+    }
+
+    /// Called with the running lock and an eligible task.
+    fn resume_task(&self, id: TaskId) -> Result<()> {
+        self.migrate_credentials(Some(id))?;
+        self.inner.db.set_retry(id, None, 0)?;
+        self.set_status(id, TaskStatus::Queued, None)?;
+        self.inner.wake.notify_one();
+        Ok(())
     }
 
     /// Explicitly retry all failed tasks, including permanent errors.
@@ -758,10 +836,10 @@ impl Manager {
         }
         if task.media.is_some() {
             crate::media::cleanup_work_dir(target, task.id)?;
-        } else if let Some(saved) = self.inner.db.load_state(task.id)? {
+        } else if let Some(stamp) = self.inner.db.partial_stamp(task.id)? {
             let part = part_path(target);
             if self.inner.db.same_file(task.id, &part, false)? == Some(true) {
-                crate::download::discard_part(&part, saved.file_stamp.as_deref())?;
+                crate::download::discard_part(&part, Some(&stamp))?;
             }
         }
         Ok(())
@@ -786,6 +864,7 @@ impl Manager {
         }
         self.inner.db.delete_task(id)?;
         if let Some(t) = task {
+            self.cancel_scheduled_action(t.queue);
             self.remove_request(&t);
         }
         self.emit(Event::Removed { id });
@@ -804,6 +883,7 @@ impl Manager {
             };
             // A locked vault must not cost the user their saved partial.
             self.load_request(&t)?;
+            self.cancel_scheduled_action(t.queue);
             self.discard_partial(&t)?;
             self.inner.db.reset(id)?;
             tracing::info!(task = %id, "restarting from scratch");
@@ -1000,6 +1080,7 @@ impl Manager {
         self.save_request(id, request, |auth, headers, key| {
             self.inner.db.queue_refresh(task, url, headers, auth, key)
         })?;
+        self.cancel_scheduled_action(task.queue);
         self.remove_request(task);
         self.emit(Event::Status {
             id,
@@ -1037,7 +1118,11 @@ impl Manager {
 
     fn place_task(&self, id: TaskId, queue: QueueId, placement: Placement) -> Result<()> {
         let mut running = self.running();
-        self.inner.db.move_task(id, queue, placement)?;
+        let source = self.inner.db.move_task(id, queue, placement)?;
+        if source != queue {
+            self.cancel_scheduled_action(source);
+            self.cancel_scheduled_action(queue);
+        }
         if let Some(r) = running.get_mut(&id) {
             r.queue = queue;
         }
@@ -1184,6 +1269,12 @@ impl Manager {
                 }
             }
         };
+        // Quarantine can take seconds. Verify the writer's evidence both
+        // before calling the platform helper and again when committing.
+        let result = result.and_then(|done| {
+            db::delivered_size(&done.path, &done.file_stamp)?;
+            Ok(done)
+        });
         if let Ok(done) = &result {
             let page = task
                 .headers
@@ -1314,10 +1405,13 @@ impl Manager {
         req.rate_limit = Some(rate);
         req.ffmpeg = self.ffmpeg();
         req.ytdlp = self.ytdlp();
-        let path = crate::media::download_media(&self.inner.engine, &req, progress, cancel).await?;
-        let size = std::fs::metadata(&path)?.len();
+        let (path, file_stamp) =
+            crate::media::download_media_stamped(&self.inner.engine, &req, progress, cancel)
+                .await?;
+        let size = db::delivered_size(&path, &file_stamp)?;
         Ok(crate::Completed {
             path,
+            file_stamp,
             size,
             resumed_from: 0,
             resumable: true,
@@ -1513,22 +1607,15 @@ impl Manager {
     ) -> Result<()> {
         match result {
             Ok(done) => {
-                tracing::info!(task = %id, path = %done.path.display(), "completed");
-                self.inner.db.set_completed(id, &done.path, done.size)?;
-                // The real name is known now; refine an unknown category.
-                if self
-                    .task(id)?
-                    .is_some_and(|t| t.category == crate::category::OTHER)
-                {
-                    let name = done
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let cat = crate::category::classify(&self.categories(), &name).to_string();
-                    self.inner.db.set_category(id, &cat)?;
+                let name = done.path.file_name().unwrap_or_default().to_string_lossy();
+                let categories = self.categories();
+                let category = crate::category::classify(&categories, &name);
+                if let Err(error) = self.inner.db.set_completed(id, &done, category) {
+                    // The worker is no longer running. A failed delivery must
+                    // neither leave a phantom worker nor authorize deletion.
+                    return self.set_status(id, TaskStatus::Failed, Some(&error.to_string()));
                 }
-                self.inner.db.clear_state(id)?;
+                tracing::info!(task = %id, path = %done.path.display(), "completed");
                 self.emit(Event::Status {
                     id,
                     status: TaskStatus::Completed,
@@ -1549,7 +1636,7 @@ impl Manager {
                 if let Some(401 | 403 | 410) = e.http_status() {
                     return self.set_status(id, TaskStatus::NeedsRefresh, Some(&msg));
                 }
-                if e.is_retryable() {
+                if reason != Some(StopReason::Pause) && e.is_retryable() {
                     let n = self.inner.db.auto_retries(id)? + 1;
                     if n <= self.inner.cfg.max_auto_retries {
                         let at = now() + self.inner.cfg.auto_retry_delay.as_secs() as i64;
@@ -1565,6 +1652,111 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_manager() -> Manager {
+        Manager::with_db(
+            Db::open_in_memory().unwrap(),
+            Engine::new(Default::default()).unwrap(),
+            ManagerConfig {
+                autostart: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replacing_a_published_file_before_commit_does_not_transfer_ownership() {
+        use crate::file_identity::Identity;
+        use std::fs;
+
+        let m = offline_manager();
+        let dir = std::env::temp_dir().join(m.db().fresh_secret_key().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let id = m
+            .add(NewTask::new("https://example.invalid/out", &dir))
+            .unwrap();
+        let target = dir.join("out");
+        m.db()
+            .set_status(id, TaskStatus::Downloading, None)
+            .unwrap();
+        m.db().set_started(id, &target, Some(4), true).unwrap();
+        fs::write(&target, b"file").unwrap();
+        let file = fs::File::open(&target).unwrap();
+        let file_stamp = Identity::opened(&file, true).unwrap().stamp();
+        drop(file);
+        let done = crate::Completed {
+            path: target.clone(),
+            file_stamp,
+            size: 4,
+            resumed_from: 0,
+            resumable: true,
+            connections: 1,
+        };
+        fs::rename(&target, dir.join("moved")).unwrap();
+        fs::write(&target, b"mine").unwrap();
+        let mut events = m.subscribe();
+        m.finish(id, Ok(done), None).unwrap();
+        let t = m.task(id).unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Failed);
+        assert!(t.completed_at.is_none());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Status {
+                status: TaskStatus::Failed,
+                ..
+            })
+        ));
+        assert!(m.verified_target(id).is_err());
+        m.remove(id, true).await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"mine");
+        assert_eq!(fs::read(dir.join("moved")).unwrap(), b"file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_queue_pauses_pending_work_before_waiting_for_a_worker() {
+        let m = offline_manager();
+        let new_task = || {
+            m.add(NewTask::new("https://example.invalid/never", "."))
+                .unwrap()
+        };
+        let active = new_task();
+        let queued = new_task();
+        let retry = new_task();
+        m.db()
+            .set_status(active, TaskStatus::Downloading, None)
+            .unwrap();
+        m.db().set_status(retry, TaskStatus::Failed, None).unwrap();
+        m.db().set_retry(retry, Some(1), 1).unwrap();
+        let cancel = CancelToken::new();
+        let stopped = CancelToken::new();
+        m.running().insert(
+            active,
+            Running {
+                queue: DEFAULT_QUEUE,
+                cancel: cancel.clone(),
+                progress: Progress::new(),
+                rate: RateLimiter::new(0),
+                stop: None,
+                stopped: stopped.clone(),
+            },
+        );
+        let flush = async {
+            cancel.cancelled().await;
+            assert!(m.db().queued(DEFAULT_QUEUE).unwrap().is_empty());
+            assert_eq!(m.retry_pending_after_wake().unwrap(), 0);
+            let r = m.running().remove(&active).unwrap();
+            assert_eq!(r.stop, Some(StopReason::Pause));
+            m.finish(active, Err(Error::Cancelled), r.stop).unwrap();
+            stopped.cancel();
+        };
+        let (count, ()) = tokio::join!(m.stop_queue(DEFAULT_QUEUE), flush);
+        assert_eq!(count.unwrap(), 3);
+        for id in [active, queued, retry] {
+            assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Paused);
+        }
+    }
 
     #[test]
     fn status_roundtrip() {
@@ -1664,11 +1856,15 @@ mod tests {
             ],
         };
         store.save(Path::new("/tmp/a"), &st).unwrap();
+        let mut invalid = st.clone();
+        invalid.segments[1].start -= 1;
+        assert!(store.save(Path::new("/tmp/a"), &invalid).is_err());
         assert_eq!(store.load(Path::new("/ignored")).unwrap(), Some(st));
         let t = db.task(id).unwrap().unwrap();
         assert_eq!(t.downloaded, 40);
         assert_eq!(t.target, Some(PathBuf::from("/tmp/a")));
         store.clear(Path::new("/tmp/a")).unwrap();
         assert_eq!(store.load(Path::new("/tmp/a")).unwrap(), None);
+        assert_eq!(db.task(id).unwrap().unwrap().downloaded, 0);
     }
 }

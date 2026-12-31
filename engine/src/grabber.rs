@@ -239,14 +239,11 @@ fn has_ext(url: &Url, exts: &[String]) -> bool {
 async fn fetch_page(
     engine: &Engine,
     url: &Url,
+    origin: &Url,
     rules: &GrabRules,
 ) -> Result<Option<(Url, String)>> {
-    let resp = engine
-        .client()
-        .get(url.clone())
-        .headers(header_map(&rules.headers)?)
-        .send()
-        .await?;
+    let headers = crate::download::scoped_headers(&header_map(&rules.headers)?, origin, url);
+    let mut resp = engine.send_scoped(url, &headers).await?;
     if !resp.status().is_success() {
         return Err(Error::Http {
             status: resp.status().as_u16(),
@@ -262,9 +259,12 @@ async fn fetch_page(
         return Ok(None);
     }
     let final_url = resp.url().clone();
-    let bytes = resp.bytes().await?;
-    if bytes.len() as u64 > MAX_PAGE {
-        return Ok(None);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > MAX_PAGE as usize - bytes.len() {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok(Some((
         final_url,
@@ -285,7 +285,7 @@ pub async fn grab(engine: &Engine, start: &str, rules: &GrabRules) -> Result<Gra
         if pages >= rules.max_pages.max(1) || !visited.insert(page.to_string()) {
             continue;
         }
-        let res = fetch_page(engine, &page, rules).await;
+        let res = fetch_page(engine, &page, &start, rules).await;
         let (page_url, html) = match res {
             Ok(Some(p)) => p,
             Ok(None) => continue,

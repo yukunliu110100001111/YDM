@@ -38,13 +38,15 @@ function run(argv) {
 "#;
 
 /// A URL fit for the quarantine database: http(s)/ftp only, without any
-/// user name or password.
+/// user name, password, signed query parameters or fragment.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn public_url(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) if matches!(u.scheme(), "http" | "https" | "ftp") => {
             let _ = u.set_username("");
             let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
             u.to_string()
         }
         _ => String::new(),
@@ -175,8 +177,8 @@ mod tests {
     #[test]
     fn urls_lose_credentials_and_odd_schemes() {
         assert_eq!(
-            public_url("https://u:p@example.com/a.dmg?x=1"),
-            "https://example.com/a.dmg?x=1"
+            public_url("https://u:p@example.com/a.dmg?x=1#private"),
+            "https://example.com/a.dmg"
         );
         assert_eq!(
             public_url("ftp://ftp.example.org/f"),

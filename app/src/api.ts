@@ -183,6 +183,7 @@ export interface Schedule {
 export type ConflictPolicy = "rename" | "overwrite" | "ask";
 
 export interface Login {
+  origin: string;
   user: string;
   password: string;
 }
@@ -242,6 +243,8 @@ export interface AddTask {
 
 /** A download captured from the browser, waiting for the dialog. */
 export interface Capture {
+  request_id?: string | null;
+  expires_at?: number | null;
   url: string;
   file_name: string | null;
   file_size: number | null;
@@ -270,6 +273,10 @@ export const api = {
   probeUrl: (url: string, headers?: [string, string][], login?: Login | null) =>
     invoke<ProbeResult>("probe_url", { url, headers: headers ?? null, login: login ?? null }),
   addTask: (task: AddTask) => invoke<number>("add_task", { task }),
+  submitCapture: (requestId: string, task: AddTask) => invoke<number>("submit_capture", { requestId, task }),
+  cancelCapture: (requestId: string) => invoke<void>("cancel_capture", { requestId }),
+  refreshCapture: (requestId: string, id: number, url: string, headers?: [string, string][]) =>
+    invoke<void>("refresh_capture", { requestId, id, url, headers: headers ?? null }),
   pauseTask: (id: number) => invoke<void>("pause_task", { id }),
   resumeTask: (id: number) => invoke<void>("resume_task", { id }),
   removeTask: (id: number, deleteFile: boolean) =>
@@ -324,6 +331,8 @@ export const api = {
       listen("power-countdown-end", () => cb(null)),
     ]),
   onCapture: (cb: () => void): Promise<UnlistenFn> => listen("capture", () => cb()),
+  onCaptureEnded: (cb: (requestId: string) => void): Promise<UnlistenFn> =>
+    listen<string>("capture-ended", e => cb(e.payload)),
   onTaskEvent: (cb: (e: TaskEvent) => void): Promise<UnlistenFn> =>
     listen<TaskEvent>("task-event", (e) => cb(e.payload)),
 };

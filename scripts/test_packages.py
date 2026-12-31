@@ -133,6 +133,144 @@ class Packages(unittest.TestCase):
                 self.install()
             self.assertEqual((self.prefix / "current" / "program" / "app").read_bytes(), b"version 1")
 
+    def interrupt_switch(self, after_publish=False):
+        """Simulate a process exit after an atomic directory rename."""
+        self.install()
+        self.package.write_bytes(b"version 2")
+        current = self.prefix / "current"
+        rename = Path.rename
+
+        def interrupted(src, dst):
+            result = rename(src, dst)
+            if (dst == current if after_publish else src == current):
+                raise SystemExit("stop here")
+            return result
+
+        with patch.object(Path, "rename", interrupted), self.assertRaises(SystemExit):
+            self.install()
+        self.assertEqual(current.exists(), after_publish)
+        pending, = self.prefix.glob(".ydm-switch-*")
+        return pending
+
+    @patch.object(installer, "verify_signature")
+    def test_recover_missing_current_and_recheck_old_signature(self, verify):
+        with patch.object(installer, "extract", self.unpack):
+            pending = self.interrupt_switch()
+            verify.reset_mock()
+            prior = self.install()
+            verify.assert_any_call(pending / ("installer" + installer.suffix()), self.key,
+                                   pending / "installer.sig")
+            self.assertFalse(pending.exists())
+            self.assertEqual((prior / "program/app").read_bytes(), b"version 1")
+            self.assertEqual((self.prefix / "current/program/app").read_bytes(), b"version 2")
+
+    @patch.object(installer, "verify_signature", lambda *_: None)
+    def test_recover_after_publish_does_not_archive_new_version_twice(self):
+        with patch.object(installer, "extract", self.unpack):
+            pending = self.interrupt_switch(after_publish=True)
+            prior = self.install()
+            self.assertFalse(pending.exists())
+            self.assertEqual(list(self.prefix.glob("previous-*")), [prior])
+            self.assertEqual((prior / "program/host").read_bytes(), b"version 1")
+            self.assertEqual((self.prefix / "current/program/host").read_bytes(), b"version 2")
+
+    @patch.object(installer, "verify_signature", lambda *_: None)
+    def test_recovery_does_not_adopt_tampered_or_rewritten_receipts(self):
+        with patch.object(installer, "extract", self.unpack):
+            pending = self.interrupt_switch()
+            (pending / "program/app").write_bytes(b"unrelated")
+            with self.assertRaises(ValueError):
+                self.install()
+            receipt = pending / "receipt.json"
+            receipt.write_text(json.dumps({"owner": installer.OWNER, "hashes": installer.hashes(pending)}))
+            with self.assertRaisesRegex(ValueError, "changed switch record"):
+                self.install()
+            # Even an internally consistent directory and receipt are not a
+            # substitute for the bytes extracted from the signed package.
+            fake = pending.rename(pending.with_name(pending.name[:-64] + installer.sha256(receipt)))
+            with self.assertRaisesRegex(ValueError, "signed installer"):
+                self.install()
+            self.assertFalse((self.prefix / "current").exists())
+            self.assertEqual((fake / "program/app").read_bytes(), b"unrelated")
+
+    @patch.object(installer, "verify_signature")
+    def test_untrusted_pending_signature_cannot_restore_or_replace_files(self, verify):
+        with patch.object(installer, "extract", self.unpack):
+            pending = self.interrupt_switch()
+
+            def verify_package(package, _key, _sig):
+                if package.parent == pending:
+                    raise ValueError("untrusted signature")
+
+            verify.side_effect = verify_package
+            with self.assertRaisesRegex(ValueError, "untrusted signature"):
+                self.install()
+            self.assertFalse((self.prefix / "current").exists())
+            self.assertEqual((pending / "program/app").read_bytes(), b"version 1")
+
+    @patch.object(installer, "verify_signature", lambda *_: None)
+    def test_single_writer_and_abandoned_stage_are_isolated(self):
+        with patch.object(installer, "extract", self.unpack):
+            self.install()
+            self.package.write_bytes(b"version 2")
+            with installer.writer(self.prefix):
+                with self.assertRaisesRegex(ValueError, "locking|running"):
+                    self.install()
+                self.assertEqual((self.prefix / "current/program/app").read_bytes(), b"version 1")
+            abandoned = self.prefix.parent / ".ydm-stage-abandoned"
+            abandoned.mkdir()
+            (abandoned / "sentinel").write_bytes(b"unrelated")
+            self.install()
+            self.assertEqual((abandoned / "sentinel").read_bytes(), b"unrelated")
+            unknown = self.prefix / "tmp-old"
+            unknown.mkdir()
+            (unknown / "sentinel").write_bytes(b"user data")
+            with self.assertRaises(ValueError):
+                self.install()
+            self.assertEqual((unknown / "sentinel").read_bytes(), b"user data")
+
+    @patch.object(installer, "verify_signature", lambda *_: None)
+    def test_unknown_previous_is_never_guessed_as_current(self):
+        with patch.object(installer, "extract", self.unpack):
+            self.install()
+            previous = (self.prefix / "current").rename(self.prefix / ("previous-" + "a" * 32))
+            with self.assertRaises(ValueError):
+                self.install()
+            self.assertFalse((self.prefix / "current").exists())
+            self.assertEqual((previous / "program/app").read_bytes(), b"version 1")
+
+    @patch.object(installer, "verify_signature", lambda *_: None)
+    def test_current_replaced_during_staging_is_left_untouched(self):
+        current = self.prefix / "current"
+        saved = self.root / "saved"
+
+        def replace_during_extract(archive, dest):
+            self.unpack(archive, dest)
+            if archive.read_bytes() == b"version 2":
+                self.assertEqual(dest.parent.parent.parent, self.prefix.parent)
+                current.rename(saved)
+                current.mkdir()
+                (current / "sentinel").write_bytes(b"unrelated")
+
+        with patch.object(installer, "extract", replace_during_extract):
+            self.install()
+            self.package.write_bytes(b"version 2")
+            with self.assertRaisesRegex(ValueError, "directory changed"):
+                self.install()
+        self.assertEqual((current / "sentinel").read_bytes(), b"unrelated")
+        self.assertEqual((saved / "program/app").read_bytes(), b"version 1")
+
+    @patch.object(installer, "verify_signature", lambda *_: None)
+    def test_damaged_new_current_after_interruption_preserves_both_versions(self):
+        with patch.object(installer, "extract", self.unpack):
+            pending = self.interrupt_switch(after_publish=True)
+            new_app = self.prefix / "current/program/app"
+            new_app.write_bytes(b"changed after switch")
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                self.install()
+            self.assertEqual(new_app.read_bytes(), b"changed after switch")
+            self.assertEqual((pending / "program/app").read_bytes(), b"version 1")
+
 
 if __name__ == "__main__":
     unittest.main()

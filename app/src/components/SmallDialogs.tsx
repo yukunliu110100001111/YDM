@@ -65,10 +65,11 @@ export function RestartDialog({ task, onCancel, onConfirm }: {
   );
 }
 
-export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, onSeparate }: {
+export function RefreshDialog({ task, initial = "", headers, requestId, onCancel, onSaved, onSeparate }: {
   task: TaskInfo;
   initial?: string;
   headers?: [string, string][];
+  requestId?: string | null;
   onCancel(): void;
   onSaved(): void;
   onSeparate(url: string): void;
@@ -101,7 +102,8 @@ export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, 
     const requestHeaders = linkOnly || (headers && address !== initial) ? [] : headers;
     try {
       if (result?.usable) {
-        await api.refreshTaskUrl(task.id, address, requestHeaders);
+        if (requestId) await api.refreshCapture(requestId, task.id, address, requestHeaders);
+        else await api.refreshTaskUrl(task.id, address, requestHeaders);
         onSaved();
       } else {
         setResult(await api.previewRefresh(task.id, address, requestHeaders));
@@ -126,7 +128,8 @@ export function RefreshDialog({ task, initial = "", headers, onCancel, onSaved, 
       <strong className="ellipsis">{displayName(task)}</strong>
       <div className="muted">{sourceHost(task.url)} · {t("saved")} {formatBytes(task.downloaded)} / {formatBytes(task.size)}</div>
       <p>{t("refreshHint")}</p>
-      <input autoFocus aria-label={t("url")} type="url" disabled={busy} autoComplete="off" spellCheck={false}
+      {requestId && <p className="muted">{t("browserPending")}</p>}
+      <input autoFocus aria-label={t("url")} type="url" disabled={busy} readOnly={!!requestId} autoComplete="off" spellCheck={false}
         value={url} onChange={e => { setUrl(e.target.value); setResult(undefined); setLinkOnly(false); }} placeholder="https://" />
       {!headers && (linkOnly || reason === "credential_store_unavailable") && (
         <label>

@@ -172,14 +172,10 @@ async fn fetch_text(
     url: &Url,
     headers: &[(String, String)],
 ) -> Result<(String, Url, String)> {
-    let mut resp = engine
-        .client()
-        .get(url.clone())
-        .headers(scoped_headers(&header_map(headers)?, origin, url))
-        .send()
-        .await?;
+    let headers = scoped_headers(&header_map(headers)?, origin, url);
+    let mut resp = engine.send_scoped(url, &headers).await?;
     let status = resp.status();
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(Error::Http {
             status: status.as_u16(),
             url: resp.url().to_string(),
@@ -601,6 +597,19 @@ pub async fn download_media(
     progress: Arc<Progress>,
     cancel: CancelToken,
 ) -> Result<PathBuf> {
+    download_media_stamped(engine, req, progress, cancel)
+        .await
+        .map(|(path, _)| path)
+}
+
+/// Carry the identity observed *before* publishing through to the task
+/// database. A later lookup by name alone could claim a replacement file.
+pub(crate) async fn download_media_stamped(
+    engine: &Engine,
+    req: &MediaRequest,
+    progress: Arc<Progress>,
+    cancel: CancelToken,
+) -> Result<(PathBuf, String)> {
     // Fail before downloading anything if we can't produce the file.
     let ffmpeg = ffmpeg::find_ffmpeg(req.ffmpeg.as_deref())
         .ok_or_else(|| Error::Tool(ffmpeg::INSTALL_HINT.into()))?;
@@ -610,10 +619,18 @@ pub async fn download_media(
             format!("{} already exists", req.output.display()),
         )));
     }
-    let tracks = match req.kind {
-        MediaKind::Hls => hls_tracks(engine, req).await?,
-        MediaKind::Dash => dash_tracks(engine, req).await?,
-        MediaKind::Ytdlp => return download_ytdlp(engine, req, progress, cancel, &ffmpeg).await,
+    if req.kind == MediaKind::Ytdlp {
+        return download_ytdlp(engine, req, progress, cancel, &ffmpeg).await;
+    }
+    let tracks = tokio::select! {
+        _ = cancel.cancelled() => return Err(Error::Cancelled),
+        result = async {
+            if req.kind == MediaKind::Hls {
+                hls_tracks(engine, req).await
+            } else {
+                dash_tracks(engine, req).await
+            }
+        } => result?,
     };
     let total_parts: usize = tracks
         .iter()
@@ -624,8 +641,17 @@ pub async fn download_media(
     progress.set_total(estimate);
 
     let workspace = cache::Workspace::open(req)?;
-    let inputs = fetch_tracks(engine, req, &tracks, &workspace.dir, &progress, &cancel).await?;
-    finish_merge(&ffmpeg, &inputs, req, &progress, &workspace).await
+    let inputs = fetch_tracks(
+        engine,
+        req,
+        &tracks,
+        &workspace,
+        &workspace.dir,
+        &progress,
+        &cancel,
+    )
+    .await?;
+    finish_merge(&ffmpeg, &inputs, req, &progress, &workspace, &cancel).await
 }
 
 /// Fetch tracks' parts into `dir` and join each into one file.
@@ -633,6 +659,7 @@ async fn fetch_tracks(
     engine: &Engine,
     req: &MediaRequest,
     tracks: &[Track],
+    workspace: &cache::Workspace,
     dir: &Path,
     progress: &Arc<Progress>,
     cancel: &CancelToken,
@@ -647,8 +674,14 @@ async fn fetch_tracks(
         progress: progress.clone(),
         rate_limit: req.rate_limit.clone(),
     };
+    workspace.verify()?;
+    std::fs::create_dir_all(dir)?;
+    let directory = cache::DirectoryId::at(dir)?;
     let mut inputs = Vec::new();
+    let versions =
+        fetch::RangeVersions::new(tracks.iter().flat_map(|t| t.init.iter().chain(&t.parts)));
     for t in tracks {
+        directory.verify(dir)?;
         // A changed playlist also invalidates its init section, byte ranges
         // and segment key references, even if the request URL stayed fixed.
         let version = cache::identity(req, &t.version)?;
@@ -656,11 +689,16 @@ async fn fetch_tracks(
         let mut files = Vec::new();
         if let Some(init) = &t.init {
             let prefix = format!("{prefix}init-");
-            files.extend(fetch::fetch_parts(&ctx, std::slice::from_ref(init), dir, &prefix).await?);
+            files.extend(
+                fetch::fetch_checked(&ctx, std::slice::from_ref(init), dir, &prefix, &versions)
+                    .await?,
+            );
         }
-        files.extend(fetch::fetch_parts(&ctx, &t.parts, dir, &prefix).await?);
+        files.extend(fetch::fetch_checked(&ctx, &t.parts, dir, &prefix, &versions).await?);
+        workspace.verify()?;
+        directory.verify(dir)?;
         let joined = dir.join(format!("{}.{}", t.name, t.ext));
-        fetch::concat(&files, &joined)?;
+        fetch::concat_cancellable(&files, &joined, cancel)?;
         inputs.push(joined);
     }
     if cancel.is_cancelled() {
@@ -675,16 +713,19 @@ async fn finish_merge(
     req: &MediaRequest,
     progress: &Arc<Progress>,
     workspace: &cache::Workspace,
-) -> Result<PathBuf> {
-    ffmpeg::merge(ffmpeg, inputs, &req.output).await?;
-    let size = std::fs::metadata(&req.output)?.len();
+    cancel: &CancelToken,
+) -> Result<(PathBuf, String)> {
+    workspace.verify()?;
+    let identity =
+        ffmpeg::merge_stamped(ffmpeg, inputs, &req.output, cancel, Some(workspace)).await?;
+    let size = identity.size;
     progress.set_total(Some(size));
     progress.set_stream_bytes(size);
     let dir = &workspace.dir;
-    if let Err(e) = std::fs::remove_dir_all(dir) {
+    if let Err(e) = workspace.cleanup() {
         tracing::warn!(error = %e, dir = %dir.display(), "could not remove media work dir");
     }
-    Ok(req.output.clone())
+    Ok((req.output.clone(), identity.stamp()))
 }
 
 /// yt-dlp page: resolve formats now (their URLs expire), download the chosen
@@ -695,10 +736,13 @@ async fn download_ytdlp(
     progress: Arc<Progress>,
     cancel: CancelToken,
     ffmpeg: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, String)> {
     use ytdlp::Transfer;
     let bin = ytdlp::find_ytdlp(req.ytdlp.as_deref()).ok_or_else(ytdlp_missing)?;
-    let info = ytdlp::extract(&bin, &req.url, &req.headers).await?;
+    let info = tokio::select! {
+        _ = cancel.cancelled() => return Err(Error::Cancelled),
+        r = ytdlp::extract(&bin, &req.url, &req.headers) => r?,
+    };
     let (video, audio) = info.choose(req.video.as_deref(), req.audio.as_deref())?;
     let workspace = cache::Workspace::open(req)?;
     let dir = &workspace.dir;
@@ -758,10 +802,16 @@ async fn download_ytdlp(
                 sub.video = None;
                 sub.audio = None;
                 sub.headers = headers;
-                let tracks = hls_tracks(engine, &sub).await?;
+                let tracks = tokio::select! {
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    r = hls_tracks(engine, &sub) => r?,
+                };
                 let sub_dir = dir.join(format!("{name}-hls"));
                 inputs.extend(
-                    fetch_tracks(engine, &sub, &tracks, &sub_dir, &progress, &cancel).await?,
+                    fetch_tracks(
+                        engine, &sub, &tracks, &workspace, &sub_dir, &progress, &cancel,
+                    )
+                    .await?,
                 );
             }
             Transfer::Dash => {
@@ -776,7 +826,7 @@ async fn download_ytdlp(
         }
     }
     progress.set_parts(chosen.len() as u64, chosen.len() as u64);
-    finish_merge(ffmpeg, &inputs, req, &progress, &workspace).await
+    finish_merge(ffmpeg, &inputs, req, &progress, &workspace, &cancel).await
 }
 
 #[cfg(test)]

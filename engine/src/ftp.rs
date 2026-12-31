@@ -1,11 +1,11 @@
 //! FTP downloads (SPEC §3.4, low priority): `ftp://[user[:pass]@]host[:port]/path`.
 //!
 //! Uses the same segment machinery as HTTP: when the server reports the
-//! size (`SIZE`), every segment gets its own control connection and starts
+//! size and accepts restart offsets, each segment uses a fresh session
 //! with `REST <offset>` + `RETR`; a connection stops reading once its
 //! (possibly split) segment is complete. Resume state, dynamic splitting,
 //! speed limits and per-host connection limits all work as for HTTP.
-//! Without `SIZE`, the file is streamed over one connection.
+//! Without restart support or `SIZE`, the file is streamed over one connection.
 
 use std::{sync::Arc, time::Duration};
 
@@ -125,6 +125,18 @@ fn map_err(e: FtpError) -> Error {
     }
 }
 
+async fn control<T>(
+    operation: impl Future<Output = std::result::Result<T, FtpError>>,
+) -> Result<T> {
+    tokio::time::timeout(READ_TIMEOUT, operation)
+        .await
+        .map_err(|_| Error::Ftp {
+            message: "FTP control request timed out".into(),
+            retryable: true,
+        })?
+        .map_err(map_err)
+}
+
 /// Connect and log in, in binary mode.
 async fn connect(t: &FtpTarget) -> Result<AsyncFtpStream> {
     let addr = format!("{}:{}", t.host, t.port);
@@ -135,15 +147,12 @@ async fn connect(t: &FtpTarget) -> Result<AsyncFtpStream> {
             retryable: true,
         })?
         .map_err(map_err)?;
-    ftp.login(t.creds.user.as_str(), t.creds.password.as_str())
-        .await
-        .map_err(map_err)?;
-    ftp.transfer_type(FileType::Binary).await.map_err(map_err)?;
+    control(ftp.login(t.creds.user.as_str(), t.creds.password.as_str())).await?;
+    control(ftp.transfer_type(FileType::Binary)).await?;
     Ok(ftp)
 }
 
-/// Size and name of an FTP file. `accepts_ranges` is assumed when the
-/// server reports a size (servers that support `SIZE` support `REST`).
+/// SIZE and REST are independent FTP capabilities.
 pub async fn probe(url: &Url, creds: Option<Credentials>) -> Result<RemoteInfo> {
     let t = FtpTarget::from_url(url, creds)?;
     probe_target(url, &t).await
@@ -151,11 +160,15 @@ pub async fn probe(url: &Url, creds: Option<Credentials>) -> Result<RemoteInfo> 
 
 async fn probe_target(url: &Url, t: &FtpTarget) -> Result<RemoteInfo> {
     let mut ftp = connect(t).await?;
-    let size = match ftp.size(t.path.as_str()).await {
+    let size = match tokio::time::timeout(READ_TIMEOUT, ftp.size(t.path.as_str()))
+        .await
+        .map_err(|_| Error::Ftp {
+            message: "FTP SIZE timed out".into(),
+            retryable: true,
+        })? {
         Ok(n) => Some(n as u64),
         // 550 = no such file. Anything else: SIZE unsupported.
         Err(FtpError::UnexpectedResponse(r)) if r.status == Status::FileUnavailable => {
-            let _ = ftp.quit().await;
             return Err(Error::Ftp {
                 message: format!("{}: no such file", t.path),
                 retryable: false,
@@ -166,12 +179,18 @@ async fn probe_target(url: &Url, t: &FtpTarget) -> Result<RemoteInfo> {
             None
         }
     };
-    let modified = ftp.mdtm(t.path.as_str()).await.ok().map(|d| d.to_string());
-    let _ = ftp.quit().await;
+    let modified = control(ftp.mdtm(t.path.as_str()))
+        .await
+        .ok()
+        .map(|d| d.to_string());
+    let accepts_ranges = size.is_some_and(|n| n > 0)
+        // resume_transfer only records an offset locally until RETR.
+        // Test the actual server on this disposable probe connection.
+        && control(ftp.custom_command("REST 1", &[Status::RequestFilePending])).await.is_ok();
     Ok(RemoteInfo {
         final_url: strip_credentials(url),
         size,
-        accepts_ranges: size.is_some(),
+        accepts_ranges,
         etag: None,
         last_modified: modified,
         filename: t.file_name(),
@@ -285,11 +304,11 @@ pub(crate) async fn fetch_range(
     };
     let offset = usize::try_from(pos).map_err(|_| Error::State("offset too large".into()))?;
     tokio::select! {
-        r = ftp.resume_transfer(offset) => r.map_err(map_err)?,
+        r = control(ftp.resume_transfer(offset)) => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
     let mut stream = tokio::select! {
-        r = ftp.retr_as_stream(t.path.as_str()) => r.map_err(map_err)?,
+        r = control(ftp.retr_as_stream(t.path.as_str())) => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
 
@@ -301,7 +320,7 @@ pub(crate) async fn fetch_range(
 
     macro_rules! flush {
         () => {{
-            let limit = seg.end().saturating_sub(write_pos) as usize;
+            let limit = seg.reserve_write(write_pos, buf.len());
             buf.truncate(limit);
             if !buf.is_empty() {
                 let n = buf.len() as u64;
@@ -322,7 +341,7 @@ pub(crate) async fn fetch_range(
             flush!();
             if write_pos >= seg.end() {
                 tokio::select! {
-                    _ = stream.finish() => {}
+                    r = control(stream.finish()) => r?,
                     _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
                 }
                 return Ok(());
@@ -367,7 +386,10 @@ pub(crate) async fn stream_once(ctx: &Ctx, t: &FtpTarget, file: &Arc<PartFile>) 
         r = connect(t) => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
-    let mut stream = ftp.retr_as_stream(t.path.as_str()).await.map_err(map_err)?;
+    let mut stream = tokio::select! {
+        r = control(ftp.retr_as_stream(t.path.as_str())) => r?,
+        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+    };
     let _active = ActiveGuard::new(&ctx.progress);
     let mut chunk = vec![0u8; 64 * 1024];
     let mut written = 0u64;
@@ -385,7 +407,9 @@ pub(crate) async fn stream_once(ctx: &Ctx, t: &FtpTarget, file: &Arc<PartFile>) 
         written += n as u64;
         ctx.progress.set_stream_bytes(written);
     }
-    stream.finish().await.map_err(map_err)?;
-    let _ = ftp.quit().await;
+    tokio::select! {
+        r = control(stream.finish()) => r?,
+        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+    };
     Ok(written)
 }

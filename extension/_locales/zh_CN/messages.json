@@ -72,6 +72,12 @@
   "linksDownload": {
     "message": "下载"
   },
+  "linksRetry": {
+    "message": "失败项已保留勾选，可重试。"
+  },
+  "linksUncertain": {
+    "message": "突出显示的链接尚未确认，请先到 YDM 核对再重新选择。"
+  },
   "linksAdded": {
     "message": "已把 $P1$ 个下载加入 YDM。",
     "placeholders": {

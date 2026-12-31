@@ -332,6 +332,16 @@ async fn retries_give_up_eventually() {
     assert!(dir.join("x.bin.part").exists());
 }
 
+async fn wait_for_written_bytes(progress: &Progress) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while progress.snapshot().downloaded == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("download did not write any bytes");
+}
+
 #[tokio::test]
 async fn cancel_then_resume_produces_correct_file() {
     let s = server().await;
@@ -353,7 +363,7 @@ async fn cancel_then_resume_produces_correct_file() {
             (eng.clone(), req.clone(), progress.clone(), cancel.clone());
         tokio::spawn(async move { eng.download(req, progress, cancel).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_written_bytes(&progress).await;
     cancel.cancel();
     let err = task.await.unwrap().unwrap_err();
     assert!(matches!(err, Error::Cancelled), "{err}");
@@ -398,14 +408,18 @@ async fn changed_remote_file_is_detected_on_resume() {
     req.output = Output::File(target.clone());
     req.connections = 2;
     let cancel = CancelToken::new();
+    let progress = Progress::new();
     let task = {
-        let (req, cancel) = (req.clone(), cancel.clone());
-        tokio::spawn(async move { engine().download(req, Progress::new(), cancel).await })
+        let (req, cancel, progress) = (req.clone(), cancel.clone(), progress.clone());
+        tokio::spawn(async move { engine().download(req, progress, cancel).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    wait_for_written_bytes(&progress).await;
     cancel.cancel();
     let first = task.await.unwrap();
     assert!(matches!(first, Err(Error::Cancelled)), "got {first:?}");
+    let checkpoint = dir.join("ch.bin.ydm");
+    let saved = SavedState::load(&checkpoint).unwrap().unwrap();
+    assert!(saved.downloaded() > 0 && saved.downloaded() < size);
 
     // Same target, but the server now has different content (new ETag).
     let mut req2 = req.clone();
@@ -415,6 +429,8 @@ async fn changed_remote_file_is_detected_on_resume() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::RemoteChanged), "{err}");
+
+    assert_eq!(SavedState::load(&checkpoint).unwrap(), Some(saved));
 
     // --restart starts over and succeeds.
     let mut req3 = req.clone();
@@ -443,7 +459,7 @@ async fn progress_reports_segments() {
         let (req, progress) = (req.clone(), progress.clone());
         tokio::spawn(async move { engine().download(req, progress, CancelToken::new()).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    wait_for_written_bytes(&progress).await;
     let snap = progress.snapshot();
     assert_eq!(snap.total, Some(size));
     assert_eq!(snap.segments.len(), 4);
@@ -656,13 +672,7 @@ async fn reliability_same_part_cannot_be_resumed_by_two_engines() {
         let (r, p, c) = (req.clone(), progress.clone(), cancel.clone());
         async move { engine().download(r, p, c).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        while progress.snapshot().downloaded == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_written_bytes(&progress).await;
     let second = engine()
         .download(req.clone(), Progress::new(), CancelToken::new())
         .await;

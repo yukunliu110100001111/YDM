@@ -54,15 +54,32 @@ pub struct ProbeResult {
 /// Login entered in the "new download" dialog.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Login {
+    pub origin: String,
     pub user: String,
     #[serde(default)]
     pub password: String,
 }
 
+fn request_origin(url: &str) -> CmdResult<String> {
+    let parsed = engine::Url::parse(url).map_err(err)?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ftp") || !parsed.has_host() {
+        return Err("invalid download origin".into());
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+
 impl Login {
-    fn credentials(&self) -> Option<engine::Credentials> {
-        (!self.user.trim().is_empty())
-            .then(|| engine::Credentials::new(self.user.trim(), self.password.clone()))
+    fn validate_origin(&self, url: &str) -> CmdResult<()> {
+        if request_origin(url)? != self.origin {
+            return Err("login belongs to a different origin".into());
+        }
+        Ok(())
+    }
+
+    fn credentials(self, url: &str) -> CmdResult<Option<engine::Credentials>> {
+        self.validate_origin(url)?;
+        Ok((!self.user.trim().is_empty())
+            .then(|| engine::Credentials::new(self.user.trim(), self.password)))
     }
 }
 
@@ -79,7 +96,7 @@ pub async fn probe_url(
         .probe_auth(
             &url,
             &headers.unwrap_or_default(),
-            login.and_then(|l| l.credentials()),
+            login.map(|l| l.credentials(&url)).transpose()?.flatten(),
         )
         .await
         .map_err(err)?;
@@ -129,6 +146,23 @@ impl AddTask {
         !self.keep_existing
             && (self.overwrite || policy == engine::settings::ConflictPolicy::Overwrite)
     }
+
+    /// Check the whole batch before adding the first task. One captured
+    /// session or dialog login can only be used on its original origin.
+    fn check_batch(&self, urls: &[String]) -> CmdResult<()> {
+        if let Some(login) = &self.login {
+            login.validate_origin(&self.url)?;
+        }
+        if self.login.is_some() || !self.headers.is_empty() {
+            let origin = request_origin(&self.url)?;
+            for url in urls {
+                if request_origin(url)? != origin {
+                    return Err("cannot share login or request headers across origins".into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn yes() -> bool {
@@ -144,6 +178,11 @@ pub fn add_task(state: State<'_, AppState>, task: AddTask) -> CmdResult<TaskId> 
 pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
     let s = state.settings.read().map_err(err)?.clone();
     let overwrite = task.allow_overwrite(s.on_conflict);
+    let auth = task
+        .login
+        .map(|l| l.credentials(&task.url))
+        .transpose()?
+        .flatten();
     let name = task
         .file_name
         .clone()
@@ -173,7 +212,7 @@ pub fn add_task_to(state: &AppState, task: AddTask) -> CmdResult<TaskId> {
     // Without it a chosen name that already exists gets a number instead.
     nt.overwrite = overwrite && file_name.is_some();
     nt.file_name = file_name;
-    nt.auth = task.login.and_then(|l| l.credentials());
+    nt.auth = auth;
     nt.checksum = checksum;
     nt.category = Some(cat);
     nt.connections = task.connections.unwrap_or(s.connections);
@@ -397,7 +436,8 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsView> {
 }
 
 /// Save and apply settings. Global speed limit, categories and the main
-/// queue's concurrency apply immediately; the per-host limit after restart.
+/// queue's concurrency apply immediately. Per-host limits and retry policy
+/// are read when the manager starts.
 #[tauri::command]
 pub fn save_settings(
     app: tauri::AppHandle,
@@ -423,8 +463,15 @@ pub fn save_settings(
             state.secrets.as_deref(),
         )
         .map_err(err)?;
-    *current = settings.clone();
     let m = &state.manager;
+    // A removed/edited plan must stay disarmed even if the user restores
+    // its previous settings before the scheduler's next poll.
+    for previous in &current.schedules {
+        if !settings.schedules.contains(previous) {
+            m.cancel_scheduled_action(previous.queue);
+        }
+    }
+    *current = settings.clone();
     m.engine().set_proxy(proxy).map_err(err)?;
     m.engine().set_multipath(settings.multipath);
     m.engine()
@@ -455,6 +502,7 @@ pub fn add_batch(
     urls: Vec<String>,
     task: AddTask,
 ) -> CmdResult<Vec<TaskId>> {
+    task.check_batch(&urls)?;
     urls.into_iter()
         .map(|url| {
             add_task_to(
@@ -527,29 +575,39 @@ fn open_with(args: &[&std::ffi::OsStr]) -> CmdResult<()> {
     } else {
         PathBuf::from("xdg-open")
     };
-    std::process::Command::new(cmd)
+    let mut child = tokio::process::Command::new(cmd)
         .args(args)
         .spawn()
-        .map(|_| ())
-        .map_err(err)
+        .map_err(err)?;
+    // Some desktop helpers stay alive while the viewer is open. Reap them
+    // asynchronously so the IPC request can return without leaking zombies.
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = child.wait().await {
+            tracing::warn!(%error, "could not wait for the desktop opener");
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
-pub fn open_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
-    let p = target_of(&state, id)?;
+pub async fn open_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
+    let p = std::path::absolute(state.manager.verified_target(id).map_err(err)?).map_err(err)?;
     open_with(&[p.as_os_str()])
 }
 
 /// Reveal the file in the platform file manager.
 #[tauri::command]
-pub fn reveal_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
+pub async fn reveal_file(state: State<'_, AppState>, id: TaskId) -> CmdResult<()> {
     let p = target_of(&state, id)?;
     if cfg!(target_os = "macos") {
         open_with(&["-R".as_ref(), p.as_os_str()])
     } else if cfg!(windows) {
         open_with(&["/select,".as_ref(), p.as_os_str()])
     } else {
-        let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or(p);
+        let dir = p
+            .parent()
+            .filter(|d| d.is_dir())
+            .ok_or_else(|| "directory not found".to_string())?;
         open_with(&[dir.as_os_str()])
     }
 }
@@ -651,6 +709,55 @@ pub async fn ffmpeg_status(state: State<'_, AppState>) -> CmdResult<ToolStatus> 
 mod tests {
     use super::*;
     use engine::settings::ConflictPolicy;
+
+    #[test]
+    fn login_is_bound_to_normalized_origin() {
+        let login = Login {
+            origin: "https://example.test".into(),
+            user: "me".into(),
+            password: "example".into(),
+        };
+        assert!(
+            login
+                .clone()
+                .credentials("https://EXAMPLE.test:443/a?sig=1")
+                .unwrap()
+                .is_some()
+        );
+        for other in [
+            "https://cdn.example.test/b",
+            "https://example.test:8443/b",
+            "http://example.test/b",
+            "file:///tmp/example",
+            "not a URL",
+        ] {
+            assert!(login.clone().credentials(other).is_err());
+        }
+    }
+
+    #[test]
+    fn batch_sessions_require_one_origin_before_adding_any_task() {
+        let mut task = AddTask {
+            url: "https://example.test/a".into(),
+            ..Default::default()
+        };
+        let same = vec![task.url.clone(), "https://example.test:443/b".into()];
+        let mixed = vec![task.url.clone(), "https://other.test/b".into()];
+        assert!(task.check_batch(&mixed).is_ok());
+        task.headers.push(("Cookie".into(), "example".into()));
+        assert!(task.check_batch(&same).is_ok());
+        assert!(task.check_batch(&mixed).is_err());
+        task.headers.clear();
+        task.login = Some(Login {
+            origin: "https://example.test".into(),
+            user: "me".into(),
+            password: "example".into(),
+        });
+        assert!(task.check_batch(&same).is_ok());
+        assert!(task.check_batch(&mixed).is_err());
+        task.url = "https://other.test/a".into();
+        assert!(task.check_batch(&[task.url.clone()]).is_err());
+    }
 
     #[test]
     fn separate_download_never_uses_overwrite_policy() {

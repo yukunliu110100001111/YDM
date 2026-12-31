@@ -117,6 +117,7 @@ struct Run {
     plan: Schedule,
     ids: HashSet<TaskId>,
     events: broadcast::Receiver<Event>,
+    cancelled: crate::CancelToken,
 }
 
 #[derive(PartialEq, Eq)]
@@ -129,9 +130,11 @@ enum State {
 impl Run {
     fn start(m: &Manager, plan: &Schedule) -> Result<Option<Self>> {
         if plan.when_done == AfterDone::Nothing {
+            m.cancel_scheduled_action(plan.queue);
             m.start_queue(plan.queue)?;
             return Ok(None);
         }
+        let cancelled = m.watch_schedule(plan.queue);
         let events = m.subscribe();
         let tasks = m.tasks()?;
         let queue = tasks.iter().filter(|t| t.queue == plan.queue);
@@ -142,13 +145,14 @@ impl Run {
         let resumed = m.start_queue(plan.queue)?;
         // A schedule can only authorize an action for work it actually
         // resumed, never for a manually running or previously finished queue.
-        if resumed == 0 || resumed != paused {
+        if resumed == 0 || resumed != paused || cancelled.is_cancelled() {
             return Ok(None);
         }
         Ok(Some(Self {
             plan: plan.clone(),
             ids: queue.map(|t| t.id).collect(),
             events,
+            cancelled,
         }))
     }
 
@@ -188,7 +192,7 @@ impl Run {
                 TaskStatus::Completed => {}
             }
         }
-        if count == 0 || count != self.ids.len() {
+        if count == 0 || count != self.ids.len() || self.cancelled.is_cancelled() {
             return Ok(State::Interrupted);
         }
         Ok(if busy {
@@ -530,6 +534,45 @@ mod tests {
                 .is_empty()
         );
         assert!(r.armed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn moving_out_and_back_between_polls_disarms_the_run() {
+        let m = manager();
+        let id = paused(&m);
+        let other = m.create_queue("other", 1).unwrap();
+        let s = shutdown_schedule();
+        let mut runner = start(&m, &s).await;
+        m.move_task(id, other, 0).unwrap();
+        m.move_task(id, DEFAULT_QUEUE, 0).unwrap();
+        m.db().set_status(id, TaskStatus::Completed, None).unwrap();
+        let out = runner
+            .tick(&m, &[s], LocalTime::new(0, 2, 1))
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(runner.armed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_stop_revokes_countdown_even_if_the_queue_is_already_idle() {
+        for all in [false, true] {
+            let m = manager();
+            let id = paused(&m);
+            let plans = [shutdown_schedule()];
+            let mut runner = start(&m, &plans[0]).await;
+            m.db().set_status(id, TaskStatus::Completed, None).unwrap();
+            let now = LocalTime::new(0, 2, 1);
+            runner.tick(&m, &plans, now).await.unwrap();
+            let mut action = runner.take_completions().pop().unwrap();
+            assert!(action.still_valid(&m, &plans, now).unwrap());
+            if all {
+                m.pause_all().await.unwrap();
+            } else {
+                assert_eq!(m.stop_queue(DEFAULT_QUEUE).await.unwrap(), 0);
+            }
+            assert!(!action.still_valid(&m, &plans, now).unwrap());
+        }
     }
 
     #[tokio::test]

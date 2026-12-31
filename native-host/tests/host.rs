@@ -54,7 +54,7 @@ fn forwards_messages_to_app_socket() {
     let listener = UnixListener::bind(&sock).unwrap();
     let server = thread::spawn(move || {
         let mut seen = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (s, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&s).read_line(&mut line).unwrap();
@@ -70,6 +70,12 @@ fn forwards_messages_to_app_socket() {
     input.extend(frame(
         r#"{"v":1,"type":"download","item":{"url":"https://a/b.zip","cookies":"x=1"}}"#,
     ));
+    input.extend(frame(
+        r#"{"v":1,"type":"take_over","request_id":"test-id","expires_at":1234,"item":{"url":"https://a/b.zip"}}"#,
+    ));
+    input.extend(frame(
+        r#"{"v":1,"type":"capture_status","request_id":"test-id","cancel":true}"#,
+    ));
     let mut child = host()
         .env("YDM_SOCKET", &sock)
         .stdin(Stdio::piped())
@@ -82,11 +88,16 @@ fn forwards_messages_to_app_socket() {
     assert!(child.wait().unwrap().success());
 
     let r = replies(&out);
-    assert_eq!(r.len(), 2);
+    assert_eq!(r.len(), 4);
     assert_eq!(r[0]["echo"], "hello");
     assert_eq!(r[1]["echo"], "download");
+    assert_eq!(r[2]["echo"], "take_over");
+    assert_eq!(r[3]["echo"], "capture_status");
     let seen = server.join().unwrap();
     assert_eq!(seen[1]["item"]["cookies"], "x=1");
+    assert_eq!(seen[2]["request_id"], "test-id");
+    assert_eq!(seen[3]["request_id"], "test-id");
+    assert_eq!(seen[3]["cancel"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

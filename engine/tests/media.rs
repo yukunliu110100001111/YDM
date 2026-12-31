@@ -896,3 +896,236 @@ async fn real_ffmpeg_merges_dash_into_mp4() {
         .unwrap();
     assert!((duration - 4.0).abs() < 0.5, "duration {duration}");
 }
+
+// Keep the playlist stable while the backing object changes mid-transfer or
+// between retries. This also exercises range validation across EXT-X-MAP.
+#[cfg(unix)]
+mod changing_media {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    async fn fixture() -> (String, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let changed = Arc::new(AtomicBool::new(false));
+        let blue = changed.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut second = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    second |= line.to_lowercase().contains("range: bytes=4-7");
+                }
+                let (status, body) = if let Some(mode) = path.strip_suffix(".m3u8") {
+                    let parts = match mode {
+                        "/empty" | "/nocontent" | "/partial" => format!("#EXTINF:1,\n{mode}"),
+                        "/single" => "#EXTINF:1,\n#EXT-X-BYTERANGE:4@0\n/aliases".into(),
+                        "/aliases" | "/aliases-mixed" | "/aliases-ok" => format!(
+                            "#EXTINF:1,\n#EXT-X-BYTERANGE:4@0\n{mode}/first\n#EXTINF:1,\n#EXT-X-BYTERANGE:4@4\n{mode}/last"
+                        ),
+                        "/key" => "#EXT-X-KEY:METHOD=AES-128,URI=\"/oversized\"\n#EXTINF:1,\n/data".into(),
+                        "/init" => "#EXT-X-MAP:URI=\"/mixed\",BYTERANGE=\"4@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:4@4\n/mixed".into(),
+                        _ => format!("#EXTINF:1,\n#EXT-X-BYTERANGE:4@0\n{mode}\n#EXTINF:1,\n#EXT-X-BYTERANGE:4@4\n{mode}"),
+                    };
+                    (
+                        "200 OK".into(),
+                        format!("#EXTM3U\n{parts}\n#EXT-X-ENDLIST\n"),
+                    )
+                } else if let Some((mode, name)) = path.rsplit_once('/')
+                    && mode.starts_with("/aliases")
+                {
+                    (
+                        format!("302 Found\r\nLocation: {mode}#{name}"),
+                        String::new(),
+                    )
+                } else if path == "/redirect" && second {
+                    ("302 Found\r\nLocation: /other".into(), String::new())
+                } else if path == "/empty" {
+                    ("200 OK".into(), String::new())
+                } else if path == "/nocontent" {
+                    ("204 No Content".into(), String::new())
+                } else if path == "/partial" {
+                    (
+                        "206 Partial Content\r\nContent-Range: bytes 0-3/8".into(),
+                        "abcd".into(),
+                    )
+                } else if path == "/oversized" {
+                    ("200 OK".into(), "x".repeat(17))
+                } else {
+                    let is_blue = blue.load(Ordering::Acquire)
+                        || matches!(path.as_str(), "/mixed" | "/aliases" | "/aliases-mixed")
+                            && second;
+                    let tag = if path == "/weak" {
+                        "W/\"v1\""
+                    } else if is_blue {
+                        "\"blue\""
+                    } else {
+                        "\"red\""
+                    };
+                    let bytes = if second { "4-7" } else { "0-3" };
+                    let total = if path == "/size" && second { 9 } else { 8 };
+                    let body = if is_blue { "BBBB" } else { "RRRR" };
+                    let validator = if path == "/aliases" || path == "/aliases-mixed" && !second {
+                        String::new()
+                    } else {
+                        format!("\r\nETag: {tag}")
+                    };
+                    (
+                        format!(
+                            "206 Partial Content{validator}\r\nContent-Range: bytes {bytes}/{total}"
+                        ),
+                        body.into(),
+                    )
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        (base, changed)
+    }
+
+    #[tokio::test]
+    async fn media_refuses_inconsistent_ranges_and_missing_segments() {
+        let (base, _) = fixture().await;
+        for case in [
+            "mixed",
+            "init",
+            "size",
+            "redirect",
+            "weak",
+            "empty",
+            "nocontent",
+            "partial",
+            "key",
+        ] {
+            let dir = tempdir(case);
+            let mut req = request(format!("{base}/{case}.m3u8"), &dir);
+            req.retry.max_retries = 0;
+            let result = run(&req).await.0;
+            match case {
+                "mixed" | "init" | "size" | "redirect" => assert!(
+                    matches!(result, Err(Error::RemoteChanged)),
+                    "{case}: {result:?}"
+                ),
+                "weak" | "key" => {
+                    assert!(matches!(result, Err(Error::Media(_))), "{case}: {result:?}")
+                }
+                "empty" => assert!(
+                    matches!(result, Err(Error::InvalidResponse(_))),
+                    "{case}: {result:?}"
+                ),
+                _ => assert!(
+                    matches!(result, Err(Error::Http { .. })),
+                    "{case}: {result:?}"
+                ),
+            }
+            assert!(!req.output.exists(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_ranges_check_the_shared_redirect_destination() {
+        let (base, _) = fixture().await;
+        for case in ["aliases", "aliases-mixed", "aliases-ok", "single"] {
+            let dir = tempdir(case);
+            let req = request(format!("{base}/{case}.m3u8"), &dir);
+            let result = run(&req).await.0;
+            match case {
+                "aliases" | "aliases-mixed" => {
+                    assert!(matches!(result, Err(Error::Media(_))), "{case}: {result:?}");
+                    assert!(!req.output.exists());
+                }
+                "aliases-ok" => assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"RRRRRRRR"),
+                _ => assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"RRRR"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn media_resume_revalidates_object_even_if_playlist_is_identical() {
+        let (base, changed) = fixture().await;
+        let dir = tempdir("media-range-resume");
+        let mut req = request(format!("{base}/resume.m3u8"), &dir);
+        req.connections = 1;
+        fail_merge(&req).await;
+        changed.store(true, Ordering::Release);
+        let out = run(&req).await.0.unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), b"BBBBBBBB");
+    }
+
+    #[tokio::test]
+    async fn media_merge_can_be_cancelled_before_publication() {
+        use tokio::time::{sleep, timeout};
+        let server = TestServer::spawn_local().await.unwrap();
+        let dir = tempdir("media-stop-merge");
+        let req = request(
+            format!("{}/hls/v0/index.m3u8?segments=1", server.url()),
+            &dir,
+        );
+        let tool = req.ffmpeg.clone().unwrap();
+        let ready = dir.join("ready");
+        std::fs::write(
+            &tool,
+            r#"#!/bin/sh
+for out; do :; done
+echo pending > "$out"
+touch "${0%/*}/ready"
+exec sleep 10
+"#,
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        let job = {
+            let cancel = cancel.clone();
+            let req = req.clone();
+            tokio::spawn(async move {
+                media::download_media(&engine(), &req, Progress::new(), cancel).await
+            })
+        };
+        timeout(Duration::from_secs(6), async {
+            while !ready.exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        let result = timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(!req.output.exists());
+        assert!(
+            !std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|f| f.file_name().to_string_lossy().starts_with(".ydm-merge-"))
+        );
+        assert!(
+            run(&MediaRequest {
+                ffmpeg: Some(fake_ffmpeg(&dir)),
+                ..req
+            })
+            .await
+            .0
+            .is_ok()
+        );
+    }
+}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type AfterDone, type BrowserStatus, type QueueInfo, type Schedule, type Settings, type ToolStatus } from "../api";
-import { formatBytes, parseRate, validTime } from "../format";
+import { formatBytes, parseExtensions, parseRate, validTime } from "../format";
 import { categoryLabel, isMac, useT, type Key } from "../i18n";
 import { NetworkSettings } from "./Network";
 import Modal from "./Modal";
@@ -49,7 +49,11 @@ export default function SettingsDialog({
   const [rate, setRate] = useState(s.global_rate_limit ? formatBytes(s.global_rate_limit) : "0");
   const [error, setError] = useState<string | null>(null);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS({ ...s, [k]: v });
-  const lines = (v: string[]) => v.join("\n");
+  // Keep separators while typing, including a trailing space or newline.
+  const [extensions, setExtensions] = useState(s.capture.extensions.join(" "));
+  const [blocked, setBlocked] = useState(s.capture.blocked_domains.join("\n"));
+  const [allowed, setAllowed] = useState(s.capture.allowed_domains.join("\n"));
+  const [categoryEdits, setCategoryEdits] = useState<Record<string, string>>({});
   const unlines = (v: string) => v.split("\n").map((x) => x.trim()).filter(Boolean);
 
   const save = () => {
@@ -64,7 +68,18 @@ export default function SettingsDialog({
       return;
     }
     api
-      .saveSettings({ ...s, global_rate_limit: bps }, clearPassword)
+      .saveSettings({
+        ...s,
+        global_rate_limit: bps,
+        capture: {
+          ...s.capture,
+          extensions: parseExtensions(extensions),
+          blocked_domains: unlines(blocked),
+          allowed_domains: unlines(allowed),
+        },
+        categories: s.categories.map(c => categoryEdits[c.id] == null ? c :
+          { ...c, extensions: parseExtensions(categoryEdits[c.id]) }),
+      }, clearPassword)
       .then(onSaved)
       .catch((e) => setError(String(e).includes("credential_store_unavailable") ? t("unlockStore") : String(e)));
   };
@@ -243,8 +258,8 @@ export default function SettingsDialog({
                     </td>
                     <td>
                       <input
-                        value={c.extensions.join(" ")}
-                        onChange={(e) => upd({ extensions: e.target.value.split(/[\s,]+/).filter(Boolean) })}
+                        value={categoryEdits[c.id] ?? c.extensions.join(" ")}
+                        onChange={(e) => setCategoryEdits({ ...categoryEdits, [c.id]: e.target.value })}
                       />
                     </td>
                     <td>
@@ -273,7 +288,10 @@ export default function SettingsDialog({
             >
               {t("addCategory")}
             </button>
-            <button onClick={() => api.defaultCategories().then((c) => set("categories", c))}>{t("resetDefaults")}</button>
+            <button onClick={() => api.defaultCategories().then((c) => {
+              setCategoryEdits({});
+              set("categories", c);
+            })}>{t("resetDefaults")}</button>
           </div>
         </div>
       )}
@@ -298,10 +316,8 @@ export default function SettingsDialog({
           <label>
             {t("extensions")}
             <input
-              value={s.capture.extensions.join(" ")}
-              onChange={(e) =>
-                set("capture", { ...s.capture, extensions: e.target.value.split(/[\s,]+/).filter(Boolean) })
-              }
+              value={extensions}
+              onChange={(e) => setExtensions(e.target.value)}
             />
           </label>
           <label>
@@ -317,16 +333,16 @@ export default function SettingsDialog({
             {t("blocked")}
             <textarea
               rows={3}
-              value={lines(s.capture.blocked_domains)}
-              onChange={(e) => set("capture", { ...s.capture, blocked_domains: unlines(e.target.value) })}
+              value={blocked}
+              onChange={(e) => setBlocked(e.target.value)}
             />
           </label>
           <label>
             {t("allowed")}
             <textarea
               rows={3}
-              value={lines(s.capture.allowed_domains)}
-              onChange={(e) => set("capture", { ...s.capture, allowed_domains: unlines(e.target.value) })}
+              value={allowed}
+              onChange={(e) => setAllowed(e.target.value)}
             />
           </label>
           <label className="check">

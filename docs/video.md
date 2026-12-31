@@ -9,6 +9,8 @@
 | 普通视频直链 | 走常规多段下载 |
 | yt-dlp（可选） | 系统装了 yt-dlp 且设置里开着时，对普通网页用 `yt-dlp -J` 拿到格式列表，YDM 自己多线程下载视频轨（和音轨）后合并。下载时重新解析（地址会过期） |
 
+同一媒体对象的多个字节范围需要匹配的强 ETag、最终地址与总长度。缺片、空响应或版本变化会中止下载。合并中取消会停止 ffmpeg 并保留工作目录。目录被替换或含有无法识别的文件时，YDM 会保留这些内容。
+
 **DRM：明确不做。** 遇到 SAMPLE-AES、FairPlay（`skd://`）、Widevine、PlayReady、DASH `ContentProtection`、yt-dlp 报告的 DRM 格式，直接报"此视频受 DRM 保护，无法下载"，不会尝试下载。
 
 不支持：直播（没有 `EXT-X-ENDLIST` 的 HLS、`type="dynamic"` 的 MPD）、多 Period 的 MPD、中途切换 init 段的 HLS。

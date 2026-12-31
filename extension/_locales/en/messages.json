@@ -73,6 +73,12 @@
   "linksDownload": {
     "message": "Download"
   },
+  "linksRetry": {
+    "message": "Failed items remain selected for retry."
+  },
+  "linksUncertain": {
+    "message": "Check highlighted links in YDM before selecting them again. Their status is unknown."
+  },
   "linksAdded": {
     "message": "Added $P1$ downloads to YDM.",
     "placeholders": {

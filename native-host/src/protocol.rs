@@ -34,21 +34,49 @@ pub struct DownloadItem {
 }
 
 impl DownloadItem {
+    /// Do not let an extension turn a private page address into a public
+    /// Referer, even when an older extension sends the entire page URL.
+    pub fn source_url(&self, source: &str) -> Option<String> {
+        let destination = url::Url::parse(&self.url).ok()?;
+        let mut page = url::Url::parse(source).ok()?;
+        if !matches!(page.scheme(), "http" | "https")
+            || !matches!(destination.scheme(), "http" | "https")
+            || (page.scheme() == "https" && destination.scheme() != "https")
+        {
+            return None;
+        }
+        if page.origin() != destination.origin() {
+            return Some(format!("{}/", page.origin().ascii_serialization()));
+        }
+        page.set_username("").ok()?;
+        page.set_password(None).ok()?;
+        page.set_fragment(None);
+        page.set_query(None);
+        Some(page.into())
+    }
+
     /// Request headers for the engine: Cookie, Referer, User-Agent + extras.
     pub fn request_headers(&self) -> Vec<(String, String)> {
         let mut h = Vec::new();
         if let Some(c) = self.cookies.as_deref().filter(|c| !c.is_empty()) {
             h.push(("Cookie".to_string(), c.to_string()));
         }
-        if let Some(r) = self.referrer.as_deref().filter(|r| !r.is_empty()) {
-            h.push(("Referer".to_string(), r.to_string()));
+        if let Some(r) = self.referrer.as_deref().and_then(|s| self.source_url(s)) {
+            h.push(("Referer".to_string(), r));
         }
         if let Some(ua) = self.user_agent.as_deref().filter(|u| !u.is_empty()) {
             h.push(("User-Agent".to_string(), ua.to_string()));
         }
         for (k, v) in &self.headers {
-            let dup = h.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k));
-            if !dup {
+            let key = k.trim();
+            if h.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(key)) {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("referer") {
+                if let Some(source) = self.source_url(v) {
+                    h.push(("Referer".to_string(), source));
+                }
+            } else {
                 h.push((k.clone(), v.clone()));
             }
         }
@@ -62,7 +90,9 @@ impl DownloadItem {
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Handshake: returns versions and the capture rules.
-    Hello { ext_version: Option<String> },
+    Hello {
+        ext_version: Option<String>,
+    },
     /// Download one file (captured download or "download this link").
     Download {
         item: DownloadItem,
@@ -70,7 +100,20 @@ pub enum Request {
         show_dialog: Option<bool>,
     },
     /// "Download all links": the user picked these in the extension.
-    DownloadMany { items: Vec<DownloadItem> },
+    DownloadMany {
+        items: Vec<DownloadItem>,
+    },
+    /// A browser is holding its own download until a task is committed.
+    /// Distinct from Download so old apps reject it without opening a dialog.
+    TakeOver {
+        item: DownloadItem,
+        request_id: String,
+        expires_at: u64,
+    },
+    CaptureStatus {
+        request_id: String,
+        cancel: bool,
+    },
     /// Current capture rules.
     GetRules,
 }
@@ -98,6 +141,11 @@ pub struct Response {
     pub rules: Option<CaptureRules>,
     /// Tasks created by a download request (empty when a dialog was shown).
     pub task_ids: Vec<i64>,
+    /// Indices relative to one download_many message, in submission order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_indices: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 impl Response {
@@ -237,7 +285,7 @@ mod tests {
     #[test]
     fn headers_from_item() {
         let item = DownloadItem {
-            url: "u".into(),
+            url: "https://h/f.zip".into(),
             cookies: Some("s=1".into()),
             referrer: Some("https://page/".into()),
             user_agent: Some("UA".into()),
@@ -256,5 +304,20 @@ mod tests {
                 ("Accept".to_string(), "*/*".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn browser_source_cannot_leak_page_credentials_or_cross_origin_paths() {
+        let mut item = DownloadItem {
+            url: "https://site.test/file".into(),
+            referrer: Some("https://user:pass@site.test/path?token=s#secret".into()),
+            ..Default::default()
+        };
+        assert_eq!(item.request_headers()[0].1, "https://site.test/path");
+        item.url = "https://site.test:444/file".into();
+        assert_eq!(item.request_headers()[0].1, "https://site.test/");
+        item.url = "http://site.test/file".into();
+        item.headers = vec![(" REferer ".into(), item.referrer.clone().unwrap())];
+        assert!(item.request_headers().is_empty());
     }
 }

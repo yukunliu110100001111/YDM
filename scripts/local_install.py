@@ -9,15 +9,21 @@ command with the retained installer, signature and previous trusted digest.
 """
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import uuid
+
+OWNER = "app.ydm.desktop"
+PENDING = re.compile(r"\.ydm-switch-([0-9a-f]{32})-([0-9a-f]{64})")
 
 
 def suffix():
@@ -96,10 +102,18 @@ def extract(archive, dest):
         binaries(dest, kind)
 
 
+def linked(path):
+    if path.is_symlink():
+        return True
+    if os.name == "nt" and path.exists():
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
 def hashes(root):
     result = {}
     for path in root.rglob("*"):
-        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        if linked(path) or not (path.is_dir() or path.is_file()):
             raise ValueError(f"unexpected link in program: {path}")
         if path.is_file() and path != root / "receipt.json":
             result[path.relative_to(root).as_posix()] = sha256(path)
@@ -111,21 +125,117 @@ def verify_tree(root, expected):
         raise ValueError("installed SHA256 hashes do not match the verified package")
 
 
-def existing_install(prefix):
-    current = prefix / "current"
-    if prefix.is_symlink() or current.is_symlink():
-        raise ValueError("installation path may not be a symlink")
-    if not prefix.exists() or not any(prefix.iterdir()):
-        return False
-    if not (current / "receipt.json").is_file() or any(
-        p.name != "current" and not p.name.startswith("previous-") for p in prefix.iterdir()
-    ):
-        raise ValueError("choose a new directory separate from the YDM data library")
-    receipt = json.loads((current / "receipt.json").read_text(encoding="utf-8"))
-    if receipt.get("owner") != "app.ydm.desktop" or not receipt.get("hashes"):
+def check_install(root, key=None, receipt_digest=None):
+    """A pending tree is eligible for recovery only after a fresh signed extraction."""
+    package = root / ("installer" + suffix())
+    receipt = root / "receipt.json"
+    required = {package.name, "installer.sig", "program", receipt.name}
+    if (linked(root) or not root.is_dir() or {p.name for p in root.iterdir()} != required
+            or any(linked(p) for p in root.iterdir())
+            or not all(p.is_file() for p in (receipt, package, root / "installer.sig"))
+            or not (root / "program").is_dir()):
+        raise ValueError("unrecognized installation layout")
+    raw = receipt.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if receipt_digest and digest != receipt_digest:
+        raise ValueError("changed switch record")
+    info = json.loads(raw)
+    if not isinstance(info, dict) or info.get("owner") != OWNER or not info.get("hashes"):
         raise ValueError("unrecognized installation")
-    verify_tree(current, receipt["hashes"])
+    verify_tree(root, info["hashes"])
+    if key is not None:
+        verify_signature(package, key, root / "installer.sig")
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "program"
+            extract(package, program)
+            # Include a possible program/receipt.json in the comparison.
+            actual = {name: value for name, value in info["hashes"].items()
+                      if name.startswith("program/")}
+            if not actual or hashes(Path(tmp)) != actual:
+                raise ValueError("program does not match the signed installer")
+    return digest
+
+
+def move_tree(source, target, identity):
+    """Do not replace an existing directory or move a substituted source."""
+    if (not os.path.samestat(identity, source.lstat()) or linked(source)
+            or os.path.lexists(target)):
+        raise ValueError("installation directory changed during switch")
+    source.rename(target)
+
+
+def layout(prefix):
+    """Never guess which archived version or abandoned work directory to adopt."""
+    if linked(prefix) or not prefix.name or prefix.name == "..":
+        raise ValueError("choose a dedicated installation directory without links")
+    pending = None
+    if not prefix.exists():
+        return None
+    for path in prefix.iterdir():
+        if linked(path) or not path.is_dir():
+            raise ValueError("unexpected file or link in installation directory")
+        if path.name == "current" or re.fullmatch(r"previous-[0-9a-f]{32}", path.name):
+            continue
+        if pending is not None or not PENDING.fullmatch(path.name):
+            raise ValueError("unrecognized or ambiguous installation directory")
+        pending = path
+    if not pending and not (prefix / "current").exists() and any(prefix.iterdir()):
+        raise ValueError("missing current version with no verified switch record")
+    return pending
+
+
+def existing_install(prefix):
+    if layout(prefix):
+        raise ValueError("interrupted switch requires signature verification with --apply")
+    current = prefix / "current"
+    if not current.exists():
+        return False
+    check_install(current)
     return True
+
+
+@contextmanager
+def writer(prefix):
+    """Keep the lock inode stable across crashes, renames and competing writers."""
+    lock = prefix.with_name("." + prefix.name + ".ydm-install.lock")
+    if linked(lock) or (lock.exists() and not lock.is_file()):
+        raise ValueError("invalid installation lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0
+                or not os.path.samestat(info, lock.lstat())):
+            raise ValueError("invalid installation lock")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("another installation is running or locking is unavailable") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def recover(prefix, pending, key):
+    """The atomic current -> pending rename doubles as the switch record."""
+    uid, digest = PENDING.fullmatch(pending.name).groups()
+    previous = prefix / ("previous-" + uid)
+    if previous.exists():
+        raise ValueError("conflicting switch record")
+    prior = pending.lstat()
+    check_install(pending, key, digest)
+    current = prefix / "current"
+    if not current.exists():
+        move_tree(pending, current, prior)
+        return None
+    # Both renames completed but the final check or archival was interrupted.
+    check_install(current, key)
+    move_tree(pending, previous, prior)
+    return previous
 
 
 def install(archive, digest, prefix=None, key=None, signature=None, apply=False):
@@ -135,38 +245,67 @@ def install(archive, digest, prefix=None, key=None, signature=None, apply=False)
         return None
     if not (prefix and key and signature):
         raise ValueError("--apply requires --prefix, --public-key and --signature")
-    upgrade = existing_install(prefix)
     verify_signature(archive, key, signature)
-    prefix.mkdir(mode=0o700, parents=True, exist_ok=True)
+    layout(prefix)
+    prefix.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with writer(prefix):
+        prefix.mkdir(mode=0o700, exist_ok=True)
+        pending = layout(prefix)
+        if pending:
+            previous = recover(prefix, pending, key)
+            if previous and sha256(prefix / "current" / ("installer" + suffix())) == digest.lower():
+                return previous
+        return deploy(archive, digest.lower(), prefix, key, signature)
+
+
+def deploy(archive, digest, prefix, key, signature):
     current = prefix / "current"
-    previous = prefix / ("previous-" + uuid.uuid4().hex) if upgrade else None
-    with tempfile.TemporaryDirectory(dir=prefix) as work:
+    directory = prefix.lstat()
+    uid = uuid.uuid4().hex
+    previous = pending = None
+    if current.exists():
+        prior = current.lstat()
+        receipt_digest = check_install(current, key)
+        previous = prefix / ("previous-" + uid)
+        pending = prefix / (".ydm-switch-" + uid + "-" + receipt_digest)
+        if previous.exists() or pending.exists():
+            raise ValueError("installation archive already exists")
+    # A killed extractor must not leave an unowned directory inside prefix.
+    with tempfile.TemporaryDirectory(dir=prefix.parent, prefix=".ydm-stage-") as work:
+        if Path(work).stat().st_dev != prefix.stat().st_dev:
+            raise ValueError("installation and staging must be on the same filesystem")
         stage = Path(work) / "stage"
         stage.mkdir()
         package = stage / ("installer" + suffix())
         sig = stage / "installer.sig"
         shutil.copyfile(archive, package)
         shutil.copyfile(signature, sig)
-        if sha256(package) != digest.lower():
+        if sha256(package) != digest:
             raise ValueError("package changed during staging")
         verify_signature(package, key, sig)
         extract(package, stage / "program")
         expected = hashes(stage)
-        if expected[package.name] != digest.lower():
+        if expected[package.name] != digest:
             raise ValueError("package changed during extraction")
-        receipt = {"owner": "app.ydm.desktop", "hashes": expected}
+        receipt = {"owner": OWNER, "hashes": expected}
         (stage / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-        if previous:
-            current.rename(previous)
+        staged = stage.stat()
+        if not os.path.samestat(directory, prefix.lstat()) or layout(prefix):
+            raise ValueError("installation directory changed during staging")
+        if pending:
+            move_tree(current, pending, prior)
         try:
-            stage.rename(current)
+            move_tree(stage, current, staged)
             verify_tree(current, expected)
         except Exception:
-            if current.exists() and not stage.exists():
-                current.rename(stage)
-            if previous:
-                previous.rename(current)
+            if (current.exists() and not stage.exists()
+                    and os.path.samestat(staged, current.lstat())):
+                move_tree(current, stage, staged)
+            if pending and not current.exists():
+                move_tree(pending, current, prior)
             raise
+        if pending:
+            move_tree(pending, previous, prior)
     return previous
 
 

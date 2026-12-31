@@ -46,7 +46,11 @@ type Dialog =
   | { kind: "remove"; tasks: TaskInfo[] }
   | { kind: "queue"; queue?: QueueInfo }
   | { kind: "restart"; task: TaskInfo }
-  | { kind: "refresh"; task: TaskInfo; url?: string; headers?: [string, string][] };
+  | { kind: "refresh"; task: TaskInfo; url?: string; headers?: [string, string][]; capture?: Capture };
+
+function activeCapture(dialog: Dialog) {
+  return dialog.kind === "new" || dialog.kind === "refresh" ? dialog.capture : undefined;
+}
 
 export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -76,6 +80,18 @@ export default function App() {
   ), [rawQueues, t]);
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
+  const request = activeCapture(dialog);
+  const cancelDialog = () => {
+    if (request?.request_id) api.cancelCapture(request.request_id).catch(report);
+    setDialog({ kind: "none" });
+  };
+  useEffect(() => {
+    if (!request?.request_id || !request.expires_at) return;
+    const timer = setTimeout(() => {
+      setDialog(current => activeCapture(current)?.request_id === request.request_id ? { kind: "none" } : current);
+    }, Math.max(0, request.expires_at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [request]);
   const revision = useRef(0);
   const reload = useCallback(async () => {
     const current = ++revision.current;
@@ -107,8 +123,12 @@ export default function App() {
         .takeCaptures()
         .then((c) => c.length && setCaptures((old) => [...old, ...c]))
         .catch(() => {});
-    fetchCaptures();
     const unCap = api.onCapture(fetchCaptures);
+    const unEnded = api.onCaptureEnded(id => {
+      setCaptures(list => list.filter(item => item.request_id !== id));
+      setDialog(current => activeCapture(current)?.request_id === id ? { kind: "none" } : current);
+    });
+    Promise.all([unCap, unEnded]).then(fetchCaptures).catch(report);
     const unUpdate = api.onUpdateAvailable((u) => setUpdate(u.version));
     const unPower = api.onPowerCountdown((c) =>
       setPower(c ? { action: c.action, until: Date.now() + c.seconds * 1000 } : null),
@@ -117,6 +137,7 @@ export default function App() {
       clearTimeout(pending);
       un.then((f) => f());
       unCap.then((f) => f());
+      unEnded.then((f) => f());
       unPower.then((fs) => fs.forEach((f) => f()));
       unUpdate.then((f) => f());
     };
@@ -127,6 +148,7 @@ export default function App() {
     if (dialog.kind === "none" && captures.length > 0 && settings) {
       const [next, ...rest] = captures;
       setCaptures(rest);
+      if (next.expires_at && next.expires_at <= Date.now()) return;
       setDialog({ kind: "new", urls: [next.url], capture: next });
     }
   }, [dialog.kind, captures, settings]);
@@ -241,7 +263,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (dialog.kind !== "none") {
-        if (e.key === "Escape" && dialog.kind !== "refresh") setDialog({ kind: "none" });
+        if (e.key === "Escape" && dialog.kind !== "refresh") cancelDialog();
         return;
       }
       const target = e.target as HTMLElement;
@@ -291,6 +313,7 @@ export default function App() {
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
+    if (dialog.kind !== "none") return;
     const text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
     const urls = extractUrls(text);
     if (urls.length) openNew(urls);
@@ -508,14 +531,14 @@ export default function App() {
             tasks={dialog.separateQueue != null ? [] : tasks}
             settings={settings}
             queues={queues}
-            onClose={() => setDialog({ kind: "none" })}
+            onClose={cancelDialog}
             onAdded={() => {
-              setDialog({ kind: "none" });
+              setDialog(current => current === dialog ? { kind: "none" } : current);
               reload();
             }}
             onRefresh={(id, url, headers) => {
               const task = tasks.find(x => x.id === id);
-              if (task) setDialog({ kind: "refresh", task, url, headers });
+              if (task) setDialog({ kind: "refresh", task, url, headers, capture: dialog.capture });
             }}
           />
         )}
@@ -561,16 +584,17 @@ export default function App() {
             task={dialog.task}
             initial={dialog.url}
             headers={dialog.headers}
+            requestId={dialog.capture?.request_id}
             onSeparate={url => setDialog({
               kind: "new", urls: [url], separateQueue: dialog.task.queue,
-              capture: url === dialog.url && dialog.headers ? {
+              capture: dialog.capture?.request_id ? dialog.capture : url === dialog.url && dialog.headers ? {
                 url, headers: dialog.headers, file_name: null, file_size: null,
                 page_url: null, media: null, mime: null, title: null,
               } : undefined,
             })}
-            onCancel={() => setDialog({ kind: "none" })}
+            onCancel={cancelDialog}
             onSaved={() => {
-              setDialog({ kind: "none" });
+              setDialog(current => current === dialog ? { kind: "none" } : current);
               reload();
             }}
           />

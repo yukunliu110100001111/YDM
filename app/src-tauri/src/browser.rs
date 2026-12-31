@@ -13,10 +13,14 @@ use tauri::{AppHandle, Emitter, Manager as _};
 use crate::AppState;
 use crate::commands::{AddTask, add_task_to};
 use crate::ipc;
+pub(crate) mod handoff;
+use handoff::Handoffs;
 
 /// A captured download waiting for the user in the "new download" dialog.
 #[derive(Debug, Clone, Serialize)]
 pub struct Capture {
+    pub request_id: Option<String>,
+    pub expires_at: Option<u64>,
     pub url: String,
     pub file_name: Option<String>,
     pub file_size: Option<u64>,
@@ -37,10 +41,12 @@ fn base_name(name: Option<&str>) -> Option<String> {
 impl From<DownloadItem> for Capture {
     fn from(item: DownloadItem) -> Self {
         Self {
+            request_id: None,
+            expires_at: None,
             file_name: base_name(item.filename.as_deref()),
             file_size: item.file_size,
             headers: item.request_headers(),
-            page_url: item.page_url.clone(),
+            page_url: item.page_url.as_deref().and_then(|s| item.source_url(s)),
             media: engine::media::MediaKind::detect(&item.url, item.mime.as_deref()),
             mime: item.mime.clone(),
             title: item.title.clone(),
@@ -49,7 +55,7 @@ impl From<DownloadItem> for Capture {
     }
 }
 
-struct AppBackend(AppHandle);
+struct AppBackend(AppHandle, Arc<Handoffs>);
 
 impl ipc::Backend for AppBackend {
     fn settings(&self) -> Settings {
@@ -85,7 +91,19 @@ impl ipc::Backend for AppBackend {
         add_task_to(&state, task).map(|id| id.0)
     }
 
-    fn show_dialog(&self, item: DownloadItem) -> Result<(), String> {
+    fn handoffs(&self) -> &Handoffs {
+        &self.1
+    }
+
+    fn dismiss(&self, id: &str) {
+        let state = self.0.state::<AppState>();
+        if let Ok(mut queue) = state.captures.lock() {
+            queue.retain(|c| c.request_id.as_deref() != Some(id));
+        }
+        let _ = self.0.emit("capture-ended", id);
+    }
+
+    fn show_dialog(&self, item: DownloadItem, request: Option<(&str, u64)>) -> Result<(), String> {
         if self.0.get_webview_window("main").is_none() {
             return Err("YDM window unavailable".into());
         }
@@ -95,7 +113,12 @@ impl ipc::Backend for AppBackend {
             .captures
             .lock()
             .map_err(|_| "YDM capture queue unavailable")?;
-        pending.push(Capture::from(item));
+        let mut capture = Capture::from(item);
+        if let Some((id, expires)) = request {
+            capture.request_id = Some(id.to_owned());
+            capture.expires_at = Some(expires);
+        }
+        pending.push(capture);
         if let Err(e) = self.0.emit("capture", ()) {
             pending.pop();
             return Err(e.to_string());
@@ -106,7 +129,9 @@ impl ipc::Backend for AppBackend {
 
 /// Start the socket server the native host talks to.
 pub fn start_ipc(app: &AppHandle) {
-    let backend: Arc<dyn ipc::Backend> = Arc::new(AppBackend(app.clone()));
+    let handoffs = Arc::new(Handoffs::default());
+    app.manage(handoffs.clone());
+    let backend: Arc<dyn ipc::Backend> = Arc::new(AppBackend(app.clone(), handoffs));
     let path = ipc::socket_path();
     tauri::async_runtime::spawn(async move {
         match ipc::bind(&path).await {
@@ -117,6 +142,39 @@ pub fn start_ipc(app: &AppHandle) {
             Err(e) => tracing::error!(error = %e, "browser IPC unavailable"),
         }
     });
+}
+
+#[tauri::command]
+pub fn cancel_capture(handoffs: tauri::State<'_, Arc<Handoffs>>, request_id: String) {
+    handoffs.cancel(&request_id);
+}
+
+#[tauri::command]
+pub fn submit_capture(
+    state: tauri::State<'_, AppState>,
+    handoffs: tauri::State<'_, Arc<Handoffs>>,
+    request_id: String,
+    task: AddTask,
+) -> Result<engine::TaskId, String> {
+    handoffs.claim(&request_id, &task.url)?;
+    let added = add_task_to(&state, task);
+    handoffs.finish(&request_id, added.as_ref().ok().map(|id| id.0));
+    added
+}
+
+#[tauri::command]
+pub async fn refresh_capture(
+    state: tauri::State<'_, AppState>,
+    handoffs: tauri::State<'_, Arc<Handoffs>>,
+    request_id: String,
+    id: engine::TaskId,
+    url: String,
+    headers: Option<Vec<(String, String)>>,
+) -> Result<(), String> {
+    handoffs.claim(&request_id, &url)?;
+    let saved = crate::commands::refresh_task_url(state, id, url, headers).await;
+    handoffs.finish(&request_id, saved.as_ref().ok().map(|_| id.0));
+    saved
 }
 
 /// The `ydm-native-host` executable: `$YDM_NATIVE_HOST`, else next to the

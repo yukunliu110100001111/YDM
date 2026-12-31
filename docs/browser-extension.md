@@ -15,10 +15,11 @@ Supported browsers: **Chrome, Edge, Brave, Chromium and Vivaldi** (Manifest V3),
 
 ## What it does
 
-- **Takes over downloads.** When the browser starts a download that matches your rules (**YDM → Settings → Browser**: file extensions, minimum size, sites to skip or to capture only), the extension cancels the browser's download and sends it to YDM. YDM shows its New Download dialog, or starts right away if you turned the dialog off.
+- Set file types, minimum size and site rules under **YDM → Settings → Browser**. When a download matches, YDM opens the New Download dialog or adds the task directly if you turned the dialog off.
 - **Option-click to skip.** Hold **Option** while clicking a link to let the browser download it itself.
-- **Browser fallback.** On Chrome and Firefox the extension pauses a matching GET and waits for YDM to accept the task or dialog. A failure or timeout resumes the same browser download. POSTs, unknown methods and explicitly single-use URLs stay with the browser. If a reply is lost after the app accepted a task, check both lists for duplicates.
+- On Chrome and Firefox the extension pauses a matching GET. It cancels the original only after YDM confirms that it saved the new task or refreshed an existing one. Cancelling the dialog, leaving it unanswered for two minutes or losing contact with YDM makes the extension try to resume the same browser download. POSTs, unknown methods and explicitly single-use URLs stay with the browser. If the app quits after saving a task but before confirming it, check both lists for duplicates.
 - **Context menu.** Right-click a link for **Download link with YDM**, a video or audio element for **Download this media with YDM**, or a page for **Download all links on the page with YDM…**, which opens a list where you can filter by type and tick the links you want.
+  The link picker keeps failed items selected for retry. If YDM could not confirm some items, check those highlighted links in your task list before selecting them again.
 - **Video.** The extension notices video and audio responses, `.m3u8` (HLS) and `.mpd` (DASH) on the page. A **Download this video with YDM** button appears when you hover over a video player, and the toolbar icon shows how many media items it found.
 - **Toolbar popup.** Shows whether YDM is connected (and its version), a switch to turn capturing on or off, the media found on the current page, and a **Reconnect** button. A red **!** on the icon means YDM and the extension are different versions; update both.
 
@@ -103,6 +104,8 @@ The manifest tells the browser where `ydm-native-host` is and which extension ma
 Messages carry a protocol version. If YDM and the extension don't speak the same version, the popup tells you to update both. The protocol is documented in [browser-integration.md](browser-integration.md) (in Chinese).
 
 ## Privacy and permissions
+
+The extension removes credentials, query parameters and fragments from the referring page URL. When the file comes from another origin it sends only the referring origin. It omits the referrer entirely when an HTTPS page links to an HTTP download. These rules also apply to links selected through the context menu.
 
 Everything stays on your Mac. The extension talks only to YDM through the browser's native messaging (or, in Safari, through YDM's local socket, which only your user account can open). It has no analytics and sends nothing to any server.
 

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type Capture, type QueueInfo, type Settings, type TaskInfo } from "../api";
+import { api, type AddTask, type Capture, type Login, type QueueInfo, type Settings, type TaskInfo } from "../api";
 import {
   displayName,
   formatBytes,
   formatDuration,
   isBatchTemplate,
+  loginOrigin,
   streamLabel,
   taskFields,
   validChecksum,
@@ -55,8 +56,7 @@ export default function NewTaskDialog({
   const [error, setError] = useState<string | null>(null);
   const [showLogin, setShowLogin] = useState(false);
   const [needsLogin, setNeedsLogin] = useState(false);
-  const [user, setUser] = useState("");
-  const [password, setPassword] = useState("");
+  const [credentials, setCredentials] = useState<Login | null>(null);
   const [checksum, setChecksum] = useState("");
   const [batch, setBatch] = useState<{ template: string; urls: string[] } | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -65,14 +65,17 @@ export default function NewTaskDialog({
   const [probeNonce, setProbeNonce] = useState(0);
 
   const typed = url.split(/\s+/).filter(Boolean);
-  const template = typed.length === 1 && isBatchTemplate(typed[0]) ? typed[0] : null;
+  const requestId = capture?.request_id;
+  const template = !requestId && typed.length === 1 && isBatchTemplate(typed[0]) ? typed[0] : null;
   const expanded = batch?.template === template ? batch.urls : null;
   const list = template ? expanded ?? [] : typed;
   const single = list.length === 1 ? list[0] : null;
-  const login = user.trim() ? { user: user.trim(), password } : null;
+  const origin = loginOrigin(list);
+  const { user, password } = credentials?.origin === origin ? credentials : { user: "", password: "" };
+  const login = origin && user.trim() ? { origin, user: user.trim(), password } : null;
   const { name, category, dir, probe, media, mediaError } = taskFields(single, capture, inspection, edits);
   const probing = !!single && /^(https?|ftp):\/\//i.test(single) && inspection?.url !== single;
-  const canSubmit = list.length > 0 && !probing && !mediaError && !submitting;
+  const canSubmit = list.length > 0 && (!requestId || single === capture?.url) && !probing && !mediaError && !submitting;
   const retryProbe = () => {
     setInspection(null);
     setProbeNonce((n) => n + 1);
@@ -179,7 +182,7 @@ export default function NewTaskDialog({
       }
       if (list.length > 1) {
         await api.addBatch(list, {
-          url: "",
+          url: list[0],
           dir: dir || null,
           category: category || null,
           connections,
@@ -192,7 +195,7 @@ export default function NewTaskDialog({
         return;
       }
       for (const u of list) {
-        await api.addTask({
+        const task: AddTask = {
           url: u,
           dir: dir || null,
           file_name: single ? name || null : null,
@@ -209,7 +212,9 @@ export default function NewTaskDialog({
           login,
           checksum: single && !media ? checksum.trim() || null : null,
           overwrite: overwrite ?? false,
-        });
+        };
+        if (requestId) await api.submitCapture(requestId, task);
+        else await api.addTask(task);
       }
       if (version === targetVersion.current) onAdded();
     } catch (e) {
@@ -244,11 +249,19 @@ export default function NewTaskDialog({
           autoFocus
           rows={list.length > 1 ? 4 : 2}
           value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          readOnly={!!requestId || submitting}
+          onChange={(e) => {
+            const next = e.target.value;
+            if (loginOrigin(next.split(/\s+/).filter(Boolean)) !== credentials?.origin || isBatchTemplate(next)) {
+              setCredentials(null);
+            }
+            setUrl(next);
+          }}
           spellCheck={false}
         />
       </label>
       {keepExisting && <p className="muted">{t("keepOriginal")}</p>}
+      {requestId && <p className="muted">{t("browserPending")}</p>}
       {source && (
         <p className="muted">
           {t("captured")}
@@ -370,14 +383,23 @@ export default function NewTaskDialog({
       <details open={showLogin} onToggle={(e) => setShowLogin((e.target as HTMLDetailsElement).open)}>
         <summary>{t("login")}</summary>
         <p className="muted">{t("secureLogin")}</p>
+        {!origin && <p className="muted">{t("singleOriginLogin")}</p>}
         <div className="row">
           <label className="grow">
             {t("user")}
-            <input value={user} autoComplete="off" onChange={(e) => setUser(e.target.value)} />
+            <input value={user} disabled={!origin} autoComplete="off"
+              onChange={(e) => {
+                const value = e.target.value;
+                if (origin) setCredentials(old => ({ origin, user: value, password: old?.origin === origin ? old.password : "" }));
+              }} />
           </label>
           <label className="grow">
             {t("password")}
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            <input type="password" value={password} disabled={!origin}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (origin) setCredentials(old => ({ origin, user: old?.origin === origin ? old.user : "", password: value }));
+              }} />
           </label>
           {single && !mediaError && (
             <button disabled={!user.trim()} onClick={retryProbe}>

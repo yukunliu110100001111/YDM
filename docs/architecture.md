@@ -79,9 +79,9 @@ All Rust crates share one Cargo workspace (edition 2024). Dependency versions ar
 1. **Probe** (`engine::probe`). Send `HEAD`; if that fails or doesn't clearly announce range support, send `GET` with `Range: bytes=0-0`. Collect the size, range support, `ETag`, `Last-Modified`, the file name from `Content-Disposition` or the URL, and the final URL after redirects.
 2. **Pick the target** (`engine::filename`, `engine::targets`). Clean up the file name and resolve conflicts. `Output::Dir` and `Output::Named` add ` (1)`, ` (2)`… to a taken name; `Output::Resume` reopens a fixed partial path while retaining numbering on conflict. Only `Output::File` permits replacing an existing file. The engine keeps a registry of the files running downloads are writing, and the choice of a name and its registration happen under one lock, so two downloads can never share a target or a `.part` file.
 3. **Pre-allocate** `<target>.part` to the full size.
-4. **Download.** If the server supports ranges and the size is known, run N workers (default 8, 1 to 32), each with its own HTTP/1.1 connection, writing at its own offset with positioned writes (`write_all_at`). Otherwise fall back to a single stream.
+4. **Download.** For HTTP with byte ranges, a known size and a strong ETag or valid Last-Modified date, run N workers (default 8, 1 to 32), each with its own HTTP/1.1 connection, writing at its own offset with positioned writes (`write_all_at`). With ranges but no validator, use one response and refuse to append after an interruption. Without ranges or a known size, stream from the beginning.
 5. **Verify** the size, plus an optional MD5 or SHA-256 checksum computed by streaming the file (`engine::checksum`), before publishing. Explicit replacement uses rename. Other outputs use an exclusive hard link followed by unlinking the partial path. A checksum mismatch is retained for inspection at a free name and reported as a failure.
-6. **Mark** the file with `com.apple.quarantine` (`engine::quarantine`, macOS only, done by the task manager), recording the download and page URLs without credentials.
+6. **Mark** the file with `com.apple.quarantine` (`engine::quarantine`, macOS only, done by the task manager), recording the download and page URLs without credentials, queries or fragments.
 
 The engine never loads a whole file into memory; reading and writing are streamed.
 
@@ -89,7 +89,7 @@ The engine never loads a whole file into memory; reading and writing are streame
 
 `engine::progress` holds the segment table (`start`, `pos`, `end` per segment) that the workers share and that observers can snapshot cheaply (the UI draws the colored segment bar from it).
 
-When a worker finishes its segment, `Progress::claim_work` either gives it an unclaimed segment or splits the segment with the most bytes left at its midpoint, as long as the remainder is larger than the minimum split size (1 MiB). The original worker keeps the first half; the idle worker takes the second. A segment's `end` is an atomic value that only shrinks, and a worker re-reads it before every write, so a split can never make two workers write the same bytes.
+When a worker finishes its segment, `Progress::claim_work` either gives it an unclaimed segment or splits the segment with the most bytes left at its midpoint, as long as the remainder is larger than the minimum split size (1 MiB). The original worker keeps the first half; the idle worker takes the second. The writer reserves its next byte interval under the same lock used to choose the split point. A split cannot claim a write in progress. The saved position advances only when the write completes.
 
 **Slow connections.** `SlowPolicy` reconnects a worker whose speed stays below 30% of the reference speed for 5 seconds. If a reconnect doesn't help, dynamic splitting still moves its remaining bytes to faster connections.
 
@@ -107,7 +107,9 @@ Resume state is stored through the `store::StateStore` trait:
 - The standalone engine (and `ydm download`) uses `FileStore`: a JSON file `<target>.ydm` next to the download, written atomically.
 - The task manager stores the same data in SQLite.
 
-State is saved about once a second (after `sync_data`), not on every chunk. On resume the engine sends `If-Range` with the saved `ETag` or `Last-Modified`. If the server answers with the full file instead of the range, the remote file changed and the download stops with `Error::RemoteChanged` instead of mixing two versions.
+The engine syncs data before checkpointing about once a second. Both stores validate that the segment table covers the whole file without gaps or overlaps. The standalone store checks the sidecar's identity before saving or deleting it. Completion records carry the writer's file identity through publication. Opening or deleting the result requires a matching file.
+
+Probes follow redirects with credentials and custom headers scoped to their origin. Data requests must match the discovered resource, version, range and size. HTTP resume sends `If-Range` with a strong ETag or a valid Last-Modified date. A changed resource, redirect or missing validator stops the transfer. FTP checks SIZE and REST independently.
 
 ### Other engine modules
 
@@ -156,7 +158,7 @@ Anything with DRM (SAMPLE-AES, FairPlay, Widevine, PlayReady, DASH `ContentProte
 | `commands` | Tauri commands called by the interface: tasks, queues, settings, probing, batch, site grabber, media inspection, open and reveal files. |
 | `lib` | App setup: one `Manager`, event forwarding, notifications, single instance, closing to the menu bar. |
 | `tray` | Menu bar item with the total speed, Pause All, Resume All and Quit. |
-| `ipc` | Unix socket (0600) or local Windows named pipe with per-launch credentials. Receives `hello`, `get_rules`, `download` and `download_many`. |
+| `ipc` | Unix socket (0600) or local Windows named pipe with per-launch credentials. Receives `hello`, `get_rules`, `download`, `download_many`, `take_over` and `capture_status`. Automatic takeover requires a committed task ID for the same request before the browser cancels its download. |
 | `browser` | Writes the native-messaging host manifests at startup and implements "Repair browser integration"; queues captured downloads until the window is ready. |
 | `power` | Detects clock jumps and advances only pending automatic retries without resetting the retry budget. |
 | `scheduler` | Runs scheduled queues and the sleep, shut down or quit actions (with a 60-second countdown in the window). |

@@ -30,7 +30,7 @@ const rows = links.map((l) => {
     tr.append(td);
   });
   tr.addEventListener("click", (e) => {
-    if (e.target !== box) {
+    if (e.target !== box && !box.disabled) {
       box.checked = !box.checked;
       update();
     }
@@ -49,11 +49,12 @@ function visible(r) {
   return (!e || r.l.ext === e) && (!q || r.l.url.toLowerCase().includes(q) || r.l.text.toLowerCase().includes(q));
 }
 
+let busy = false;
 function update() {
   for (const r of rows) r.tr.classList.toggle("hidden", !visible(r));
   const n = rows.filter((r) => r.box.checked && visible(r)).length;
   $("count").textContent = t("linksSelected", [String(n), String(rows.length)]);
-  $("go").disabled = n === 0;
+  $("go").disabled = busy || n === 0;
 }
 
 $("filter").addEventListener("input", update);
@@ -67,18 +68,38 @@ $("none").addEventListener("click", () => {
   update();
 });
 $("go").addEventListener("click", async () => {
-  const urls = rows.filter((r) => r.box.checked && visible(r)).map((r) => r.l.url);
-  $("go").disabled = true;
-  const reply = await ext.runtime.sendMessage({ type: "downloadMany", urls, pageUrl: data.pageUrl });
+  if (busy) return;
+  const picked = rows.filter((r) => r.box.checked && visible(r));
+  const urls = picked.map(r => r.l.url);
+  busy = true;
+  update();
+  for (const r of rows) r.box.disabled = true;
+  for (const id of ["all", "none", "filter", "ext"]) $(id).disabled = true;
+  let reply;
+  try {
+    reply = await ext.runtime.sendMessage({ type: "downloadMany", urls, pageUrl: data.pageUrl });
+  } catch {
+    // A disconnected background process could have submitted some items.
+  }
   const msg = $("msg");
-  if (reply?.ok) {
+  if (reply?.ok && !reply.code && reply.task_ids?.length === picked.length) {
     msg.className = "muted";
     msg.textContent = t("linksAdded", [String(reply.task_ids?.length ?? urls.length)]);
     setTimeout(() => window.close(), 1200);
   } else {
+    const failed = new Set(reply?.failed_indices ?? []);
+    const uncertain = new Set(reply?.uncertain_indices ?? picked.map((_, i) => i));
+    picked.forEach((r, i) => {
+      r.box.checked = failed.has(i);
+      r.tr.classList.toggle("uncertain", uncertain.has(i));
+    });
     msg.className = "error";
-    msg.textContent = reply?.error || t("statusAppDown");
-    $("go").disabled = false;
+    msg.textContent = t("linksAdded", [String(reply?.task_ids?.length ?? 0)]) + " " +
+      (failed.size ? t("linksRetry") + " " : "") + (uncertain.size ? t("linksUncertain") : "");
+    busy = false;
+    for (const r of rows) r.box.disabled = false;
+    for (const id of ["all", "none", "filter", "ext"]) $(id).disabled = false;
+    update();
   }
 });
 update();

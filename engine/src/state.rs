@@ -31,7 +31,7 @@ pub(crate) fn resource_id(url: &crate::Url, etag: Option<&str>) -> String {
 
 /// A symlink, hard link or reparse point cannot grant access to a partial.
 pub(crate) fn sidecar_identity(path: &Path) -> io::Result<Option<Identity>> {
-    match Identity::at(path, false) {
+    match Identity::at(path, true) {
         Ok(id) => Ok(Some(id)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -67,13 +67,20 @@ impl SavedState {
             return Ok(None);
         };
         let mut file = fs::File::open(path)?;
-        if Identity::opened(&file, false)? != id {
+        if Identity::opened(&file, true)? != id {
             return Err(Error::State(
                 "resume state replaced while opening it".into(),
             ));
         }
+        const LIMIT: u64 = 64 << 20;
+        if id.size > LIMIT {
+            return Err(Error::State("resume state too large".into()));
+        }
         let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
+        (&mut file).take(LIMIT + 1).read_to_end(&mut data)?;
+        if data.len() as u64 != id.size || sidecar_identity(path)? != Some(id) {
+            return Err(Error::State("resume state changed while reading".into()));
+        }
         let s: SavedState = serde_json::from_slice(&data)
             .map_err(|e| Error::State(format!("{}: {e}", path.display())))?;
         if s.version != STATE_VERSION {
@@ -87,10 +94,10 @@ impl SavedState {
         Ok(Some(s))
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let mut expect = 0;
         for s in &self.segments {
-            if s.start != expect || s.pos < s.start || s.pos > s.end {
+            if s.start != expect || s.start >= s.end || s.pos < s.start || s.pos > s.end {
                 return Err(Error::State("corrupt segment table".into()));
             }
             expect = s.end;
@@ -104,8 +111,12 @@ impl SavedState {
     /// Write atomically (temp file + rename) so a crash never leaves a
     /// half-written state file.
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_checked(path, sidecar_identity(path)?).map(|_| ())
+    }
+
+    pub(crate) fn save_checked(&self, path: &Path, previous: Option<Identity>) -> Result<Identity> {
+        self.validate()?;
         let data = serde_json::to_vec(self).map_err(|e| Error::State(e.to_string()))?;
-        let previous = sidecar_identity(path)?;
         // Never open a pre-existing temporary path for writing. It may be
         // an unrelated file, a symlink, or a hard link to someone else's data.
         for n in 0..10_000 {
@@ -122,20 +133,24 @@ impl SavedState {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             };
-            let written = file.write_all(&data);
-            if Identity::opened(&file, false)? != Identity::at(&tmp, false)? {
+            let written = file.write_all(&data).and_then(|_| file.sync_data());
+            let id = Identity::opened(&file, false)?;
+            drop(file);
+            if Identity::at(&tmp, false)? != id {
                 return Err(Error::State("temporary resume state was replaced".into()));
             }
+            let stamp = Identity::at(&tmp, true)?;
             let result = written.and_then(|_| {
                 if sidecar_identity(path)? != previous {
                     return Err(io::Error::other("resume state replaced while saving"));
                 }
                 fs::rename(&tmp, path)
             });
-            if result.is_err() {
+            if result.is_err() && Identity::at(&tmp, true).ok() == Some(stamp) {
                 let _ = fs::remove_file(&tmp);
             }
-            return result.map_err(Into::into);
+            result?;
+            return Ok(stamp);
         }
         Err(Error::TargetBusy(path.to_owned()))
     }
@@ -189,6 +204,16 @@ mod tests {
         assert!(s.validate().is_err());
         let mut s = sample();
         s.size = 200;
+        assert!(s.validate().is_err());
+        let mut s = sample();
+        s.segments.insert(
+            0,
+            SegmentState {
+                start: 0,
+                pos: 0,
+                end: 0,
+            },
+        );
         assert!(s.validate().is_err());
     }
 }

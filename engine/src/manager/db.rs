@@ -198,6 +198,25 @@ fn file_stamp(path: &Path, finished: bool) -> Option<String> {
     Identity::at(path, finished).ok().map(Identity::stamp)
 }
 
+/// Compare against evidence from the writer. A path lookup after publication
+/// can disprove ownership, but must never establish it.
+pub(super) fn delivered_size(path: &Path, expected: &str) -> Result<u64> {
+    crate::file_identity::Identity::at(path, true)
+        .ok()
+        .filter(|observed| observed.stamp() == expected)
+        .map(|observed| observed.size)
+        .ok_or_else(|| Error::State("downloaded file missing or replaced during delivery".into()))
+}
+
+fn byte_count(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Error::State("file size exceeds database limits".into()))
+}
+
+fn offset(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let n = row.get::<_, i64>(index)?;
+    u64::try_from(n).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, n))
+}
+
 /// Thread-safe handle to the database.
 #[derive(Debug)]
 pub struct Db {
@@ -621,10 +640,13 @@ impl Db {
     }
 
     pub fn set_status(&self, id: TaskId, status: TaskStatus, error: Option<&str>) -> Result<()> {
-        self.lock().execute(
+        let changed = self.lock().execute(
             "UPDATE tasks SET status = ?2, error = ?3 WHERE id = ?1",
             params![id.0, status.as_str(), error],
         )?;
+        if changed != 1 {
+            return Err(Error::State(format!("could not update task {id}")));
+        }
         Ok(())
     }
 
@@ -687,6 +709,24 @@ impl Db {
         Ok(ids)
     }
 
+    /// Pause waiting work in a single transaction. A failed update must not
+    /// clear the retry deadline on a task that was not actually paused.
+    pub(super) fn pause_pending(&self, queue: Option<QueueId>) -> Result<Vec<TaskId>> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let ids = tx
+            .prepare(
+                "UPDATE tasks SET status='paused', error=NULL, retry_at=NULL, auto_retries=0
+                 WHERE (?1 IS NULL OR queue_id=?1) AND
+                   (status='queued' OR (status='failed' AND retry_at IS NOT NULL))
+                 RETURNING id",
+            )?
+            .query_map([queue.map(|q| q.0)], |row| Ok(TaskId(row.get(0)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
     /// Failed tasks whose automatic retry time has come.
     pub fn due_retries(&self, now: i64) -> Result<Vec<TaskId>> {
         let c = self.lock();
@@ -741,7 +781,7 @@ impl Db {
             params![
                 id.0,
                 target.to_string_lossy(),
-                size.map(|s| s as i64),
+                size.map(byte_count).transpose()?,
                 resumable
             ],
         )?;
@@ -782,14 +822,42 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_completed(&self, id: TaskId, path: &Path, size: u64) -> Result<()> {
-        self.lock().execute(
+    pub(super) fn set_completed(
+        &self,
+        id: TaskId,
+        done: &crate::Completed,
+        category: &str,
+    ) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let changed = tx.execute(
             "UPDATE tasks SET status = 'completed', target = ?2, size = ?3, downloaded = ?3,
-                    error = NULL, retry_at = NULL, auto_retries = 0, completed_at = ?4, file_stamp = ?5
-             WHERE id = ?1",
-            params![id.0, path.to_string_lossy(), size as i64, now(), file_stamp(path, true)],
+                    error = NULL, retry_at = NULL, auto_retries = 0, completed_at = ?4, file_stamp = ?5,
+                    state_url = NULL, resource_id = NULL, etag = NULL, last_modified = NULL,
+                    category = CASE WHEN category = ?6 THEN ?7 ELSE category END
+             WHERE id = ?1 AND status = 'downloading'",
+            params![id.0, done.path.to_string_lossy(), byte_count(done.size)?, now(), done.file_stamp,
+                    crate::category::OTHER, category],
         )?;
+        if changed != 1 {
+            return Err(Error::State(format!("could not complete task {id}")));
+        }
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
+        if delivered_size(&done.path, &done.file_stamp)? != done.size {
+            return Err(Error::State("downloaded file size changed".into()));
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Explicit restart/removal may discard a proven partial even when its
+    /// segment table is unreadable. Never use a completed file's stamp here.
+    pub(super) fn partial_stamp(&self, id: TaskId) -> Result<Option<String>> {
+        Ok(self.lock().query_row(
+            "SELECT file_stamp FROM tasks WHERE id=?1 AND state_url IS NOT NULL AND status != 'completed'",
+            [id.0],
+            |row| row.get(0),
+        ).optional()?.flatten())
     }
 
     /// None means an old database with no proof of ownership. Never use a
@@ -890,7 +958,12 @@ impl Db {
 
     /// Resolve an anchor against the full queue and commit both queue orders
     /// together. A stale UI snapshot must not turn a missing anchor into "last".
-    pub(super) fn move_task(&self, id: TaskId, queue: QueueId, placement: Placement) -> Result<()> {
+    pub(super) fn move_task(
+        &self,
+        id: TaskId,
+        queue: QueueId,
+        placement: Placement,
+    ) -> Result<QueueId> {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let (source, old_position) = tx
@@ -943,7 +1016,7 @@ impl Db {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(source)
     }
 
     pub fn delete_task(&self, id: TaskId) -> Result<()> {
@@ -986,8 +1059,7 @@ impl Db {
                 ))
             })
             .optional()?;
-        let Some((Some(url), Some(size), etag, last_modified, file_stamp, resource_id)) = head
-        else {
+        let Some((url, size, etag, last_modified, file_stamp, resource_id)) = head else {
             return Ok(None);
         };
         let mut st =
@@ -995,33 +1067,39 @@ impl Db {
         let segments = st
             .query_map([id.0], |r| {
                 Ok(SegmentState {
-                    start: r.get::<_, i64>(0)? as u64,
-                    pos: r.get::<_, i64>(1)? as u64,
-                    end: r.get::<_, i64>(2)? as u64,
+                    start: offset(r, 0)?,
+                    pos: offset(r, 1)?,
+                    end: offset(r, 2)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if segments.is_empty() {
+        if url.is_none() && segments.is_empty() {
             return Ok(None);
         }
-        Ok(Some(SavedState {
+        let (Some(url), Some(size)) = (url, size) else {
+            return Err(Error::State("incomplete resume metadata".into()));
+        };
+        let state = SavedState {
             version: STATE_VERSION,
             url,
             resource_id,
-            size: size as u64,
+            size: u64::try_from(size).map_err(|_| Error::State("negative resume size".into()))?,
             etag,
             last_modified,
             file_stamp,
             segments,
-        }))
+        };
+        state.validate()?;
+        Ok(Some(state))
     }
 
     fn save_state(&self, id: TaskId, target: &Path, s: &SavedState) -> Result<()> {
+        s.validate()?;
         let mut c = self.lock();
         let tx = c.transaction()?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE tasks SET target = ?2, state_url = ?3, size = ?4, etag = ?5,
-                    last_modified = ?6, downloaded = ?7, resumable = 1,
+                    last_modified = ?6, downloaded = ?7,
                     file_stamp = CASE WHEN state_url IS NULL THEN ?8 ELSE COALESCE(file_stamp, ?8) END,
                     resource_id = ?9
              WHERE id = ?1",
@@ -1029,26 +1107,34 @@ impl Db {
                 id.0,
                 target.to_string_lossy(),
                 s.url,
-                s.size as i64,
+                byte_count(s.size)?,
                 s.etag,
                 s.last_modified,
-                s.downloaded() as i64,
+                byte_count(s.downloaded())?,
                 s.file_stamp,
                 s.resource_id
             ],
         )?;
+        if changed != 1 {
+            return Err(Error::State(format!("could not save state for task {id}")));
+        }
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
         {
             let mut ins = tx.prepare(
                 "INSERT INTO segments (task_id, start, pos, end) VALUES (?1, ?2, ?3, ?4)",
             )?;
             for seg in &s.segments {
-                ins.execute(params![
+                if ins.execute(params![
                     id.0,
-                    seg.start as i64,
-                    seg.pos as i64,
-                    seg.end as i64
-                ])?;
+                    byte_count(seg.start)?,
+                    byte_count(seg.pos)?,
+                    byte_count(seg.end)?
+                ])? != 1
+                {
+                    return Err(Error::State(format!(
+                        "could not save segment for task {id}"
+                    )));
+                }
             }
         }
         tx.commit()?;
@@ -1059,9 +1145,12 @@ impl Db {
         let mut c = self.lock();
         let tx = c.transaction()?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0])?;
+        // The part is no longer available. If verification or delivery
+        // fails next, do not advertise bytes that cannot be resumed.
         tx.execute(
             "UPDATE tasks SET state_url = NULL, resource_id = NULL,
-                    etag = NULL, last_modified = NULL WHERE id = ?1",
+                    etag = NULL, last_modified = NULL, downloaded = 0,
+                    file_stamp = NULL WHERE id = ?1 AND status != 'completed'",
             [id.0],
         )?;
         tx.commit()?;

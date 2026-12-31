@@ -183,6 +183,8 @@ impl DownloadRequest {
 /// A finished download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completed {
+    /// Captured before publication. Never adopt a later occupant of this path.
+    pub(crate) file_stamp: String,
     pub path: PathBuf,
     pub size: u64,
     /// Bytes that were already on disk from an earlier run.
@@ -284,7 +286,6 @@ impl Engine {
         let pool = Pool::new(links, |link| {
             let b = client_builder(&cfg)
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
                 .local_address(std::net::IpAddr::V4(link.address));
             let b = if let Some((host, addr)) = destination {
                 b.resolve(host, addr)
@@ -314,6 +315,18 @@ impl Engine {
             Ok(c) => c.clone(),
             Err(p) => p.into_inner().clone(),
         }
+    }
+
+    pub(crate) async fn send_scoped(&self, url: &Url, headers: &HeaderMap) -> Result<Response> {
+        crate::probe::send(
+            &self.client(),
+            url,
+            headers,
+            None,
+            reqwest::Method::GET,
+            true,
+        )
+        .await
     }
 
     /// Change the proxy. Downloads started afterwards use it; running
@@ -391,16 +404,16 @@ impl Engine {
         auth: &Authorizer,
         cancel: &CancelToken,
     ) -> Result<()> {
-        let rb = self
-            .client()
-            .get(url.clone())
-            .headers(headers.clone())
-            .header(header::RANGE, "bytes=0-0");
+        let mut ranged = headers.clone();
+        ranged.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
         let resp = tokio::select! {
-            r = rb.send() => r?,
+            r = self.send_scoped(url, &ranged) => r?,
             _ = cancel.cancelled() => return Err(Error::Cancelled),
         };
-        if resp.status() == StatusCode::UNAUTHORIZED && !auth.challenge(resp.headers()) {
+        if resp.url().origin() == url.origin()
+            && resp.status() == StatusCode::UNAUTHORIZED
+            && !auth.challenge(resp.headers())
+        {
             // Unknown scheme: Basic is the only thing left to try.
             auth.assume_basic();
         }
@@ -430,7 +443,7 @@ impl Engine {
                         self.authenticate(url, headers, a, cancel).await?;
                         authed = true;
                     }
-                    probe::probe(&client, url, headers, auth).await
+                    probe::probe_with_redirects(&client, url, headers, auth, pool.is_none()).await
                 } => r,
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
             };
@@ -461,7 +474,7 @@ impl Engine {
         progress: Arc<Progress>,
         cancel: CancelToken,
     ) -> Result<Completed> {
-        self.download_with(req, progress, cancel, Arc::new(FileStore), None)
+        self.download_with(req, progress, cancel, Arc::new(FileStore::default()), None)
             .await
     }
 
@@ -589,14 +602,22 @@ impl Engine {
 
 /// Do not replay site credentials when issuing a fresh request after a redirect.
 pub(crate) fn scoped_headers(headers: &HeaderMap, origin: &Url, target: &Url) -> HeaderMap {
-    let mut scoped = headers.clone();
-    if origin.origin() != target.origin() {
-        for name in [
-            header::AUTHORIZATION,
-            header::PROXY_AUTHORIZATION,
-            header::COOKIE,
-        ] {
-            scoped.remove(name);
+    if origin.origin() == target.origin() {
+        return headers.clone();
+    }
+    // Caller-supplied headers can include arbitrary site-specific secrets.
+    // Only forward representation preferences and engine-generated ranges.
+    let mut scoped = HeaderMap::new();
+    for key in [
+        header::ACCEPT,
+        header::ACCEPT_ENCODING,
+        header::ACCEPT_LANGUAGE,
+        header::USER_AGENT,
+        header::RANGE,
+        header::IF_RANGE,
+    ] {
+        for value in headers.get_all(&key) {
+            scoped.append(key.clone(), value.clone());
         }
     }
     scoped
@@ -607,6 +628,9 @@ fn client_builder(config: &EngineConfig) -> reqwest::ClientBuilder {
         // One TCP connection per segment: HTTP/2 would multiplex all
         // segments over one connection and defeat per-connection limits.
         .http1_only()
+        // Discovery follows redirects explicitly. No data request may switch
+        // resources after the probe, even when two paths share an ETag.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(config.user_agent.clone())
         .connect_timeout(config.connect_timeout)
         .read_timeout(config.read_timeout)
@@ -654,6 +678,16 @@ pub(crate) fn header_map(headers: &[(String, String)]) -> Result<HeaderMap> {
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.trim().as_bytes())
             .map_err(|_| Error::InvalidHeader("invalid name".into()))?;
+        if matches!(
+            name,
+            header::RANGE
+                | header::IF_RANGE
+                | header::HOST
+                | header::CONTENT_LENGTH
+                | header::TRANSFER_ENCODING
+        ) {
+            return Err(Error::InvalidHeader("reserved transfer header".into()));
+        }
         let mut value = HeaderValue::from_str(v.trim())
             .map_err(|_| Error::InvalidHeader("invalid value".into()))?;
         value.set_sensitive(true);
@@ -756,6 +790,7 @@ pub(crate) fn check_resume(
     info: &RemoteInfo,
     part: &Path,
 ) -> Result<bool> {
+    saved.validate()?;
     if info.size != Some(saved.size) || !info.accepts_ranges {
         return Err(Error::RemoteChanged);
     }
@@ -929,10 +964,18 @@ pub(crate) async fn transfer(
     {
         saved = None;
     }
+    if ctx.ftp.is_none()
+        && info.validator().is_none()
+        && saved.as_ref().is_some_and(|state| state.downloaded() > 0)
+    {
+        return Err(Error::State(
+            "server provided no usable validator; partial download kept, restart explicitly".into(),
+        ));
+    }
     let (part, file) = open_part(
         &target,
         saved.is_some(),
-        info.resumable() && info.size != Some(0),
+        info.has_ranges() && info.size != Some(0),
     )?;
     // A replacement may have occurred after the path check but before open.
     // Compare the actual locked writer before the first callback or write.
@@ -954,7 +997,7 @@ pub(crate) async fn transfer(
     }
     // A worker failure must stop its sibling connections without cancelling
     // other downloads that may share the caller's token.
-    let caller = if info.resumable() {
+    let caller = if info.has_ranges() {
         std::mem::take(&mut ctx.cancel)
     } else {
         ctx.cancel.clone()
@@ -989,7 +1032,7 @@ pub(crate) async fn transfer(
             }
         },
     };
-    if caller.is_cancelled() && info.resumable() && size > 0 {
+    if caller.is_cancelled() && info.has_ranges() && size > 0 {
         return Err(Error::Cancelled);
     }
     check_part(&file, &part)?;
@@ -1004,8 +1047,15 @@ pub(crate) async fn transfer(
         Err(e) => return Err(e),
     };
     let id = check_part(&file, &part)?;
+    #[cfg(not(windows))]
+    let finished = Identity::opened(&file, true)?;
     #[cfg(windows)]
-    drop(file); // Allow the final rename/unlink while our target guard is held.
+    let finished = {
+        // Windows commits the last-write time when the final writable handle closes.
+        drop(file);
+        check_path(&part, id)?;
+        Identity::at(&part, true)?
+    };
     let path = finalize(
         &ctx,
         &part,
@@ -1015,12 +1065,16 @@ pub(crate) async fn transfer(
         &info,
         mismatch.is_none(),
     )?;
+    if Identity::at(&path, true)? != finished {
+        return Err(unverified_part());
+    }
     ctx.store.clear(&target)?;
     if let Some(e) = mismatch {
         tracing::warn!(path = %path.display(), "kept failed checksum file for inspection");
         return Err(e);
     }
     Ok(Completed {
+        file_stamp: finished.stamp(),
         path,
         size,
         resumed_from,
@@ -1053,11 +1107,18 @@ async fn segmented(
     file: Arc<PartFile>,
 ) -> Result<usize> {
     let part = part_path(target);
-    let connections = req.connections.clamp(1, MAX_CONNECTIONS);
+    // With no validator, use a single representation and never stitch a
+    // second HTTP response onto bytes from the first.
+    let unverified = ctx.ftp.is_none() && ctx.remote.validator().is_none();
+    let connections = if unverified {
+        1
+    } else {
+        req.connections.clamp(1, MAX_CONNECTIONS)
+    };
     let resume = saved.is_some();
     let seg_states = match saved {
-        Some(s) => s.segments,
-        None => plan_segments(size, connections, req.min_segment),
+        Some(s) if !unverified => s.segments,
+        _ => plan_segments(size, connections, req.min_segment),
     };
     let etag = ctx.remote.etag.clone();
     let last_modified = ctx.remote.last_modified.clone();
@@ -1073,10 +1134,7 @@ async fn segmented(
     ctx.progress.set_segments(segments);
 
     // Prefer a strong ETag as the If-Range validator, else Last-Modified.
-    let validator = etag
-        .clone()
-        .filter(|e| !e.starts_with("W/"))
-        .or(last_modified.clone());
+    let validator = ctx.remote.validator().map(str::to_owned);
 
     let base_state = SavedState {
         version: STATE_VERSION,
@@ -1363,6 +1421,9 @@ async fn run_segment(
             return Err(Error::Cancelled);
         }
         let before = seg.pos();
+        if ctx.ftp.is_none() && validator.is_none() && before != seg.start {
+            return Err(Error::RemoteChanged);
+        }
         let res = match &ctx.ftp {
             Some(t) => crate::ftp::fetch_range(ctx, t, seg, file).await,
             None => fetch_range(ctx, seg, file, validator).await,
@@ -1473,7 +1534,30 @@ pub(crate) async fn throttle(ctx: &Ctx, n: usize) -> Result<()> {
     Ok(())
 }
 
-/// One HTTP request for the remaining part of `seg`.
+/// Require the representation advertised at discovery, on every response.
+fn verify_version(remote: &RemoteInfo, resp: &Response) -> Result<()> {
+    let matches = |key: HeaderName, expected: &str| {
+        let mut values = resp.headers().get_all(key).iter();
+        values.next().is_some_and(|header| header == expected) && values.next().is_none()
+    };
+    if remote
+        .etag
+        .as_deref()
+        .is_some_and(|v| !matches(header::ETAG, v))
+        || (!remote
+            .etag
+            .as_deref()
+            .is_some_and(crate::multipath::strong_tag)
+            && remote
+                .last_modified
+                .as_deref()
+                .is_some_and(|v| !matches(header::LAST_MODIFIED, v)))
+    {
+        return Err(Error::RemoteChanged);
+    }
+    Ok(())
+}
+
 async fn fetch_range(
     ctx: &Ctx,
     seg: &Segment,
@@ -1532,16 +1616,9 @@ async fn fetch_on_path(
 
     if let Some(p) = path.as_deref_mut() {
         p.headers();
-        if resp.status() == StatusCode::PARTIAL_CONTENT
-            && (resp.url() != &ctx.remote.final_url
-                || resp
-                    .headers()
-                    .get(header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    != validator)
-        {
-            return Err(Error::RemoteChanged);
-        }
+    }
+    if resp.status().is_redirection() {
+        return Err(Error::RemoteChanged);
     }
     match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
@@ -1550,22 +1627,18 @@ async fn fetch_on_path(
                 .get(header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range);
-            if range != Some((pos, end - 1, ctx.remote.size)) {
+            if range != Some((pos, end - 1, ctx.remote.size))
+                || resp.headers().get_all(header::CONTENT_RANGE).iter().count() != 1
+            {
                 return Err(Error::InvalidResponse(format!(
                     "expected range {pos}-{} of {:?}, got {range:?}",
                     end - 1,
                     ctx.remote.size
                 )));
             }
-            if let Some(v) = validator {
-                let key = if v.starts_with('"') {
-                    header::ETAG
-                } else {
-                    header::LAST_MODIFIED
-                };
-                if resp.headers().get(key).is_some_and(|got| got != v) {
-                    return Err(Error::RemoteChanged);
-                }
+            verify_version(&ctx.remote, &resp)?;
+            if resp.content_length().is_some_and(|len| len != end - pos) {
+                return Err(Error::InvalidResponse("range body length mismatch".into()));
             }
         }
         StatusCode::OK if validator.is_some() => return Err(Error::RemoteChanged),
@@ -1582,6 +1655,7 @@ async fn fetch_on_path(
     }
 
     let _active = ActiveGuard::new(&ctx.progress);
+    let chunked = resp.content_length().is_none();
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
     let mut write_pos = pos;
@@ -1591,7 +1665,7 @@ async fn fetch_on_path(
     // been shortened by a split), then publish the new position.
     macro_rules! flush {
         () => {{
-            let limit = seg.end().min(end).saturating_sub(write_pos) as usize;
+            let limit = seg.reserve_write(write_pos, buf.len());
             buf.truncate(limit);
             if !buf.is_empty() {
                 let n = buf.len() as u64;
@@ -1620,6 +1694,23 @@ async fn fetch_on_path(
                 if let Err(e) = throttle(ctx, chunk.len()).await {
                     flush!();
                     return Err(e);
+                }
+                let remaining = end - write_pos;
+                let received = (buf.len() as u64).saturating_add(chunk.len() as u64);
+                if received > remaining {
+                    return Err(Error::InvalidResponse(
+                        "range body exceeds requested length".into(),
+                    ));
+                }
+                if chunked && received == remaining {
+                    // Don't checkpoint the final bytes until the chunked message
+                    // actually ends. A later error must not turn into success.
+                    tokio::select! {
+                        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                        extra = stream.next() => if extra.transpose()?.is_some() {
+                            return Err(Error::InvalidResponse("extra range data".into()));
+                        }
+                    }
                 }
                 buf.extend_from_slice(&chunk);
                 let reached_end = write_pos + buf.len() as u64 >= seg.end().min(end);
@@ -1712,7 +1803,10 @@ async fn stream_once(ctx: &Ctx, file: &Arc<PartFile>) -> Result<u64> {
         ).send() => r?,
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
     };
-    if !resp.status().is_success() {
+    if resp.status().is_redirection() {
+        return Err(Error::RemoteChanged);
+    }
+    if resp.status() != StatusCode::OK {
         let s = resp.status();
         if s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::SERVICE_UNAVAILABLE {
             ctx.host.throttle(retry_after(&resp));
@@ -1722,6 +1816,10 @@ async fn stream_once(ctx: &Ctx, file: &Arc<PartFile>) -> Result<u64> {
             url: resp.url().to_string(),
         });
     }
+    if resp.headers().contains_key(header::CONTENT_RANGE) {
+        return Err(Error::InvalidResponse("unexpected partial response".into()));
+    }
+    verify_version(&ctx.remote, &resp)?;
     let expected = resp.content_length();
     let _active = ActiveGuard::new(&ctx.progress);
     let mut stream = resp.bytes_stream();

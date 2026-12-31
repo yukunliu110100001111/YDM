@@ -1064,6 +1064,10 @@ async fn reliability_stop_queue_includes_pending_final_retry() {
     t.paused = true;
     let q = t.queue;
     let id = m.add(t).unwrap();
+    let other_queue = m.create_queue("day", 1).unwrap();
+    let mut other = NewTask::new("https://example.invalid/day", tempdir("stop-other"));
+    other.queue = other_queue;
+    let other = m.add(other).unwrap();
     m.db()
         .set_status(id, TaskStatus::Failed, Some("offline"))
         .unwrap();
@@ -1078,6 +1082,9 @@ async fn reliability_stop_queue_includes_pending_final_retry() {
     assert_eq!(m.stop_queue(q).await.unwrap(), 1);
     assert!(!m.has_pending_retries(q).unwrap());
     assert_eq!(m.task(id).unwrap().unwrap().status, TaskStatus::Paused);
+    assert_eq!(m.task(other).unwrap().unwrap().status, TaskStatus::Queued);
+    m.pause_all().await.unwrap();
+    assert_eq!(m.task(other).unwrap().unwrap().status, TaskStatus::Paused);
     m.db().set_retry(id, None, 1).unwrap();
     m.db()
         .set_status(id, TaskStatus::Failed, Some("permanent"))
@@ -1086,6 +1093,37 @@ async fn reliability_stop_queue_includes_pending_final_retry() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn stop_queue_rolls_back_on_error_without_losing_retry_or_emitting_pause() {
+    let path = tempdir("stop-rollback").join("tasks.db");
+    let m = unscheduled(Db::open(&path).unwrap());
+    let add = || {
+        m.add(NewTask::new("https://example.invalid/never", "."))
+            .unwrap()
+    };
+    let first = add();
+    let second = add();
+    m.db()
+        .set_status(first, TaskStatus::Failed, Some("offline"))
+        .unwrap();
+    m.db().set_retry(first, Some(123), 2).unwrap();
+    let edit = rusqlite::Connection::open(&path).unwrap();
+    edit.execute_batch(&format!(
+        "CREATE TRIGGER stop_error BEFORE UPDATE OF status ON tasks
+         WHEN OLD.id={} AND NEW.status='paused' BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        second.0
+    ))
+    .unwrap();
+    let mut events = m.subscribe();
+    assert!(m.stop_queue(engine::DEFAULT_QUEUE).await.is_err());
+    assert!(events.try_recv().is_err());
+    let task = m.task(first).unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(task.retry_at, Some(123));
+    assert_eq!(m.db().auto_retries(first).unwrap(), 2);
+    assert_eq!(m.task(second).unwrap().unwrap().status, TaskStatus::Queued);
 }
 
 #[tokio::test]
@@ -1126,10 +1164,57 @@ async fn reliability_delete_history_after_target_replacement() {
         .unwrap();
     m.wait_idle().await.unwrap();
     let target = dir.join("doc.bin");
+    assert_eq!(m.verified_target(id).unwrap(), target);
     std::fs::write(dir.join("new.bin"), b"mine").unwrap();
     std::fs::rename(dir.join("new.bin"), &target).unwrap();
-    let _ = m.remove(id, true).await;
+    assert!(m.verified_target(id).is_err());
+    assert!(m.remove(id, true).await.is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+}
+
+#[tokio::test]
+async fn reliability_invalid_sqlite_segments_fail_before_request_or_publication() {
+    let dir = tempdir("bad-checkpoint");
+    let path = dir.join("tasks.db");
+    let db = Db::open(&path).unwrap();
+    let m = unscheduled(db.clone());
+    let id = m
+        .add(NewTask::new("https://example.invalid/never", &dir))
+        .unwrap();
+    let target = dir.join("out.bin");
+    let part = dir.join("out.bin.part");
+    std::fs::write(&part, b"abcdefg_").unwrap();
+    db.set_started(id, &target, Some(8), true).unwrap();
+    let edit = rusqlite::Connection::open(&path).unwrap();
+    edit.execute(
+        "UPDATE tasks SET state_url=url, downloaded=8 WHERE id=?1",
+        [id.0],
+    )
+    .unwrap();
+    // Both rows are marked done, their lengths sum to 8, but byte 3 occurs
+    // twice and byte 7 is missing. Summed progress is not enough.
+    edit.execute("INSERT INTO segments VALUES (?1,0,4,4), (?1,3,7,7)", [id.0])
+        .unwrap();
+    assert!(m.saved_segments(id).is_err());
+    drop(m);
+    let m = Manager::with_db(db, engine(), cfg()).unwrap();
+    m.wait_idle().await.unwrap();
+    let task = m.task(id).unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert!(task.error.unwrap().contains("corrupt segment table"));
+    assert_eq!(std::fs::read(&part).unwrap(), b"abcdefg_");
+    assert!(!target.exists());
+    for sql in [
+        "UPDATE segments SET pos=-1 WHERE start=3",
+        "DELETE FROM segments",
+        "UPDATE tasks SET size=-1",
+    ] {
+        edit.execute(sql, []).unwrap();
+        assert!(m.saved_segments(id).is_err());
+    }
+    m.remove(id, false).await.unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), b"abcdefg_");
+    m.shutdown().await;
 }
 
 #[tokio::test]
@@ -1768,4 +1853,26 @@ async fn diagnostics_hide_signed_url_in_errors_and_preserve_original_request() {
     assert_eq!(info.size, Some(11));
     assert_eq!(info.final_url.as_str(), valid);
     assert!(!format!("{info:?}").contains("private"));
+}
+
+#[tokio::test]
+async fn checkpoint_does_not_turn_range_support_into_a_resume_promise() {
+    let server = TestServer::spawn_local().await.unwrap();
+    let dir = tempdir("unverified-range");
+    let m = Manager::with_db(Db::open_in_memory().unwrap(), engine(), cfg()).unwrap();
+    let id = m
+        .add(NewTask::new(
+            format!(
+                "{}/file?size=1M&name=file.bin&seed=7&etag=0&lastmod=0",
+                server.url()
+            ),
+            &dir,
+        ))
+        .unwrap();
+    m.wait_idle().await.unwrap();
+    let task = m.task(id).unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert_eq!(task.resumable, Some(false));
+    assert_eq!(file_sha(&dir.join("file.bin")), expected_sha(7, 1 << 20));
+    m.shutdown().await;
 }

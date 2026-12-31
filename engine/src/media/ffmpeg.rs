@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use super::cache::{DirectoryId, Workspace};
 use crate::error::{Error, Result};
+use crate::{CancelToken, file_identity::Identity};
 
 /// Where to look when `ffmpeg` is not on `PATH` (apps started from Finder get
 /// a minimal `PATH` without Homebrew).
@@ -84,7 +87,7 @@ pub async fn version(ffmpeg: &Path) -> Result<String> {
 
 /// Reserve a new directory next to the destination. FFmpeg never gets a
 /// predictable, possibly user-owned file in the downloads folder.
-struct MergeDir(PathBuf);
+struct MergeDir(PathBuf, DirectoryId);
 
 impl MergeDir {
     fn new(output: &Path) -> Result<Self> {
@@ -93,7 +96,7 @@ impl MergeDir {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = output.with_file_name(format!(".ydm-merge-{}-{id}", std::process::id()));
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => return Ok(Self(path.clone(), DirectoryId::at(&path)?)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -104,6 +107,9 @@ impl MergeDir {
 
 impl Drop for MergeDir {
     fn drop(&mut self) {
+        if DirectoryId::at(&self.0).ok() != Some(self.1) {
+            return;
+        }
         let _ = std::fs::remove_file(self.0.join("merged.mp4"));
         let _ = std::fs::remove_dir(&self.0);
     }
@@ -112,6 +118,21 @@ impl Drop for MergeDir {
 /// Copy the inputs to a new MP4. Never replace a file that appeared while
 /// downloading, even if the destination was free when we started.
 pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<()> {
+    merge_stamped(ffmpeg, inputs, output, &CancelToken::new(), None)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn merge_stamped(
+    ffmpeg: &Path,
+    inputs: &[PathBuf],
+    output: &Path,
+    cancel: &CancelToken,
+    workspace: Option<&Workspace>,
+) -> Result<Identity> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if inputs.is_empty() {
         return Err(Error::Tool("nothing to merge".into()));
     }
@@ -142,18 +163,59 @@ pub async fn merge(ffmpeg: &Path, inputs: &[PathBuf], output: &Path) -> Result<(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     tracing::info!(?inputs, output = %output.display(), "ffmpeg merge");
-    let out = cmd
-        .output()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| Error::Tool(format!("cannot run {}: {e}", ffmpeg.display())))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Tool("no ffmpeg stderr".into()))?;
+    let mut tail = Vec::new();
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            // Reap the writer before releasing the workspace lock or
+            // removing the staging directory, including on Windows.
+            let _ = child.kill().await;
+            return Err(Error::Cancelled);
+        }
+        result = async {
+            let mut buf = [0u8; 4096];
+            loop {
+                let count = stderr.read(&mut buf).await?;
+                if count == 0 { break; }
+                tail.extend_from_slice(&buf[..count]);
+                if tail.len() > 8192 {
+                    tail.drain(..tail.len() - 8192);
+                }
+            }
+            child.wait().await
+        } => result?,
+    };
+    if !status.success() {
+        let err = String::from_utf8_lossy(&tail);
         let err = err.lines().rev().take(5).collect::<Vec<_>>();
         let err: Vec<&str> = err.into_iter().rev().collect();
         return Err(Error::Tool(format!("ffmpeg failed: {}", err.join(" | "))));
     }
+    if let Some(workspace) = workspace {
+        workspace.verify()?;
+    }
+    staging.1.verify(&staging.0)?;
+    let id = Identity::at(&tmp, true)?;
+    if id.size == 0 {
+        return Err(Error::Tool("ffmpeg produced an empty output".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     crate::download::publish_new(&tmp, output)?;
-    Ok(())
+    if Identity::at(output, true)? != id {
+        return Err(Error::State(
+            "merged file replaced during publication".into(),
+        ));
+    }
+    Ok(id)
 }
 
 #[cfg(test)]

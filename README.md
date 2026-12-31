@@ -32,7 +32,7 @@ YDM brings transfer progress, recovery and queue controls into one workspace.
 
 - **Multiple network adapters.** On this branch, opt in under Settings → Network with direct connections. Eligible HTTP(S) downloads can use several available IPv4 networks. Check per-adapter speeds and traffic shares in the details panel. Metered data charges may apply. See [measurements and limitations](docs/multipath.md).
 - **Faster downloads from throttled servers.** YDM opens several connections to one file and splits the work between them on the fly, like IDM and `aria2c -x16`. With a 1 MB/s per-connection limit, 8 connections reach about 8 MB/s ([benchmarks](docs/benchmarks.md)).
-- **Nothing is lost.** Progress is saved every second. Downloads continue after a crash, a forced quit, sleep, a network change or a reboot, and an expired link can be replaced with a fresh one without starting over.
+- **Recover interrupted downloads.** YDM saves progress about once a second. With range support and a matching version, it can continue after a crash or reboot. An expired link can be replaced after verification.
 - **Works with your browser.** The YDM extension for Chrome, Edge, Brave, Firefox and Safari hands downloads to YDM, together with the cookies and headers the site expects.
 - **Mac first.** A Rust engine and a small Tauri app (no Electron), with a unified toolbar, sidebar vibrancy, dark mode, the menu bar and notifications.
 
@@ -42,7 +42,7 @@ YDM brings transfer progress, recovery and queue controls into one workspace.
 - 1 to 32 connections per file (8 by default), written straight into one pre-allocated file. There are no chunk files to join afterwards.
 - Dynamic segmentation: a connection that finishes early takes over half of the largest remaining piece. Slow connections are detected and reconnected.
 - Per-server connection limits with automatic back-off on `429`/`503`, and retries with exponential back-off for timeouts, resets and `5xx` errors.
-- Resume checks the server's version using `If-Range` where available. A refreshed address must match the original origin, path, size and strong ETag to reuse partial data. If verification fails, the partial download stays on disk.
+- HTTP resume requires byte ranges and a strong ETag or a valid Last-Modified date. Without a validator, YDM uses one response and keeps interrupted range data until you explicitly restart. A refreshed address must match the original origin, path, size and strong ETag to reuse partial data. If verification fails, the partial download stays on disk.
 - Resume respects the original overwrite choice. Verification runs before replacement. Saving a new file without overwriting requires a filesystem with hard-link support.
 - Global and per-download speed limits that you can change while a download runs.
 - Proxies (system settings, HTTP, HTTPS, SOCKS5), HTTP Basic and Digest login, FTP, and MD5 or SHA-256 checks of the finished file.

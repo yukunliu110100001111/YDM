@@ -59,7 +59,7 @@ function fail(msg) {
         if (msg.type === "hello" || msg.type === "get_rules") {
           reply.rules = { enabled: true, extensions: ["zip", "bin"], min_size: 0, blocked_domains: [], allowed_domains: [] };
         }
-        if (msg.type === "download") reply.task_ids = [received.length];
+        if (msg.type === "take_over") { reply.request_id = msg.request_id; reply.task_ids = [received.length]; }
         c.write(JSON.stringify(reply) + "\n");
       }
     });
@@ -125,8 +125,8 @@ function fail(msg) {
   // 1. A .zip link is taken over, with cookie and referrer.
   sw.on("console", (m) => console.log("[sw]", m.text()));
   await page.click("#zip");
-  await wait(() => received.some((m) => m.type === "download"), "captured download");
-  const dl = received.find((m) => m.type === "download");
+  await wait(() => received.some((m) => m.type === "take_over"), "captured download");
+  const dl = received.find((m) => m.type === "take_over");
   if (!dl.item.url.endsWith("/files/a.zip")) fail("wrong url " + dl.item.url);
   if (dl.item.cookies !== "session=abc123") fail("cookie missing: " + dl.item.cookies);
   if (dl.item.referrer !== base + "/") fail("referrer missing: " + dl.item.referrer);
@@ -137,12 +137,12 @@ function fail(msg) {
   // 2. A .txt link is left to the browser.
   await page.click("#txt");
   await new Promise((r) => setTimeout(r, 1500));
-  if (received.filter((m) => m.type === "download").length !== 1) fail("txt was captured");
+  if (received.filter((m) => m.type === "take_over").length !== 1) fail("txt was captured");
 
   // 3. Option/Alt-click is left to the browser.
   await page.click("#alt", { modifiers: ["Alt"] });
   await new Promise((r) => setTimeout(r, 1500));
-  if (received.some((m) => m.type === "download" && m.item.url.endsWith("b.zip"))) fail("alt-click was captured");
+  if (received.some((m) => m.type === "take_over" && m.item.url.endsWith("b.zip"))) fail("alt-click was captured");
 
   // 4. Video sniffing and the "download this video" button.
   const vpage = await ctx.newPage();

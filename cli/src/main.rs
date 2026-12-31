@@ -194,7 +194,7 @@ pub(crate) fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, Str
         .map(|h| {
             h.split_once(':')
                 .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                .ok_or_else(|| format!("invalid header (expected 'Name: value'): {h}"))
+                .ok_or_else(|| "invalid header (expected 'Name: value')".to_owned())
         })
         .collect()
 }
@@ -302,7 +302,10 @@ async fn probe(url: String, headers: Vec<String>, net: NetArgs) -> ExitCode {
     };
     match res {
         Ok(info) => {
-            println!("url:           {}", info.final_url);
+            println!(
+                "url:           {}",
+                engine::error::diagnostic_url(&info.final_url)
+            );
             println!("file name:     {}", info.filename);
             println!(
                 "size:          {}",
@@ -449,13 +452,13 @@ async fn download(args: DownloadArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(Error::Cancelled) => {
-            eprintln!("paused; run the same command again to resume");
+            eprintln!("paused; run the same command to resume if supported");
             ExitCode::from(130)
         }
         Err(e) => {
             eprintln!("error: {e}");
             if e.is_retryable() {
-                eprintln!("(temporary error; progress was saved, run again to resume)");
+                eprintln!("(temporary error; retry to resume if supported)");
             }
             ExitCode::FAILURE
         }

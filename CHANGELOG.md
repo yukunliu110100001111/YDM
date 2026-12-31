@@ -19,6 +19,11 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Fixed
 
+- Prevent mixed HTTP and media downloads after redirects, changed validators, missing segments and incorrect range responses. Interrupted HTTP ranges without a usable version now require a restart.
+- Preserve replaced checkpoints, finished files and media workspaces. Check saved segment boundaries and respect cancellation during FFmpeg merges.
+- Scope credentials and request headers to the intended site. Wait for a saved task before cancelling a browser download and keep failed batch items available for retry.
+- Invalidate stale scheduled power actions after queue changes, check FTP restart support separately from file size and recover interrupted local upgrades.
+
 - Resume now checks the final resource after redirects and refuses to mix saved bytes with newly appearing validators. New checkpoints store a digest of the final identity.
 - Unix media downloads release their workspace lock even when a child process has temporarily inherited the file descriptor.
 - Resume and removal now check file identity, reject multi-linked files and preserve unverifiable Windows partials. Stopping waits for pending writes from every segment.

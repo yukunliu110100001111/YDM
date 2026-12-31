@@ -111,7 +111,7 @@ fn parse_range(s: &str) -> Result<ByteRange> {
     let (a, b) = s.split_once('-').ok_or_else(bad)?;
     let a: u64 = a.trim().parse().map_err(|_| bad())?;
     let b: u64 = b.trim().parse().map_err(|_| bad())?;
-    if b < a {
+    if b < a || b == u64::MAX {
         return Err(bad());
     }
     Ok(ByteRange {
@@ -394,6 +394,11 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://cdn.example/v/manifest.mpd").unwrap()
+    }
+
+    #[test]
+    fn range_must_have_a_representable_exclusive_end() {
+        assert!(parse_range("0-18446744073709551615").is_err());
     }
 
     #[test]

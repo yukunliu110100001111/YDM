@@ -1,7 +1,7 @@
 //! Probing a URL before downloading (SPEC §3.1 step 1).
 
 use reqwest::{
-    Client, Response, StatusCode, Url,
+    Client, Method, Response, StatusCode, Url,
     header::{self, HeaderMap},
 };
 
@@ -19,7 +19,7 @@ pub struct RemoteInfo {
     pub final_url: Url,
     /// Size in bytes, if the server told us.
     pub size: Option<u64>,
-    /// Whether byte ranges are supported (verified, not just advertised).
+    /// Whether HEAD advertises ranges or a range probe succeeded.
     pub accepts_ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
@@ -45,9 +45,14 @@ fn ser_url<S: serde::Serializer>(u: &Url, s: S) -> std::result::Result<S::Ok, S:
 }
 
 impl RemoteInfo {
-    /// Multi-connection download and resume are possible.
-    pub fn resumable(&self) -> bool {
+    pub(crate) fn has_ranges(&self) -> bool {
         self.accepts_ranges && self.size.is_some()
+    }
+
+    /// An offset is useful across requests only when we can also check
+    /// the HTTP representation. FTP probes SIZE and REST separately.
+    pub fn resumable(&self) -> bool {
+        self.has_ranges() && (self.final_url.scheme() == "ftp" || self.validator().is_some())
     }
 
     /// Validator to send as `If-Range` when resuming: a strong ETag if we
@@ -55,8 +60,12 @@ impl RemoteInfo {
     pub fn validator(&self) -> Option<&str> {
         self.etag
             .as_deref()
-            .filter(|e| !e.starts_with("W/"))
-            .or(self.last_modified.as_deref())
+            .filter(|e| crate::multipath::strong_tag(e))
+            .or_else(|| {
+                self.last_modified
+                    .as_deref()
+                    .filter(|date| httpdate::parse_http_date(date).is_ok())
+            })
     }
 }
 
@@ -80,7 +89,12 @@ pub(crate) fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
         "*" => None,
         t => Some(t.parse().ok()?),
     };
-    Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total))
+    let start = a.trim().parse().ok()?;
+    let end = b.trim().parse().ok()?;
+    if end < start || total.is_some_and(|size| end >= size) {
+        return None;
+    }
+    Some((start, end, total))
 }
 
 fn name_for(h: &HeaderMap, url: &Url) -> String {
@@ -93,7 +107,7 @@ fn name_for(h: &HeaderMap, url: &Url) -> String {
 
 fn check_status(resp: &Response) -> Result<()> {
     let status = resp.status();
-    if status.is_success() {
+    if matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
         Ok(())
     } else {
         Err(Error::Http {
@@ -111,12 +125,60 @@ pub async fn probe(
     headers: &HeaderMap,
     auth: Option<&Authorizer>,
 ) -> Result<RemoteInfo> {
-    let rb = client.head(url.clone()).headers(headers.clone());
-    let head = crate::auth::apply(auth, rb, "HEAD", url).send().await;
+    probe_with_redirects(client, url, headers, auth, true).await
+}
+
+/// Engine clients have automatic redirects disabled. Only discovery, playlists
+/// and page requests can follow redirects, with headers rescoped on each hop.
+pub(crate) async fn send(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+    mut auth: Option<&Authorizer>,
+    method: Method,
+    follow: bool,
+) -> Result<Response> {
+    let mut current = url.clone();
+    let mut headers = headers.clone();
+    for _ in 0..=10 {
+        let rb = client
+            .request(method.clone(), current.clone())
+            .headers(headers.clone());
+        let resp = crate::auth::apply(auth, rb, method.as_str(), &current)
+            .send()
+            .await?;
+        if !follow || !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        let next = header_str(resp.headers(), header::LOCATION)
+            .and_then(|location| current.join(&location).ok())
+            .filter(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+            .ok_or_else(|| Error::InvalidResponse("invalid HTTP redirect".into()))?;
+        if next.origin() != current.origin() {
+            headers = crate::download::scoped_headers(&headers, &current, &next);
+            auth = None;
+        }
+        current = next;
+    }
+    Err(Error::InvalidResponse("too many HTTP redirects".into()))
+}
+
+pub(crate) async fn probe_with_redirects(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+    auth: Option<&Authorizer>,
+    follow: bool,
+) -> Result<RemoteInfo> {
+    let head = send(client, url, headers, auth, Method::HEAD, follow).await;
 
     let mut info = None;
     match head {
-        Ok(resp) if resp.status().is_success() => {
+        Ok(resp) if resp.status() == StatusCode::OK => {
             let h = resp.headers();
             let advertised = header_str(h, header::ACCEPT_RANGES).map(|v| v.to_ascii_lowercase());
             let i = RemoteInfo {
@@ -130,7 +192,7 @@ pub async fn probe(
             };
             // Explicit "none" is trusted; anything other than a clear
             // "bytes" + size gets verified with a range request.
-            if advertised.as_deref() == Some("none") || i.resumable() {
+            if advertised.as_deref() == Some("none") || i.has_ranges() {
                 return Ok(i);
             }
             info = Some(i);
@@ -139,15 +201,13 @@ pub async fn probe(
             tracing::debug!(status = %resp.status(), "HEAD failed, falling back to GET");
         }
         Err(e) => {
-            tracing::debug!(error = %e.without_url(), "HEAD errored, falling back to GET");
+            tracing::debug!(error = %e, "HEAD errored, falling back to GET");
         }
     }
 
-    let rb = client.get(url.clone()).headers(headers.clone());
-    let resp = crate::auth::apply(auth, rb, "GET", url)
-        .header(header::RANGE, "bytes=0-0")
-        .send()
-        .await?;
+    let mut ranged = headers.clone();
+    ranged.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-0"));
+    let resp = send(client, url, &ranged, auth, Method::GET, follow).await?;
     let h = resp.headers();
     // With no usable HEAD, even 0-0 is unsatisfiable for an empty resource.
     let empty = resp.status() == StatusCode::RANGE_NOT_SATISFIABLE
@@ -171,7 +231,14 @@ pub async fn probe(
         let cr = header_str(h, header::CONTENT_RANGE)
             .and_then(|v| parse_content_range(&v))
             .ok_or_else(|| Error::InvalidResponse("206 without valid Content-Range".into()))?;
-        got.accepts_ranges = cr.0 == 0;
+        if cr.0 != 0
+            || cr.1 != 0
+            || h.get_all(header::CONTENT_RANGE).iter().count() != 1
+            || content_length(h).is_some_and(|n| n != 1)
+        {
+            return Err(Error::InvalidResponse("invalid probe range".into()));
+        }
+        got.accepts_ranges = true;
         got.size = cr.2;
     } else {
         got.size = content_length(h);
@@ -181,7 +248,7 @@ pub async fn probe(
     drop(resp);
 
     // Prefer metadata from HEAD where GET is missing it.
-    if let Some(i) = info {
+    if let Some(i) = info.filter(|i| i.final_url == got.final_url) {
         got.etag = got.etag.or(i.etag);
         got.last_modified = got.last_modified.or(i.last_modified);
         got.content_type = got.content_type.or(i.content_type);

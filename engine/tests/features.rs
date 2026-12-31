@@ -426,6 +426,31 @@ async fn ftp_login_and_errors() {
 }
 
 #[tokio::test]
+async fn ftp_size_without_rest_streams_with_size_verification() {
+    let ftp = FtpServer::spawn(FtpOptions {
+        no_rest: true,
+        ..FtpOptions::default()
+    })
+    .await
+    .unwrap();
+    let size = 300 * 1024;
+    let req = request(
+        format!("{}/data/{size}/74/s.bin", ftp.url()),
+        &tempdir("ftp-no-rest"),
+    );
+    let info = engine().probe(&req.url, &[]).await.unwrap();
+    assert_eq!(info.size, Some(size));
+    assert!(!info.resumable());
+    let done = engine()
+        .download(req, Progress::new(), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(file_sha(&done.path), expected_sha(74, size));
+    assert_eq!(ftp.retr_count(), 1);
+    assert!(!done.resumable);
+}
+
+#[tokio::test]
 async fn ftp_without_size_streams_on_one_connection() {
     let ftp = FtpServer::spawn(FtpOptions {
         no_size: true,

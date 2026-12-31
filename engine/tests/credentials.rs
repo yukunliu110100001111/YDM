@@ -115,6 +115,34 @@ fn idle() -> ManagerConfig {
     }
 }
 
+// Download paths are part of the database and can contain "/private/tmp".
+// Search for each synthetic secret in the raw database and WAL as well as
+// checking the structured fields. Only a missing WAL is optional.
+fn assert_no_test_secrets(path: &std::path::Path) {
+    let wal = path.with_extension("db-wal");
+    for file in [path, wal.as_path()] {
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(e) if file == wal && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("could not read {}: {e}", file.display()),
+        };
+        for secret in [
+            "private-password",
+            "private-cookie",
+            "private-token",
+            "private-proxy",
+            "private-api-key",
+            "private-custom",
+        ] {
+            assert!(
+                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "plaintext test secret in {}",
+                file.display()
+            );
+        }
+    }
+}
+
 fn sample(url: &str) -> NewTask {
     let mut t = NewTask::new(url, tempdir("secret-destination"));
     t.auth = Some(Credentials::new("reader", "private-password"));
@@ -161,14 +189,7 @@ async fn tasks_in_two_databases_have_isolated_keys_and_no_plaintext() {
             .unwrap();
         assert_eq!(headers, "[]");
         assert!(!auth.contains("private"));
-        for path in [path.clone(), path.with_extension("db-wal")] {
-            assert!(
-                !std::fs::read(path)
-                    .unwrap_or_default()
-                    .windows(7)
-                    .any(|w| w == b"private")
-            );
-        }
+        assert_no_test_secrets(&path);
         (m, id)
     };
     let (a, first) = open();
@@ -465,14 +486,7 @@ fn migration_verifies_writes_before_clearing_legacy_data_and_can_retry() {
             .any(|v| v.contains("private-password") && v.contains("private-cookie"))
     );
     drop(m);
-    for file in [path.clone(), path.with_extension("db-wal")] {
-        assert!(
-            !std::fs::read(file)
-                .unwrap_or_default()
-                .windows(7)
-                .any(|w| w == b"private")
-        );
-    }
+    assert_no_test_secrets(&path);
 }
 
 #[tokio::test]

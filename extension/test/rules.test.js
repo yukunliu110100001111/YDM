@@ -152,3 +152,12 @@ test("safari click capture: config and decision", async () => {
   assert.equal(linkClickDecision("https://bad.com/a.zip", "https://bad.com/", rules).capture, false);
   assert.equal(linkClickDecision("https://x.com/page.html", "https://x.com/", rules).capture, false);
 });
+
+test("referrers keep only a safe origin or same-origin path", async () => {
+  const { sourceUrl } = await import("../src/rules.js");
+  const page = "https://user:password@a.example.test/path?token=secret#private";
+  assert.equal(sourceUrl(page, "https://a.example.test/file"), "https://a.example.test/path");
+  assert.equal(sourceUrl(page, "https://a.example.test:444/file"), "https://a.example.test/");
+  assert.equal(sourceUrl(page, "http://a.example.test/file"), null);
+  assert.equal(sourceUrl("file:///tmp/test", "https://b.example.test/file"), null);
+});

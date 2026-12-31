@@ -58,6 +58,19 @@ export function isHttp(url) {
   return /^https?:\/\//i.test(url || "");
 }
 
+/** Never export signed page parameters, fragments, or cross-origin paths. */
+export function sourceUrl(address, target) {
+  if (!isHttp(address) || !isHttp(target)) return null;
+  try {
+    const page = new URL(address);
+    const destination = new URL(target);
+    if (page.protocol === "https:" && destination.protocol !== "https:") return null;
+    return page.origin + (page.origin === destination.origin ? page.pathname : "/");
+  } catch {
+    return null;
+  }
+}
+
 /** `example.com` matches itself and any subdomain. Accepts `*.x`, URLs. */
 export function domainMatches(host, pattern) {
   let p = String(pattern || "").trim().toLowerCase();

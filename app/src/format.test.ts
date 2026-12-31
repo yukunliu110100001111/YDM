@@ -5,6 +5,7 @@ import {
   extractUrls,
   formatBytes,
   formatDuration,
+  loginOrigin,
   matchesView,
   parseRate,
   rangeIds,
@@ -40,6 +41,16 @@ const task = (over: Partial<TaskInfo>): TaskInfo => ({
 });
 
 describe("format", () => {
+  it("binds login to a single scheme, host and port", () => {
+    const a = "https://files.example.test/a";
+    expect(loginOrigin([a, "https://FILES.example.test:443/b"])).toBe("https://files.example.test");
+    for (const other of ["http://files.example.test/b", "https://files.example.test:444/b",
+      "https://files.example.test.evil.test/", "ftp://files.example.test/", "file:///tmp", "broken"]) {
+      expect(loginOrigin([a, other])).toBeNull();
+    }
+    expect(loginOrigin([])).toBeNull();
+    expect(loginOrigin(["ftp://example.test/file"])).toBe("ftp://example.test");
+  });
   it("bytes", () => {
     expect(formatBytes(0)).toBe("0 B");
     expect(formatBytes(1536)).toBe("1.5 KB");

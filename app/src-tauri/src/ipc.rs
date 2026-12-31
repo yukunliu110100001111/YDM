@@ -3,6 +3,7 @@
 //! Listens on a Unix socket or local Windows named pipe. The native host
 //! forwards one versioned JSON request per line and receives one JSON reply.
 
+use crate::browser::handoff::Handoffs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +20,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Add a download directly; returns the task id.
     fn add(&self, item: &DownloadItem) -> Result<i64, String>;
     /// Show the "new download" dialog prefilled with this item.
-    fn show_dialog(&self, item: DownloadItem) -> Result<(), String>;
+    fn show_dialog(&self, item: DownloadItem, request: Option<(&str, u64)>) -> Result<(), String>;
+    fn handoffs(&self) -> &Handoffs;
+    fn dismiss(&self, _request_id: &str) {}
 }
 
 /// Rules the extension applies before taking over a download.
@@ -53,7 +56,7 @@ fn with_versions(mut r: Response) -> Response {
 }
 
 fn valid_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    engine::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
 }
 
 /// Handle one request line.
@@ -76,9 +79,17 @@ pub fn handle(backend: &dyn Backend, line: &[u8]) -> Response {
         }
         Request::Download { item, show_dialog } => {
             if !valid_url(&item.url) {
-                Response::error("bad_request", format!("unsupported URL: {}", item.url))
+                Response::error("bad_request", "unsupported URL")
             } else if show_dialog.unwrap_or_else(|| backend.settings().capture.show_dialog) {
-                match backend.show_dialog(item) {
+                // Old automatic capture clients cancel their browser download
+                // even when the dialog is abandoned. Fail closed for those.
+                if show_dialog.is_none() {
+                    return with_versions(Response::error(
+                        "version_mismatch",
+                        "update the browser extension",
+                    ));
+                }
+                match backend.show_dialog(item, None) {
                     Ok(()) => Response::ok(),
                     Err(e) => Response::error("app_unavailable", e),
                 }
@@ -92,20 +103,59 @@ pub fn handle(backend: &dyn Backend, line: &[u8]) -> Response {
                 }
             }
         }
+        Request::TakeOver {
+            item,
+            request_id,
+            expires_at,
+        } => {
+            let settings = backend.settings().capture;
+            let handoffs = backend.handoffs();
+            if !settings.enabled || !valid_url(&item.url) {
+                Response::error("cancelled", "capture unavailable")
+            } else if let Err(reply) = handoffs.begin(&request_id, &item.url, expires_at) {
+                *reply
+            } else if settings.show_dialog {
+                match backend.show_dialog(item, Some((&request_id, expires_at))) {
+                    Ok(()) => handoffs.status(&request_id, false, false),
+                    Err(e) => {
+                        handoffs.cancel(&request_id);
+                        Response::error("app_unavailable", e)
+                    }
+                }
+            } else {
+                match handoffs.claim(&request_id, &item.url) {
+                    Ok(()) => {
+                        let result = backend.add(&item);
+                        handoffs.finish(&request_id, result.ok());
+                        handoffs.status(&request_id, false, false)
+                    }
+                    Err(e) => Response::error("cancelled", e),
+                }
+            }
+        }
+        Request::CaptureStatus { request_id, cancel } => {
+            let reply = backend.handoffs().status(&request_id, cancel, true);
+            if !reply.ok {
+                backend.dismiss(&request_id);
+            }
+            reply
+        }
         Request::DownloadMany { items } => {
             // The user already picked these in the extension's link list.
             let mut r = Response::ok();
-            let mut errors = Vec::new();
-            for item in items.iter().filter(|i| valid_url(&i.url)) {
-                match backend.add(item) {
-                    Ok(id) => r.task_ids.push(id),
-                    Err(e) => errors.push(format!("{}: {e}", item.url)),
+            for (index, item) in items.iter().enumerate() {
+                if valid_url(&item.url)
+                    && let Ok(id) = backend.add(item)
+                {
+                    r.task_ids.push(id);
+                } else {
+                    r.failed_indices.push(index);
                 }
             }
-            if !errors.is_empty() {
+            if !r.failed_indices.is_empty() {
                 r.ok = !r.task_ids.is_empty();
                 r.code = Some("failed".into());
-                r.error = Some(errors.join("; "));
+                r.error = Some(format!("{} downloads not added", r.failed_indices.len()));
             }
             r
         }
@@ -313,6 +363,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        handoffs: Handoffs,
         settings: Mutex<Settings>,
         added: Mutex<Vec<DownloadItem>>,
         dialogs: Mutex<Vec<DownloadItem>>,
@@ -328,13 +379,74 @@ mod tests {
             a.push(item.clone());
             Ok(a.len() as i64)
         }
-        fn show_dialog(&self, item: DownloadItem) -> Result<(), String> {
+        fn handoffs(&self) -> &Handoffs {
+            &self.handoffs
+        }
+        fn show_dialog(
+            &self,
+            item: DownloadItem,
+            _request: Option<(&str, u64)>,
+        ) -> Result<(), String> {
             if self.unavailable {
                 return Err("window unavailable".into());
             }
             self.dialogs.lock().unwrap().push(item);
             Ok(())
         }
+    }
+
+    #[test]
+    fn automatic_capture_needs_a_committed_task_and_rejects_replays() {
+        let fake = Fake::default();
+        let id = "12345678-1234-4000-8000-123456789abc";
+        let url = "https://site.test/file.zip";
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let msg = serde_json::to_vec(&serde_json::json!({
+            "v":1,"type":"take_over","request_id":id,"expires_at":expiry,"item":{"url":url}
+        }))
+        .unwrap();
+        let reply = handle(&fake, &msg);
+        assert_eq!(reply.code.as_deref(), Some("pending"));
+        assert!(reply.task_ids.is_empty());
+        assert_eq!(fake.dialogs.lock().unwrap().len(), 1);
+        assert!(!handle(&fake, &msg).ok);
+        assert_eq!(fake.dialogs.lock().unwrap().len(), 1);
+        let status = |cancel| {
+            handle(
+                &fake,
+                &serde_json::to_vec(&serde_json::json!({
+                    "v":1,"type":"capture_status","request_id":id,"cancel":cancel,
+                }))
+                .unwrap(),
+            )
+        };
+        fake.handoffs.claim(id, url).unwrap();
+        fake.handoffs.finish(id, Some(42));
+        assert_eq!(status(false).task_ids, vec![42]);
+        assert_eq!(status(true).task_ids, vec![42]);
+
+        let direct = Fake::default();
+        direct.settings.lock().unwrap().capture.show_dialog = false;
+        let r = handle(&direct, &msg);
+        assert_eq!(r.task_ids, vec![1]);
+        assert_eq!(r.request_id.as_deref(), Some(id));
+        assert!(!handle(&direct, &msg).ok);
+        assert_eq!(direct.added.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_automatic_capture_cannot_mistake_a_dialog_for_a_commit() {
+        let fake = Fake::default();
+        let reply = handle(
+            &fake,
+            br#"{"v":1,"type":"download","item":{"url":"https://example.invalid/a.zip"}}"#,
+        );
+        assert!(!reply.ok);
+        assert!(fake.dialogs.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -400,6 +512,8 @@ mod tests {
         );
         assert!(r.ok);
         assert_eq!(r.task_ids, vec![2, 3]);
+        assert_eq!(r.failed_indices, vec![1]);
+        assert!(!r.error.unwrap().contains("javascript"));
     }
 
     #[tokio::test]

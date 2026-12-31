@@ -339,6 +339,22 @@ export function taskFields(
   };
 }
 
+/** A manually entered login is valid for a single, unambiguous origin. */
+export function loginOrigin(urls: string[]): string | null {
+  let origin: string | null = null;
+  try {
+    for (const value of urls) {
+      const url = new URL(value);
+      if (!["https:", "http:", "ftp:"].includes(url.protocol) || url.origin === "null") return null;
+      if (origin && url.origin !== origin) return null;
+      origin = url.origin;
+    }
+  } catch {
+    return null;
+  }
+  return origin;
+}
+
 /** Does the URL contain a batch range like `[001-120]` or `[a-z]`? */
 export function isBatchTemplate(url: string): boolean {
   return /\[(\d+-\d+|[a-zA-Z]-[a-zA-Z])(:\d+)?\]/.test(url);

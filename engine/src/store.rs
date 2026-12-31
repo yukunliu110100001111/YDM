@@ -1,7 +1,12 @@
 //! Where resume state is kept. The standalone engine uses a `.ydm` file next
 //! to the download ([`FileStore`]); the task manager keeps it in SQLite.
 
-use std::path::Path;
+use crate::{Error, file_identity::Identity, state::sidecar_identity};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use crate::{Result, filename::state_path, state::SavedState};
 
@@ -16,21 +21,55 @@ pub trait StateStore: Send + Sync {
 }
 
 /// `<target>.ydm` JSON file next to the download.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FileStore;
+/// Keep the observed sidecar identity for each active target. The manager
+/// stores progress in SQLite and never claims an adjacent sidecar.
+#[derive(Debug, Default)]
+pub struct FileStore {
+    observed: Mutex<HashMap<PathBuf, Identity>>,
+}
 
 impl StateStore for FileStore {
     fn load(&self, target: &Path) -> Result<Option<SavedState>> {
-        SavedState::load(&state_path(target))
+        let path = state_path(target);
+        let mut observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = sidecar_identity(&path)?;
+        let state = SavedState::load(&path)?;
+        if before != sidecar_identity(&path)? {
+            return Err(Error::State("resume state changed while loading".into()));
+        }
+        if let Some(id) = before {
+            observed.insert(path, id);
+        } else {
+            observed.remove(&path);
+        }
+        Ok(state)
     }
 
     fn save(&self, target: &Path, state: &SavedState) -> Result<()> {
-        state.save(&state_path(target))
+        let mut observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = state_path(target);
+        let saved = state.save_checked(&path, observed.get(&path).copied())?;
+        observed.insert(path, saved);
+        Ok(())
     }
 
     fn clear(&self, target: &Path) -> Result<()> {
         let path = state_path(target);
-        if crate::state::sidecar_identity(&path)?.is_none() {
+        let mut observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(expected) = observed.remove(&path) else {
+            return Ok(());
+        };
+        if sidecar_identity(&path)? != Some(expected) {
+            tracing::warn!(path = %path.display(), "leaving changed resume state untouched");
             return Ok(());
         }
         match std::fs::remove_file(path) {

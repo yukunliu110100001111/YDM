@@ -33,6 +33,8 @@ pub struct FtpOptions {
     pub rate: u64,
     /// Answer `SIZE` with 502 (forces a single-stream download).
     pub no_size: bool,
+    /// Serve SIZE normally while rejecting REST.
+    pub no_rest: bool,
 }
 
 #[derive(Default)]
@@ -165,6 +167,7 @@ async fn session(sock: TcpStream, opts: &FtpOptions, stats: &Stats) -> std::io::
                 Some(_) => reply("213 20151021072800"),
                 None => reply("550 no such file"),
             },
+            "REST" if opts.no_rest => reply("502 restart unavailable"),
             "REST" => match arg.parse() {
                 Ok(n) => {
                     rest = n;

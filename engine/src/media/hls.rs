@@ -219,6 +219,9 @@ fn parse_byte_range(s: &str, next_offset: u64) -> Result<ByteRange> {
         Some(o) => o.trim().parse().map_err(|_| bad())?,
         None => next_offset,
     };
+    if length == 0 || offset.checked_add(length).is_none() {
+        return Err(bad());
+    }
     Ok(ByteRange { offset, length })
 }
 
@@ -342,13 +345,23 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
             if let Some(r) = pending_range.take() {
                 let next = match &last_range_end {
                     Some((u, end)) if *u == uri => *end,
-                    _ => 0,
+                    _ if r.contains('@') => 0,
+                    _ => {
+                        return Err(Error::Media(
+                            "implicit range needs the previous range of the same object".into(),
+                        ));
+                    }
                 };
                 let br = parse_byte_range(r, next)?;
                 last_range_end = Some((uri.clone(), br.offset + br.length));
                 range = Some(br);
+            } else {
+                last_range_end = None;
             }
-            let sequence = p.media_sequence + p.segments.len() as u64;
+            let sequence = p
+                .media_sequence
+                .checked_add(p.segments.len() as u64)
+                .ok_or_else(|| Error::Media("media sequence overflow".into()))?;
             p.segments.push(MediaSegment {
                 uri,
                 duration: duration.take().unwrap_or(p.target_duration),
@@ -503,6 +516,16 @@ last.ts
             };
             let err = p.segments[0].key.as_ref().unwrap().check_drm().unwrap_err();
             assert!(matches!(err, Error::Drm(_)), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn ranges_must_be_nonempty_and_contiguous_when_implicit() {
+        for range in ["0@0", "2@18446744073709551615", "5"] {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-BYTERANGE:1@0\nfirst.ts\n#EXT-X-BYTERANGE:{range}\nother.ts\n#EXT-X-ENDLIST\n"
+            );
+            assert!(parse(&text, &base()).is_err(), "{range}");
         }
     }
 
