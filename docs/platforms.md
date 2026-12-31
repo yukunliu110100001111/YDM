@@ -84,6 +84,14 @@ python3 scripts/local_install.py "$PACKAGE" --sha256 "$EXPECTED_SHA256" \
 
 两份实际桌面包均通过本地宿主转交下载同一份 2 MiB 测试文件，SHA-256 为 `d87238e4ba01cf5162190632cc6f3b623819240d65c1da5dc7045e1363184d6a`。Linux 带双重认证的独立测试结果为 `9b6c492626822c4baa6d5d671da45046deffbb4e03ac2ca876d801a08818839e`，使用本地测试页调用真实 Tauri 命令。Windows 和 Ubuntu 原生 CI 入口已补齐，本次未运行远程工作流。
 
+## 2026-12-31 Windows 复测
+
+Windows 11 x64 上使用临时目录运行 `windows-ntfs.ps1`。直接下载和 SQLite 任务均在强制中断后恢复并通过 SHA-256 校验。硬链接、重解析点、旧检查点以及等长等时间替换件均得到保护。真实原生宿主通过本地命名管道连接模拟桌面端，确认了等待和任务保存两次回复。主程序、浏览器注册及 WebView2 仍需端到端验收。
+
+Windows 单张 Wi-Fi 网卡上的 HTTPS 测速预检曾因读回的接口索引字节序错误而提前停止。修正后使用 4 个连接完成两轮，均核对了强 ETag、206、文件长度、SHA-256 和系统收包量。单卡结果无法回答同一热点下 USB 与 Wi-Fi 聚合是否更快。详见[测量方法](multipath.md)。
+
+[跨平台 CI](https://github.com/yukunliu110100001111/YDM/actions/runs/53026055289) 在独立 Windows 环境通过 NTFS、凭据管理器跨 CLI 进程读取、安装包构建和内容检查。Ubuntu 通过临时 Secret Service、签名测试包升级与回退。安装包检查未执行真实的 NSIS 安装、升级或卸载。
+
 ## Windows 独立验收
 
 可以从源码运行，也可以使用含 `ydm.exe`、`testserver.exe` 和同目录脚本的验收包。使用 64 位 Windows 测试账号和 Python 3.10+，确保 TEMP 指向 NTFS。核对来自可信构建的包摘要后执行。实际用户的库和凭据不参与测试。
@@ -106,4 +114,4 @@ python3 scripts/local_install.py "$PACKAGE" --sha256 "$EXPECTED_SHA256" \
 .\windows-nsis-acceptance.ps1 -ManifestSha256 $pin -Apply
 ```
 
-这些检查不覆盖正式代码签名、线上更新、真实旧数据库迁移、WebView2 安装和浏览器接管。当前本地证据为交叉链接、NSIS 解包、脚本预检和模拟测试。Windows 本机执行及 IDM 对比仍待接通测试机。
+这些检查不覆盖正式代码签名、线上更新、真实旧数据库迁移、WebView2 安装和浏览器接管。仍需在隔离的 Windows 账号完成 NSIS 生命周期测试与 IDM 同机对照。

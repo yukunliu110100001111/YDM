@@ -187,7 +187,7 @@ def _require_current(adapter):
 
 def _bind(sock, adapter):
     if sys.platform == "win32":
-        # IP_UNICAST_IF uses a DWORD in network byte order, unlike Darwin.
+        # Winsock expects the IP_UNICAST_IF index in network order on set.
         sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", adapter.index))
     elif sys.platform == "darwin":
         sock.setsockopt(socket.IPPROTO_IP, 25, adapter.index)  # IP_BOUND_IF
@@ -201,7 +201,8 @@ def _bind(sock, adapter):
 
 def _verify(sock, adapter):
     if sys.platform == "win32":
-        index, = struct.unpack("!I", sock.getsockopt(socket.IPPROTO_IP, 31, 4))
+        # Winsock returns the same index in host order on get.
+        index, = struct.unpack("=I", sock.getsockopt(socket.IPPROTO_IP, 31, 4))
     elif sys.platform == "darwin":
         index = sock.getsockopt(socket.IPPROTO_IP, 25)
     elif sys.platform == "linux":

@@ -30,7 +30,7 @@ python -B benchmark_multipath.py --ydm .\ydm.exe --url $source --size 29893360 -
 ## 实现与限制
 
 1. `engine/src/network.rs` 只读枚举系统物理接口与默认路由。Windows 使用系统 PowerShell 的 NetAdapter/NetTCPIP 模块，并排除弱主机发送或接收。Linux 依赖 iproute2 和 sysfs。macOS 使用 networksetup、ifconfig 与 netstat。发现常见 VPN 接管时不启用自动分流。这些检查无法覆盖任意按目标配置的路由策略。
-2. `download.rs` 保留 reqwest HTTP/1.1 与每个任务原有的总连接数。自动模式校验公网 IPv4 解析并对各连接池固定同一目标，仍使用原域名执行 TLS 校验。分段请求禁用自动跳转。每个连接池绑定对应源 IPv4。Linux 和 macOS 还绑定设备。当前 reqwest 0.13.5 的 Windows 接口只有源地址绑定，下载套接字尚未设置 `IP_UNICAST_IF`。Windows 测速预检另用 Winsock 在连接前设置、读回网络字节序的接口索引并绑定源地址。[Microsoft 对 IP_UNICAST_IF 的说明](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options) 只保证发送接口，所以还要核对每张卡的接收计数。程序不改路由、跃点值或系统代理。
+2. `download.rs` 保留 reqwest HTTP/1.1 与每个任务原有的总连接数。自动模式校验公网 IPv4 解析并对各连接池固定同一目标，仍使用原域名执行 TLS 校验。分段请求禁用自动跳转。每个连接池绑定对应源 IPv4。Linux 和 macOS 还绑定设备。当前 reqwest 0.13.5 的 Windows 接口只有源地址绑定，下载套接字尚未设置 `IP_UNICAST_IF`。Windows 测速预检通过 Winsock 按网络字节序写入接口索引，绑定源地址后按主机字节序读回索引。连接前后均核对索引和源地址，任何一项不符就停止。[Microsoft 对 IP_UNICAST_IF 的说明](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options) 只保证发送接口，所以还要核对每张卡的接收计数。程序不改路由、跃点值或系统代理。
 3. `multipath.rs` 按活动请求数、已完成请求的有效吞吐和响应头等待时间加权。沿用 `Progress::claim_work` 动态拆分，沿用全局和主机限流、定位写、断点和 SHA-256。网络错误进入指数冷却，同一故障的并行失败合并计时。冷却期间新请求最多 2 MiB，便于重新选卡。恢复后在下一个分段边界尝试。HTTP 429/503 保留主机退避。失败计数不能作为 TCP 丢包率。IP 变化或新插入网卡需暂停再恢复。
 4. 单连接场景需要两端支持 [MPTCP](https://www.rfc-editor.org/rfc/rfc8684.html)，或让受控的远端代理与本地端分别负责调度、重组和拥塞控制。YDM 现有 HTTP/SOCKS 代理只转发连接，单个代理不能单方实现此功能。该方案增加服务器费用、额外时延和信任边界，当前版本仅在应用内分流多个独立请求。
 

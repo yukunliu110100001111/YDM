@@ -19,6 +19,8 @@ A detailed development log (in Chinese) is kept in [docs/CHANGELOG.md](docs/CHAN
 
 ### Fixed
 
+- Fix the Windows network benchmark rejecting valid adapters when reading the Winsock interface index. Verify the selected interface and source address before and after connecting.
+
 - Prevent mixed HTTP and media downloads after redirects, changed validators, missing segments and incorrect range responses. Interrupted HTTP ranges without a usable version now require a restart.
 - Preserve replaced checkpoints, finished files and media workspaces. Check saved segment boundaries and respect cancellation during FFmpeg merges.
 - Scope credentials and request headers to the intended site. Wait for a saved task before cancelling a browser download and keep failed batch items available for retry.

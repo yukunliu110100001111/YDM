@@ -1,4 +1,4 @@
-"""Fixture-only tests. No host interfaces or network access required."""
+"""Interface fixtures and a Windows loopback bind. No network traffic."""
 
 import ctypes as C
 from dataclasses import replace
@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import socket
 import struct
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -83,13 +84,13 @@ class InterfaceTests(unittest.TestCase):
             return open_bound(link, target, 4)
 
     def test_strict_bind_before_connect(self):
-        for platform, level, opt, value in [
-            ("darwin", socket.IPPROTO_IP, 25, 17),
-            ("win32", socket.IPPROTO_IP, 31, b"\x00\x00\x00\x11"),
-            ("linux", socket.SOL_SOCKET, 25, b"test0\0"),
+        for platform, level, opt, value, readback in [
+            ("darwin", socket.IPPROTO_IP, 25, 17, 17),
+            ("win32", socket.IPPROTO_IP, 31, b"\x00\x00\x00\x11", struct.pack("=I", 17)),
+            ("linux", socket.SOL_SOCKET, 25, b"test0\0", b"test0\0"),
         ]:
             sock = Mock()
-            sock.getsockopt.return_value = value
+            sock.getsockopt.return_value = readback
             sock.getsockname.return_value = (link.address, 1234)
             self.assertIs(self.exercise(platform, sock), sock)
             sock.setsockopt.assert_called_once_with(level, opt, value)
@@ -99,6 +100,36 @@ class InterfaceTests(unittest.TestCase):
                              ["settimeout", "setsockopt", "bind", "getsockopt",
                               "getsockname", "connect", "getsockopt", "getsockname"])
             sock.close.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Winsock")
+    def test_winsock_loopback_index_roundtrip(self):
+        # Resolve the local loopback index without assuming a device name
+        # or sending a packet. This catches incorrect mocks of getsockopt.
+        index = C.c_uint32()
+        best = C.WinDLL("iphlpapi").GetBestInterface
+        best.argtypes = [C.c_uint32, C.POINTER(C.c_uint32)]
+        best.restype = C.c_uint32
+        address = "127.0.0.1"
+        destination, = struct.unpack("=I", socket.inet_aton(address))
+        self.assertEqual(best(destination, C.byref(index)), 0)
+        self.assertGreater(index.value, 0)
+        loopback = Adapter(index.value, "loopback", address, 0, "local")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            network["_bind"](sock, loopback)
+            network["_verify"](sock, loopback)
+
+    def test_windows_rejects_wrong_readback_before_and_after_connect(self):
+        expected = struct.pack("=I", link.index)
+        wrong = struct.pack("=I", link.index + 1)
+        for values in [[wrong], [expected, wrong]]:
+            with self.subTest(readbacks=len(values)):
+                sock = Mock()
+                sock.getsockname.return_value = (link.address, 1234)
+                sock.getsockopt.side_effect = values
+                with self.assertRaisesRegex(OSError, "source address mismatch"):
+                    self.exercise("win32", sock)
+                self.assertEqual(sock.connect.call_count, len(values) - 1)
+                sock.close.assert_called_once()
 
     def test_failed_checks_close_without_a_default_route_retry(self):
         for case in ["permission", "index", "source", "timeout", "detached"]:
