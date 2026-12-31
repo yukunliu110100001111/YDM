@@ -201,7 +201,10 @@ async fn crash_recovery_resumes_from_database() {
                 }
                 id
             });
-            rt.shutdown_background(); // abrupt: tasks are dropped mid-flight
+            // Drop the download without Manager::shutdown, but wait on this
+            // blocking thread for the old runtime to exit. A detached write
+            // or checkpoint could otherwise still hold the .part lock.
+            drop(rt);
             id
         })
         .await
@@ -217,15 +220,26 @@ async fn crash_recovery_resumes_from_database() {
             "left as downloading by the crash"
         );
         assert!(t.downloaded > 0 && t.downloaded < size, "{t:?}");
-        t.downloaded
+        let segments = db.segments(id).unwrap();
+        let saved = segments.iter().map(|s| s.downloaded()).sum::<u64>();
+        assert_eq!(saved, t.downloaded);
+        saved
     };
 
     // Second "process": reopening recovers and finishes the task.
     let m = Manager::open(&db_path, engine(), cfg()).unwrap();
     m.wait_idle().await.unwrap();
     let t = m.task(id).unwrap().unwrap();
-    assert_eq!(t.status, TaskStatus::Completed, "{t:?}");
+    assert_eq!(
+        t.status,
+        TaskStatus::Completed,
+        "recovery from {before} bytes: {t:?}, error={:?}",
+        t.error
+    );
     assert!(before > 0);
+    assert_eq!(t.downloaded, size);
+    assert!(m.saved_segments(id).unwrap().is_empty());
+    assert!(!dir.join("c.bin.part").exists());
     assert_eq!(file_sha(&dir.join("c.bin")), expected_sha(61, size));
 }
 
